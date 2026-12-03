@@ -342,6 +342,13 @@ context window (8,000-token fallback when metadata is unknown) and fail with gui
 to add Document Chunker. Article Metadata and Embed Text keep whole-document outputs
 but truncate prompt/embedding body input safely.
 
+Embed Text input limit: the embedding model (`text-embedding-3-small`) rejects inputs over 8,192
+tokens, so the composed input (headline, body, then metadata) is capped at 8,000 real tokens
+(`cl100k_base`, counted through LiteLLM's bundled tokenizer, no network needed). Only the article
+body is shortened, so very long articles are embedded from their opening text and the vector
+does not reflect the tail. The output sets `truncated: true` when this happens. This is a
+deliberate short-term choice; chunked or averaged embeddings would be a future change.
+
 GPT-5.6 extract completions (`gpt-5.6`, Sol, Terra, Luna) always send
 `reasoning_effort=none` and an explicit completion budget (default 8,192 tokens,
 retried once if the JSON is empty or truncated). Do not fall back to `minimal`; 5.6
@@ -353,7 +360,9 @@ effort (`none`, then `minimal`). GPT-6 and later omit temperature while reasonin
 is on, including when no effort is set. `reasoning_effort=none` may still send
 the caller's temperature. There is no GPT-6 effort default. Stylebook candidate and
 cleanup AI review calls go through the same completion helper when they invoke
-`call_llm` without an Agate run id.
+`call_llm` without an Agate run id. Models that LiteLLM's model map flags `supports_sampling_params: false`, such as
+Claude Opus 5.5, Sonnet 5.5 and Haiku 5.5, also omit temperature, because
+Anthropic's API rejects the parameter for them.
 
 ## Canvas components
 
