@@ -166,3 +166,123 @@ def test_merge_clears_the_layer_with_the_rest_of_the_geocode_identity() -> None:
     assert loc.geocode_layer is None
     assert loc.geocode_type is None
     assert loc.formatted_address is None
+
+
+# --- the cache row keeps it too ---------------------------------------------
+#
+# Nothing covered ``substrate_location_cache`` until the b797a382 upstream sync.
+# That gap was load-bearing: upstream 76846107 hoisted the cache row's
+# construction into a ``candidate`` built before the row lookup, which conflicts
+# with the ``geocode_layer`` added here. Resolving that conflict by keeping
+# upstream's side drops the field, leaves the other 14 mentions in the file
+# untouched, and still compiles -- and with no test on this path, nothing failed.
+# The column is nullable, so nothing raises either. These tests close that.
+
+
+def _cache_session():
+    import backfield_db  # noqa: F401 -- registers the models on SQLModel.metadata
+    from sqlmodel import Session, SQLModel, create_engine
+
+    engine = create_engine("sqlite://", echo=False)
+    SQLModel.metadata.create_all(engine)
+    return Session(engine)
+
+
+def _cache_kwargs(*, project_id: int, geocode_layer: str | None) -> dict:
+    return {
+        "project_id": project_id,
+        "query_text": "Fells Point, Baltimore, MD",
+        "location_type": "neighborhood",
+        "entry": {"location": "Fells Point, Baltimore, MD"},
+        "geocode_type": "pelias_structured",
+        "geocode_layer": geocode_layer,
+        "geocode_result": {"id": "pelias:fells-point"},
+        "geometry_json": None,
+        "geometry_value": None,
+        "geometry_type_str": None,
+        "formatted_address": "Fells Point, Baltimore, MD, USA",
+        "h3_cell": None,
+        "h3_resolution": None,
+    }
+
+
+def test_cache_insert_carries_the_layer() -> None:
+    """The INSERT path. Fails if the hoisted ``candidate`` loses the field."""
+    from backfield_db import SubstrateLocationCache
+    from sqlmodel import select
+    from worker.substrate.entities.location import upsert as location_upsert
+
+    from tests.worker.test_substrate_persistence import _bootstrap_project
+
+    with _cache_session() as session:
+        project_id = _bootstrap_project(
+            session, org_slug="org-layer", project_slug="proj-layer"
+        )
+        location_upsert._upsert_location_cache(
+            session, **_cache_kwargs(project_id=project_id, geocode_layer="neighbourhood")
+        )
+        session.commit()
+
+        rows = session.exec(select(SubstrateLocationCache)).all()
+        assert len(rows) == 1
+        assert rows[0].geocode_layer == "neighbourhood"
+
+
+def test_cache_update_refreshes_the_layer() -> None:
+    """The UPDATE path, which never refreshed the layer before this sync.
+
+    A pre-existing gap, not a regression the merge introduced: the pre-merge
+    ``else`` branch set every other geocode field on an existing row and skipped
+    this one, so a cached location kept a stale layer forever. Upstream's
+    ``_merge_location_cache_row`` omitted it for the same reason -- it never knew
+    about the column.
+    """
+    from backfield_db import SubstrateLocationCache
+    from sqlmodel import select
+    from worker.substrate.entities.location import upsert as location_upsert
+
+    from tests.worker.test_substrate_persistence import _bootstrap_project
+
+    with _cache_session() as session:
+        project_id = _bootstrap_project(
+            session, org_slug="org-layer2", project_slug="proj-layer2"
+        )
+        location_upsert._upsert_location_cache(
+            session, **_cache_kwargs(project_id=project_id, geocode_layer="locality")
+        )
+        session.commit()
+
+        location_upsert._upsert_location_cache(
+            session, **_cache_kwargs(project_id=project_id, geocode_layer="neighbourhood")
+        )
+        session.commit()
+
+        rows = session.exec(select(SubstrateLocationCache)).all()
+        assert len(rows) == 1, "the second call must update, not insert"
+        assert rows[0].geocode_layer == "neighbourhood"
+
+
+def test_cache_update_keeps_the_stored_layer_when_the_incoming_one_is_none() -> None:
+    """Same ``or`` rule every neighbouring field follows: a missing value does not erase."""
+    from backfield_db import SubstrateLocationCache
+    from sqlmodel import select
+    from worker.substrate.entities.location import upsert as location_upsert
+
+    from tests.worker.test_substrate_persistence import _bootstrap_project
+
+    with _cache_session() as session:
+        project_id = _bootstrap_project(
+            session, org_slug="org-layer3", project_slug="proj-layer3"
+        )
+        location_upsert._upsert_location_cache(
+            session, **_cache_kwargs(project_id=project_id, geocode_layer="county")
+        )
+        session.commit()
+
+        location_upsert._upsert_location_cache(
+            session, **_cache_kwargs(project_id=project_id, geocode_layer=None)
+        )
+        session.commit()
+
+        rows = session.exec(select(SubstrateLocationCache)).all()
+        assert rows[0].geocode_layer == "county"
