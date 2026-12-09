@@ -6,6 +6,7 @@ import logging
 from typing import Any
 
 from agate_utils.geocoding.h3 import h3_cell
+from backfield_entities.geo.geometry_kind import geometry_kind_for_stored
 from backfield_entities.ingest.geocode_cache.sanity import (
     explicit_location_components_match_labels,
 )
@@ -542,14 +543,15 @@ async def consolidate_node(state: AgentState) -> AgentState:
             geom_type = getattr(geom, "type", None)
             geom_coords = getattr(geom, "coordinates", None)
             if geom_type and geom_coords is not None:
+                country_geometry = {"type": geom_type, "coordinates": geom_coords}
                 result_payload: dict[str, Any] = {
                     "id": geocoding_result.result.id,
                     "formatted_address": geocoding_result.result.processed_str,
-                    "geometry": {
-                        "type": geom_type,
-                        "coordinates": geom_coords,
-                    },
+                    "geometry": country_geometry,
                 }
+                country_kind = geometry_kind_for_stored(geocoding_result.geocoder, country_geometry)
+                if country_kind is not None:
+                    result_payload["geometry_kind"] = country_kind
                 conf = getattr(geocoding_result.result, "confidence", None) or {}
                 if isinstance(conf, dict) and conf.get("canonical_id") and "canonical_id" not in country_entry:
                     country_entry["canonical_id"] = str(conf["canonical_id"]).strip()
@@ -707,6 +709,13 @@ async def consolidate_node(state: AgentState) -> AgentState:
     geocode_layer = str(confidence.get("pelias_layer") or "").strip().lower()
     if geocode_layer:
         result_base["geocode_layer"] = geocode_layer
+    # An LLM estimate is labeled here, so the row it becomes never lacks a kind.
+    geometry_kind = geometry_kind_for_stored(
+        geocoding_result.geocoder,
+        {"type": geometry_type, "coordinates": geometry_coords},
+    )
+    if geometry_kind is not None:
+        result_base["geometry_kind"] = geometry_kind
     if canonical_id is not None:
         result_base["canonical_id"] = str(canonical_id).strip()
 

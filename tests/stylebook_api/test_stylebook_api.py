@@ -2327,7 +2327,7 @@ def test_patch_canonical_geometry_writes_postgis_and_h3(
     try:
         r = client.patch(
             f"/v1/stylebooks/default/canonical-locations/{cid}/geometry",
-            json={"geometry_json": gj},
+            json={"geometry_json": gj, "geometry_kind": "caller_box"},
         )
         assert r.status_code == 200
     finally:
@@ -2340,6 +2340,8 @@ def test_patch_canonical_geometry_writes_postgis_and_h3(
         assert row.geometry is not None
         assert str(row.geometry).startswith("POLYGON")
         assert row.h3_cell
+        # The drawing editor sends caller_box, and the write stores that label.
+        assert row.geometry_kind == "caller_box"
 
 
 def test_apply_canonical_geometry_to_linked_saved_places(

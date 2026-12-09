@@ -120,6 +120,9 @@ class PatchCanonicalLocationBody(BaseModel):
 
 class PatchCanonicalGeometryBody(BaseModel):
     geometry_json: dict[str, Any] | None = None
+    # Only the drawing editor sends a label, and it can only say "caller_box". Any other
+    # kind is derived from the shape, so a client cannot label an estimate as a boundary.
+    geometry_kind: Literal["caller_box"] | None = None
 
 
 class ApplyCanonicalGeometryBody(BaseModel):
@@ -611,7 +614,12 @@ def patch_canonical_location_geometry(
     if canon is None or int(canon.stylebook_id) != int(sb.id):
         raise HTTPException(status_code=404, detail="Canonical location not found")
     try:
-        assign_geojson_geometry(session, canon, body.geometry_json)
+        assign_geojson_geometry(
+            session,
+            canon,
+            body.geometry_json,
+            geometry_kind=body.geometry_kind,
+        )
     except GeometryBindError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     canon.updated_at = datetime.now(UTC)

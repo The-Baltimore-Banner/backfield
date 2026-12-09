@@ -16,6 +16,7 @@ from backfield_entities.entities.location.geometry_apply import (
     substrate_has_editorial_geometry_override,
 )
 from backfield_entities.geo.geometry_bind import geometry_bind_value, geometry_is_geography_safe
+from backfield_entities.geo.geometry_kind import geometry_kind_for_stored, normalize_geometry_kind
 from backfield_entities.geo.h3_index import derive_h3_index
 from backfield_entities.ingest.geocode_cache.fingerprint import (
     substrate_location_cache_query_fingerprint,
@@ -97,6 +98,7 @@ def _upsert_location_cache(
     entry: dict[str, Any],
     geocode_type: str | None,
     geocode_layer: str | None = None,
+    geometry_kind: str | None = None,
     geocode_result: dict[str, Any] | None,
     geometry_json: dict[str, Any] | None,
     geometry_value: object | None,
@@ -142,6 +144,7 @@ def _upsert_location_cache(
         location_type=location_type,
         geocode_type=geocode_type,
         geocode_layer=geocode_layer,
+        geometry_kind=geometry_kind,
         formatted_address=formatted_address,
         geometry=geometry_value,
         geometry_type=geometry_type_str,
@@ -199,6 +202,7 @@ def _merge_location_cache_row(
     row.location_type = candidate.location_type or row.location_type
     row.geocode_type = candidate.geocode_type or row.geocode_type
     row.geocode_layer = candidate.geocode_layer or row.geocode_layer
+    row.geometry_kind = candidate.geometry_kind or row.geometry_kind
     row.formatted_address = candidate.formatted_address or row.formatted_address
     row.geometry = candidate.geometry or row.geometry
     row.geometry_type = candidate.geometry_type or row.geometry_type
@@ -519,6 +523,15 @@ def _geocode_layer_from_entry(entry: dict[str, Any]) -> str | None:
     return None
 
 
+def _geometry_kind_from_entry(entry: dict[str, Any]) -> str | None:
+    """The kind the geocode agent labeled the result with, or None when absent or unknown."""
+    geocode = entry.get("geocode") if isinstance(entry.get("geocode"), dict) else None
+    result = geocode.get("result") if geocode and isinstance(geocode.get("result"), dict) else None
+    if not result:
+        return None
+    return normalize_geometry_kind(result.get("geometry_kind"))
+
+
 def _geocode_meta_from_entry(entry: dict[str, Any]) -> tuple[str | None, dict[str, Any] | None]:
     geocode = entry.get("geocode") if isinstance(entry.get("geocode"), dict) else None
     if not geocode:
@@ -618,6 +631,7 @@ def _apply_substrate_location_merge(
     fingerprint: str,
     geocode_type: str | None,
     geocode_layer: str | None = None,
+    geometry_kind: str | None = None,
     formatted_address: str | None,
     details: dict[str, Any],
     geometry_value: object | None,
@@ -645,6 +659,7 @@ def _apply_substrate_location_merge(
         loc.external_id = None
         loc.geocode_type = None
         loc.geocode_layer = None
+        loc.geometry_kind = None
         loc.formatted_address = None
         loc.geometry = None
         loc.geometry_type = None
@@ -657,6 +672,7 @@ def _apply_substrate_location_merge(
         loc.external_id = external_id or loc.external_id
         loc.geocode_type = geocode_type or loc.geocode_type
         loc.geocode_layer = geocode_layer or loc.geocode_layer
+        loc.geometry_kind = geometry_kind or loc.geometry_kind
         loc.formatted_address = formatted_address or loc.formatted_address
         if not keep_editorial_geometry:
             loc.geometry = geometry_value or loc.geometry
@@ -685,6 +701,7 @@ class _LocationEntryFields:
     formatted_address: str | None
     geocode_type: str | None
     geocode_layer: str | None
+    geometry_kind: str | None
     geocode_result: dict[str, Any] | None
     authoritative_rejection: bool
     external_source: str | None
@@ -716,6 +733,13 @@ def _location_fields_for_entry(
     formatted_address = _formatted_address_from_entry(entry)
     geocode_layer = _geocode_layer_from_entry(entry)
     geocode_type, geocode_result = _geocode_meta_from_entry(entry)
+    # A stored geometry always gets a kind. When the agent did not label it, derive one
+    # from the geocoder and the shape, so an unlabeled place is never written.
+    geometry_kind = (
+        _geometry_kind_from_entry(entry) or geometry_kind_for_stored(geocode_type, geometry_json)
+        if geometry_json is not None
+        else None
+    )
     disposition = str(entry.get("geocode_disposition") or "").strip().lower()
     authoritative_rejection = bucket == "needs_review" and (
         geocoded is False
@@ -730,6 +754,7 @@ def _location_fields_for_entry(
         h3_resolution = None
         formatted_address = None
         geocode_layer = None
+        geometry_kind = None
         geocode_type = None
         geocode_result = None
 
@@ -762,6 +787,7 @@ def _location_fields_for_entry(
         formatted_address=formatted_address,
         geocode_type=geocode_type,
         geocode_layer=geocode_layer,
+        geometry_kind=geometry_kind,
         geocode_result=geocode_result,
         authoritative_rejection=authoritative_rejection,
         external_source=external_source,
@@ -794,6 +820,7 @@ def _upsert_location(
     formatted_address = fields.formatted_address
     geocode_type = fields.geocode_type
     geocode_layer = fields.geocode_layer
+    geometry_kind = fields.geometry_kind
     geocode_result = fields.geocode_result
     authoritative_rejection = fields.authoritative_rejection
     external_source = fields.external_source
@@ -844,6 +871,7 @@ def _upsert_location(
             identity_fingerprint=fingerprint,
             geocode_type=geocode_type,
             geocode_layer=geocode_layer,
+            geometry_kind=geometry_kind,
             formatted_address=formatted_address,
             source_kind="agate_geocode",
             source_details_json=details,
@@ -883,6 +911,7 @@ def _upsert_location(
                 fingerprint=fingerprint,
                 geocode_type=geocode_type,
                 geocode_layer=geocode_layer,
+                geometry_kind=geometry_kind,
                 formatted_address=formatted_address,
                 details=details,
                 geometry_value=geometry_value,
@@ -906,6 +935,7 @@ def _upsert_location(
                 entry=entry,
                 geocode_type=geocode_type,
                 geocode_layer=geocode_layer,
+                geometry_kind=geometry_kind,
                 geocode_result=geocode_result if isinstance(geocode_result, dict) else None,
                 geometry_json=geometry_json,
                 geometry_value=geometry_value,
@@ -937,6 +967,7 @@ def _upsert_location(
         fingerprint=fingerprint,
         geocode_type=geocode_type,
         geocode_layer=geocode_layer,
+        geometry_kind=geometry_kind,
         formatted_address=formatted_address,
         details=details,
         geometry_value=geometry_value,
@@ -958,6 +989,7 @@ def _upsert_location(
             entry=entry,
             geocode_type=geocode_type,
             geocode_layer=geocode_layer,
+            geometry_kind=geometry_kind,
             geocode_result=geocode_result if isinstance(geocode_result, dict) else None,
             geometry_json=geometry_json,
             geometry_value=geometry_value,

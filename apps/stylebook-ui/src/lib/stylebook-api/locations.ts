@@ -273,12 +273,16 @@ export async function updateCanonicalLocationGeometry(
   canonicalId: string,
   stylebookSlug: string,
   geometryJson: Record<string, unknown> | null,
+  geometryKind?: "caller_box",
 ): Promise<{ message: string; id: string }> {
   return stylebookJsonFetch<{ message: string; id: string }>(
     `/v1/stylebooks/${encodeURIComponent(stylebookSlug)}/canonical-locations/${encodeURIComponent(
       canonicalId,
     )}/geometry`,
-    { method: "PATCH", body: JSON.stringify({ geometry_json: geometryJson }) },
+    {
+      method: "PATCH",
+      body: JSON.stringify({ geometry_json: geometryJson, geometry_kind: geometryKind }),
+    },
   )
 }
 

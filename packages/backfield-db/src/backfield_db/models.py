@@ -742,6 +742,7 @@ class StylebookLocationCanonical(SQLModel, table=True):
         default=None,
         sa_column=Column(JSON, nullable=True),
     )
+    geometry_kind: str | None = Field(default=None, sa_column=Column(Text, nullable=True))
     h3_cell: str | None = Field(default=None, sa_column=Column(Text, nullable=True))
     h3_resolution: int | None = Field(default=None, sa_column=Column(Integer, nullable=True))
     country_code: str | None = Field(default=None, sa_column=Column(Text, nullable=True))
@@ -1728,6 +1729,7 @@ class SubstrateLocation(SQLModel, table=True):
         default=None,
         sa_column=Column(JSON, nullable=True),
     )
+    geometry_kind: str | None = Field(default=None, sa_column=Column(Text, nullable=True))
     h3_cell: str | None = Field(default=None, sa_column=Column(Text, nullable=True))
     h3_resolution: int | None = Field(default=None, sa_column=Column(Integer, nullable=True))
     # GeocodeAgent structured router audit (from ``agate_geocode_router_audit``).
@@ -2244,6 +2246,7 @@ class SubstrateLocationCache(SQLModel, table=True):
         default=None,
         sa_column=Column(JSON, nullable=True),
     )
+    geometry_kind: str | None = Field(default=None, sa_column=Column(Text, nullable=True))
     h3_cell: str | None = Field(default=None, sa_column=Column(Text, nullable=True))
     h3_resolution: int | None = Field(default=None, sa_column=Column(Integer, nullable=True))
     response_payload_json: dict | None = Field(

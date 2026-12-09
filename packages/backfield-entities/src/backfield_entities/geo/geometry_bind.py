@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Protocol
 
+from backfield_entities.geo.geometry_kind import geometry_kind_for_stored, normalize_geometry_kind
 from backfield_entities.geo.h3_index import apply_h3_fields
 from sqlmodel import Session
 
@@ -201,17 +202,23 @@ def assign_geojson_geometry(
     session: Session,
     row: HasLocationGeometry,
     geometry_json: dict[str, Any] | None,
+    *,
+    geometry_kind: str | None = None,
 ) -> None:
     """Write GeoJSON, PostGIS, type, and H3 onto a canonical or saved-place row.
 
     When ``geometry_json`` is provided it must convert to a PostGIS bind value; otherwise
     this raises :class:`GeometryBindError` so callers never leave GeoJSON/H3 updated while
     ``geometry`` is cleared (article geo-search keys off PostGIS).
+
+    ``geometry_kind`` is the caller's label (for example ``caller_box`` on the editor
+    path). When the caller passes None, the kind is derived from the shape alone.
     """
     if geometry_json is None:
         row.geometry_json = None
         row.geometry = None
         row.geometry_type = None
+        row.geometry_kind = None
         row.h3_cell = None
         row.h3_resolution = None
         return
@@ -227,6 +234,9 @@ def assign_geojson_geometry(
     gt = normalize_geojson_type(copied.get("type")) or copied.get("type")
     row.geometry_type = str(gt) if gt else None
     row.geometry = bind
+    row.geometry_kind = normalize_geometry_kind(geometry_kind) or geometry_kind_for_stored(
+        None, copied
+    )
     cell, resolution = apply_h3_fields(geometry_json=copied)
     row.h3_cell = cell
     row.h3_resolution = resolution

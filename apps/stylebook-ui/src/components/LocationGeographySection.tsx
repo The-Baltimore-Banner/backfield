@@ -202,7 +202,14 @@ export default function LocationGeographySection({
   const saveGeometry = async () => {
     setGeometrySaving(true)
     try {
-      await updateCanonicalLocationGeometry(canonicalId, stylebookSlug, geometryDraft)
+      // A shape changed by hand in the editor is a caller box. An unchanged shape keeps no new label.
+      const drawnInEditor = JSON.stringify(geometryDraft) !== JSON.stringify(geometry)
+      await updateCanonicalLocationGeometry(
+        canonicalId,
+        stylebookSlug,
+        geometryDraft,
+        drawnInEditor ? "caller_box" : undefined,
+      )
       setGeometryEditing(false)
       setGeometryAddMode(null)
       setRectanglePreview(null)
