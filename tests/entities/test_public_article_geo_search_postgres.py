@@ -519,3 +519,52 @@ def test_a_point_outside_the_radius_is_still_excluded() -> None:
             )
         finally:
             _cleanup(session, project_id)
+
+
+# --- E1: a state-sized box must not answer a small radius from outside it -----
+#
+# The proximity arm matches a NULL or coextensive extent by distance to the
+# stored shape. A state-sized box whose center sits outside it must still fail a
+# small radius. The control radius shows the same box does match when the search
+# reaches it, so the negative result is not a search that finds nothing.
+#
+# Center is 2 degrees west of the box's west edge: about 108 miles at 39N.
+
+_OUTSIDE_CENTER_LNG = CENTER_LNG - 4.0  # box west edge is CENTER_LNG - 2.0
+
+
+@requires_postgres
+@pytest.mark.parametrize("extent", [None, "coextensive"])
+def test_state_sized_box_with_center_outside_does_not_match_small_radius(
+    extent: str | None,
+) -> None:
+    engine = create_engine(_DATABASE_URL, pool_pre_ping=True)
+    suffix = uuid4().hex[:12]
+    with Session(engine) as session:
+        project_id, article_id = _seed_one_area(
+            session, suffix, extent=extent, **_SURROUNDING
+        )
+        try:
+            def _found(radius_miles: float) -> set[int]:
+                params = PublicArticleGeoSearchParams(
+                    mode=PublicArticleGeoSearchMode.point,
+                    center_lng=_OUTSIDE_CENTER_LNG,
+                    center_lat=CENTER_LAT,
+                    radius_miles=radius_miles,
+                )
+                items, _total = search_public_articles_by_geo(
+                    session, project_id=project_id, params=params
+                )
+                return {int(item.id) for item in items}
+
+            control = _found(150.0)
+            assert article_id in control, (
+                "control: a 150-mile radius must reach the box from outside it, "
+                "or the negative result below proves nothing"
+            )
+            assert article_id not in _found(2.0), (
+                "a 2-mile radius centered about 108 miles outside a state-sized "
+                "box matched it"
+            )
+        finally:
+            _cleanup(session, project_id)
