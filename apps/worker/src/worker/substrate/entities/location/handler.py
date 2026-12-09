@@ -35,6 +35,7 @@ from worker.substrate.canonical.parallel_llm import (
 )
 from worker.substrate.entities.location.mentions import (
     _upsert_mention_and_occurrence,
+    demote_container_mentions_for_article,
     dispose_orphan_substrates_after_retired_mentions,
     retire_stale_article_mentions_for_rerun,
 )
@@ -395,6 +396,12 @@ class LocationPersistHandler:
                     retired_mentions,
                     substrates_disposed,
                 )
+
+        # Every live mention for this article now exists and stale ones are gone,
+        # so this is the first point where "does it contain the story's own
+        # focus?" can be answered. Must run after retirement: a mention retired
+        # above is not evidence of a narrower focus.
+        demote_container_mentions_for_article(session, article_id=int(ctx.article_id))
 
         removed = retired_mentions
         disposed = substrates_disposed
