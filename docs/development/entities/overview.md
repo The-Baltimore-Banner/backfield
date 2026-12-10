@@ -142,6 +142,15 @@ bind bug) can be repaired with
 `uv run python scripts/rebind_location_postgis_geometry.py` (dry-run by default; `--apply`
 to commit). That script is intentionally not a `backfield` CLI subcommand.
 
+Every stored geometry has a `geometry_kind` on its row: `boundary`, `viewport_box`, `llm_box`,
+`caller_box`, or `line`. A point has no kind (NULL). An LLM estimate is always `llm_box`. A
+rectangle drawn in the Stylebook editor is `caller_box`. The kind is set when the row is written.
+Rows that existed before the column was added have no kind until the backfill runs. To run it,
+set `BACKFIELD_DATABASE_URL_DIRECT` and run `uv run python -m backfield_entities.geo.geometry_kind_backfill`.
+It is re-runnable: a second run changes no row. It never overwrites a label that is already set,
+and each write is guarded, so a concurrent write wins. Stop stylebook edits only if you need an exact
+count; the guard already protects those rows.
+
 Occurrence offsets are written only for a normalization-equivalent article slice.
 When whitespace or encoding artifacts cannot be mapped back exactly, the evidence
 text remains but its offsets are null.

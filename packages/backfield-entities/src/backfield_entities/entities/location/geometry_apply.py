@@ -107,7 +107,7 @@ def apply_canonical_geometry_to_substrates(
             skipped.append(GeometryApplySkip(id=sid, reason=SKIP_NOT_LINKED))
             continue
         gj = dict(canon.geometry_json) if isinstance(canon.geometry_json, dict) else None
-        assign_geojson_geometry(session, loc, gj)
+        assign_geojson_geometry(session, loc, gj, geometry_kind=canon.geometry_kind)
         mark_geometry_editorial_override(loc)
         loc.updated_at = now
         session.add(loc)

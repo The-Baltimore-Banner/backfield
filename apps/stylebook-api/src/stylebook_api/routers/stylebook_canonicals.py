@@ -118,8 +118,24 @@ class PatchCanonicalLocationBody(BaseModel):
     status: str | None = None
 
 
+def _same_shape(incoming: Any, stored: Any) -> bool:
+    """True when two GeoJSON objects have the same type and coordinates.
+
+    Other members (a bbox, a foreign member, key order) do not change the shape, so they
+    must not change the kind either.
+    """
+    if not isinstance(incoming, dict) or not isinstance(stored, dict):
+        return False
+    return incoming.get("type") == stored.get("type") and incoming.get("coordinates") == stored.get(
+        "coordinates"
+    )
+
+
 class PatchCanonicalGeometryBody(BaseModel):
     geometry_json: dict[str, Any] | None = None
+    # Only the drawing editor sends a label, and it can only say "caller_box". Any other
+    # kind is derived from the shape, so a client cannot label an estimate as a boundary.
+    geometry_kind: Literal["caller_box"] | None = None
 
 
 class ApplyCanonicalGeometryBody(BaseModel):
@@ -176,9 +192,7 @@ def _min_mentions_subquery(*, project_ids: list[int], min_mentions: int) -> Any:
     )
 
 
-def _activity_order_columns(
-    *, project_ids: list[int]
-) -> tuple[Any, ...]:
+def _activity_order_columns(*, project_ids: list[int]) -> tuple[Any, ...]:
     """Order by latest catalog edit or latest linked substrate update in scope (desc)."""
     max_sub_updated = (
         select(func.max(col(SubstrateLocation.updated_at)))
@@ -287,8 +301,7 @@ def list_canonical_locations(
     project: str | None = Query(
         None,
         description=(
-            "Optional project slug to filter evidence/counts "
-            "(canonicals remain stylebook-scoped)."
+            "Optional project slug to filter evidence/counts (canonicals remain stylebook-scoped)."
         ),
     ),
     q: str | None = None,
@@ -325,10 +338,12 @@ def list_canonical_locations(
     filters = list(_canonical_filters(stylebook_id=int(sb.id), q=q, type_filter=type_filter))
     if min_mentions > 0:
         filters.append(
-            col(StylebookLocationCanonical.id).in_(_min_mentions_subquery(
-                project_ids=project_ids,
-                min_mentions=min_mentions,
-            ))
+            col(StylebookLocationCanonical.id).in_(
+                _min_mentions_subquery(
+                    project_ids=project_ids,
+                    min_mentions=min_mentions,
+                )
+            )
         )
     total = int(
         session.scalar(select(func.count()).select_from(StylebookLocationCanonical).where(*filters))
@@ -419,8 +434,7 @@ def get_canonical_location(
     project: str | None = Query(
         None,
         description=(
-            "Optional project slug to filter evidence/counts "
-            "(default: all visible projects)."
+            "Optional project slug to filter evidence/counts (default: all visible projects)."
         ),
     ),
     session: Session = Depends(get_session),
@@ -611,7 +625,15 @@ def patch_canonical_location_geometry(
     if canon is None or int(canon.stylebook_id) != int(sb.id):
         raise HTTPException(status_code=404, detail="Canonical location not found")
     try:
-        assign_geojson_geometry(session, canon, body.geometry_json)
+        # An unchanged shape keeps the kind it already has, whatever label the caller sends.
+        # Dict equality ignores key order, so a reordered copy of the same shape counts as
+        # unchanged. A changed shape takes the caller's label, or the shape's own kind.
+        unchanged = _same_shape(body.geometry_json, canon.geometry_json)
+        if unchanged and canon.geometry_kind is not None:
+            kind = canon.geometry_kind
+        else:
+            kind = body.geometry_kind
+        assign_geojson_geometry(session, canon, body.geometry_json, geometry_kind=kind)
     except GeometryBindError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     canon.updated_at = datetime.now(UTC)
@@ -650,8 +672,7 @@ def apply_canonical_location_geometry_to_substrates(
     project: str | None = Query(
         None,
         description=(
-            "Optional project slug to limit visible saved places "
-            "(default: all visible projects)."
+            "Optional project slug to limit visible saved places (default: all visible projects)."
         ),
     ),
     session: Session = Depends(get_session),
@@ -953,4 +974,3 @@ def list_canonical_location_mentions(
         limit=limit,
         offset=offset,
     )
-
