@@ -2429,6 +2429,49 @@ def test_a_caller_box_label_on_a_point_is_refused(
         assert r.status_code == 400
     finally:
         app.dependency_overrides.pop(get_auth_dep, None)
+    with Session(engine) as s:
+        row = s.get(StylebookLocationCanonical, cid)
+        assert row is not None
+        # The rejected write changed nothing, so the polygon and its null kind remain.
+        assert row.geometry_type == "Polygon"
+        assert row.geometry_kind is None
+
+
+def test_reordered_keys_on_an_unchanged_shape_keep_the_stored_kind(
+    client: TestClient, stylebook_test_engine: Engine
+) -> None:
+    """Finding 3: an explicit label on an unchanged shape does not override the stored kind."""
+    engine = stylebook_test_engine
+    gj: dict = {
+        "type": "Polygon",
+        "coordinates": [
+            [[-87.8, 41.7], [-87.6, 41.7], [-87.6, 41.9], [-87.8, 41.9], [-87.8, 41.7]]
+        ],
+    }
+    reordered = {"coordinates": gj["coordinates"], "type": "Polygon"}
+    cid, admin_id = _canonical_with_kind_and_admin(
+        engine, slug=f"order-kind-{uuid4().hex[:8]}", geometry=gj, kind="llm_box"
+    )
+
+    def _admin_auth() -> dict[str, Any]:
+        with Session(engine) as s:
+            u = s.get(BackfieldUser, admin_id)
+            assert u is not None
+            return _session_auth_for_user(u, org_id=1, org_role="org_admin")
+
+    app.dependency_overrides[get_auth_dep] = _admin_auth
+    try:
+        r = client.patch(
+            f"/v1/stylebooks/default/canonical-locations/{cid}/geometry",
+            json={"geometry_json": reordered, "geometry_kind": "caller_box"},
+        )
+        assert r.status_code == 200
+    finally:
+        app.dependency_overrides.pop(get_auth_dep, None)
+    with Session(engine) as s:
+        row = s.get(StylebookLocationCanonical, cid)
+        assert row is not None
+        assert row.geometry_kind == "llm_box"
 
 
 def test_apply_canonical_geometry_to_linked_saved_places(

@@ -168,7 +168,18 @@ def _kind_for_canonical(
     return resolve_stored_kind(None, canonical_json)
 
 
-def _backfill_canonicals(session: Session, *, stylebook_id: int | None) -> TableBackfillCount:
+def _backfill_canonicals(
+    session: Session,
+    *,
+    project_id: int | None,
+    stylebook_id: int | None,
+) -> TableBackfillCount:
+    """Label canonicals in scope.
+
+    A canonical has no project column. It belongs to a project through its primary saved
+    place. So a project-scoped run touches only canonicals whose primary place is in that
+    project, and a project-only run never reaches another stylebook.
+    """
     table = StylebookLocationCanonical.__table__
     count = TableBackfillCount()
     after_id: Any = None
@@ -176,6 +187,11 @@ def _backfill_canonicals(session: Session, *, stylebook_id: int | None) -> Table
         statement = select(
             table.c.id, cast(table.c.geometry_json, Text), table.c.primary_substrate_location_id
         ).where(table.c.geometry_kind.is_(None))
+        if project_id is not None:
+            in_project = select(SubstrateLocation.__table__.c.id).where(
+                SubstrateLocation.__table__.c.project_id == project_id
+            )
+            statement = statement.where(table.c.primary_substrate_location_id.in_(in_project))
         if stylebook_id is not None:
             statement = statement.where(table.c.stylebook_id == stylebook_id)
         if after_id is not None:
@@ -212,7 +228,7 @@ def backfill_geometry_kind(
         scope_value=scope.project_id,
     )
     report.tables["stylebook_location_canonical"] = _backfill_canonicals(
-        session, stylebook_id=scope.stylebook_id
+        session, project_id=scope.project_id, stylebook_id=scope.stylebook_id
     )
     return report
 

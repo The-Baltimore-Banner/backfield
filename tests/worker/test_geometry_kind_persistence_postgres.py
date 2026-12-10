@@ -70,9 +70,12 @@ def scratch_project() -> Any:
     with Session(engine) as session:
         project_id = _project(session)
     yield engine, project_id
+    from backfield_db import SubstrateLocationCache
+
     with Session(engine) as session:
-        table = SubstrateLocation.__table__
-        session.execute(table.delete().where(table.c.project_id == project_id))
+        for model in (SubstrateLocationCache, SubstrateLocation):
+            table = model.__table__
+            session.execute(table.delete().where(table.c.project_id == project_id))
         session.commit()
 
 
@@ -214,3 +217,138 @@ def test_a_new_llm_row_is_persisted_with_its_kind(scratch_project: Any) -> None:
         ),
     )
     assert _reload(engine, location_id).geometry_kind == "llm_box"
+
+
+@requires_postgres
+def test_an_identical_polygon_keeps_its_stored_llm_box_kind(scratch_project: Any) -> None:
+    """Merge rule: the same shape keeps its stored kind, even when a non-LLM geocoder reports it."""
+    engine, project_id = scratch_project
+    cid = f"identical-{uuid4().hex[:8]}"
+    location_id = _upsert(
+        engine,
+        project_id,
+        _entry(canonical_id=cid, geocode_type="natural_llm_estimate", geometry=_LLM_POLYGON),
+    )
+    assert _reload(engine, location_id).geometry_kind == "llm_box"
+
+    same = _upsert(
+        engine,
+        project_id,
+        _entry(canonical_id=cid, geocode_type="nominatim_natural", geometry=_LLM_POLYGON),
+    )
+    assert same == location_id
+    row = _reload(engine, same)
+    assert row.geometry_json == _LLM_POLYGON
+    assert row.geometry_kind == "llm_box"
+
+
+def _cache_candidate(geometry: dict[str, Any] | None, geocode_type: str, kind: str | None) -> Any:
+    from backfield_db import SubstrateLocationCache
+
+    return SubstrateLocationCache(
+        project_id=0,
+        query_text="Druid Hill Park",
+        normalized_query="druid hill park",
+        query_fingerprint="unused",
+        location_name="Druid Hill Park",
+        geocode_type=geocode_type,
+        geometry_json=geometry,
+        geometry_type=geometry.get("type") if geometry else None,
+        geometry_kind=kind,
+    )
+
+
+def _cache_row(engine: Any, project_id: int, geometry: dict[str, Any], kind: str) -> int:
+    from backfield_db import SubstrateLocationCache
+
+    with Session(engine) as session:
+        row = SubstrateLocationCache(
+            project_id=project_id,
+            query_text="Druid Hill Park",
+            normalized_query="druid hill park",
+            query_fingerprint=f"cache-{uuid4()}",
+            location_name="Druid Hill Park",
+            geocode_type="natural_llm_estimate",
+            geometry_json=geometry,
+            geometry_type=geometry.get("type"),
+            geometry_kind=kind,
+        )
+        session.add(row)
+        session.commit()
+        session.refresh(row)
+        return int(row.id)  # type: ignore[arg-type]
+
+
+@requires_postgres
+def test_cache_merge_keeps_the_kind_of_an_identical_polygon(scratch_project: Any) -> None:
+    from datetime import UTC, datetime
+
+    from backfield_db import SubstrateLocationCache
+    from worker.substrate.entities.location.upsert import _merge_location_cache_row
+
+    engine, project_id = scratch_project
+    row_id = _cache_row(engine, project_id, _LLM_POLYGON, "llm_box")
+    with Session(engine) as session:
+        row = session.get(SubstrateLocationCache, row_id)
+        assert row is not None
+        _merge_location_cache_row(
+            row,
+            _cache_candidate(_LLM_POLYGON, "nominatim_natural", "viewport_box"),
+            now=datetime.now(UTC),
+        )
+        session.commit()
+    with Session(engine) as session:
+        assert session.get(SubstrateLocationCache, row_id).geometry_kind == "llm_box"  # type: ignore[union-attr]
+
+
+@requires_postgres
+def test_cache_merge_with_a_point_clears_the_polygon_kind(scratch_project: Any) -> None:
+    from datetime import UTC, datetime
+
+    from backfield_db import SubstrateLocationCache
+    from worker.substrate.entities.location.upsert import _merge_location_cache_row
+
+    engine, project_id = scratch_project
+    row_id = _cache_row(engine, project_id, _LLM_POLYGON, "llm_box")
+    with Session(engine) as session:
+        row = session.get(SubstrateLocationCache, row_id)
+        assert row is not None
+        _merge_location_cache_row(
+            row,
+            _cache_candidate(_POINT, "pelias_structured", None),
+            now=datetime.now(UTC),
+        )
+        session.commit()
+    with Session(engine) as session:
+        reloaded = session.get(SubstrateLocationCache, row_id)
+        assert reloaded is not None
+        assert reloaded.geometry_type == "Point"
+        assert reloaded.geometry_kind is None
+
+
+@requires_postgres
+def test_cache_merge_without_geometry_keeps_the_stored_geometry_and_kind(
+    scratch_project: Any,
+) -> None:
+    """Missing geometry in a new lookup must not erase the stored shape or its kind."""
+    from datetime import UTC, datetime
+
+    from backfield_db import SubstrateLocationCache
+    from worker.substrate.entities.location.upsert import _merge_location_cache_row
+
+    engine, project_id = scratch_project
+    row_id = _cache_row(engine, project_id, _LLM_POLYGON, "llm_box")
+    with Session(engine) as session:
+        row = session.get(SubstrateLocationCache, row_id)
+        assert row is not None
+        _merge_location_cache_row(
+            row,
+            _cache_candidate(None, "pelias_structured", None),
+            now=datetime.now(UTC),
+        )
+        session.commit()
+    with Session(engine) as session:
+        reloaded = session.get(SubstrateLocationCache, row_id)
+        assert reloaded is not None
+        assert reloaded.geometry_json == _LLM_POLYGON
+        assert reloaded.geometry_kind == "llm_box"

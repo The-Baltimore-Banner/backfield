@@ -141,6 +141,28 @@ export interface LocationGeographySectionProps {
   onGeometrySaved: () => void | Promise<void>
 }
 
+/** Compare two GeoJSON values by content. Key order does not matter. */
+function sameGeoJson(a: unknown, b: unknown): boolean {
+  if (a === b) return true
+  if (Array.isArray(a) && Array.isArray(b)) {
+    return a.length === b.length && a.every((item, i) => sameGeoJson(item, b[i]))
+  }
+  if (a && b && typeof a === "object" && typeof b === "object") {
+    const keysA = Object.keys(a as Record<string, unknown>)
+    const keysB = Object.keys(b as Record<string, unknown>)
+    return (
+      keysA.length === keysB.length &&
+      keysA.every((key) =>
+        sameGeoJson(
+          (a as Record<string, unknown>)[key],
+          (b as Record<string, unknown>)[key],
+        ),
+      )
+    )
+  }
+  return false
+}
+
 export default function LocationGeographySection({
   canonicalId,
   stylebookSlug,
@@ -203,7 +225,7 @@ export default function LocationGeographySection({
     setGeometrySaving(true)
     try {
       // A shape changed by hand in the editor is a caller box. An unchanged shape keeps no new label.
-      const drawnInEditor = JSON.stringify(geometryDraft) !== JSON.stringify(geometry)
+      const drawnInEditor = !sameGeoJson(geometryDraft, geometry)
       await updateCanonicalLocationGeometry(
         canonicalId,
         stylebookSlug,

@@ -205,9 +205,12 @@ def _merge_location_cache_row(
     row.formatted_address = candidate.formatted_address or row.formatted_address
     row.geometry = candidate.geometry or row.geometry
     row.geometry_type = candidate.geometry_type or row.geometry_type
+    previous_geometry_json = row.geometry_json
     row.geometry_json = candidate.geometry_json or row.geometry_json
-    # The kind follows the geometry. A kept geometry keeps its kind.
-    if candidate.geometry_json:
+    # The kind follows the geometry. An identical shape keeps its stored kind.
+    if candidate.geometry_json and (
+        candidate.geometry_json != previous_geometry_json or row.geometry_kind is None
+    ):
         row.geometry_kind = candidate.geometry_kind
     row.h3_cell = candidate.h3_cell or row.h3_cell
     row.h3_resolution = (
@@ -676,12 +679,15 @@ def _apply_substrate_location_merge(
         loc.geocode_layer = geocode_layer or loc.geocode_layer
         loc.formatted_address = formatted_address or loc.formatted_address
         if not keep_editorial_geometry:
+            previous_geometry_json = loc.geometry_json
             loc.geometry = geometry_value or loc.geometry
             loc.geometry_type = geometry_type_str or loc.geometry_type
             loc.geometry_json = geometry_json or loc.geometry_json
-            # The kind follows the geometry. A kept geometry keeps its kind, and a new
-            # geometry (even a point, whose kind is None) replaces the old one.
-            if geometry_json:
+            # The kind follows the geometry. An identical shape keeps its stored kind. A
+            # changed shape takes the incoming kind, and a point's kind is None.
+            if geometry_json and (
+                geometry_json != previous_geometry_json or loc.geometry_kind is None
+            ):
                 loc.geometry_kind = geometry_kind
     if geometry_json is not None and not clear_geocode_identity and not keep_editorial_geometry:
         loc.h3_cell = h3_cell

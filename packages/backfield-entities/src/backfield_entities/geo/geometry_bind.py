@@ -235,19 +235,21 @@ def assign_geojson_geometry(
             f"Could not convert GeoJSON to PostGIS geometry (type={copied.get('type')!r})."
         )
 
-    row.geometry_json = copied
-    gt = normalize_geojson_type(copied.get("type")) or copied.get("type")
-    row.geometry_type = str(gt) if gt else None
-    row.geometry = bind
+    # Validate everything before the first write, so a rejected call leaves the row as it was.
+    kind = geometry_kind_for_stored(None, copied)
     if geometry_kind is not None:
         explicit = normalize_geometry_kind(geometry_kind)
         if explicit is None or not kind_fits_shape(explicit, copied):
             raise GeometryBindError(
                 f"Geometry kind {geometry_kind!r} does not fit a {copied.get('type')!r} shape."
             )
-        row.geometry_kind = explicit
-    else:
-        row.geometry_kind = geometry_kind_for_stored(None, copied)
+        kind = explicit
+
+    row.geometry_json = copied
+    gt = normalize_geojson_type(copied.get("type")) or copied.get("type")
+    row.geometry_type = str(gt) if gt else None
+    row.geometry = bind
+    row.geometry_kind = kind
     cell, resolution = apply_h3_fields(geometry_json=copied)
     row.h3_cell = cell
     row.h3_resolution = resolution

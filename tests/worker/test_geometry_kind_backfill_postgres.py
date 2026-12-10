@@ -301,3 +301,96 @@ def test_guarded_update_loses_to_a_concurrent_label() -> None:
         session.commit()
     assert rowcount == 0
     assert _kind(engine, SubstrateLocation, target) == "caller_box"
+
+
+@requires_postgres
+def test_a_project_only_run_leaves_other_stylebooks_and_orphan_canonicals_unlabeled() -> None:
+    """A project-only run touches only canonicals whose primary place is in that project."""
+    engine = create_engine(_DATABASE_URL)
+    with Session(engine) as session:
+        project_id, stylebook_id = _project(session, uuid4().hex[:8])
+        in_project = _location(session, project_id, "In Project", _TILTED, "nominatim")
+        labeled_canon = _canonical(session, stylebook_id, _TILTED, in_project)
+        orphan_canon = _canonical(session, stylebook_id, _TILTED, None)
+        other_project, other_stylebook = _project(session, uuid4().hex[:8])
+        other_loc = _location(session, other_project, "Other Place", _TILTED, "nominatim")
+        other_canon = _canonical(session, other_stylebook, _TILTED, other_loc)
+
+    with Session(engine) as session:
+        backfill_geometry_kind(session, BackfillScope(project_id=project_id))
+
+    assert _kind(engine, StylebookLocationCanonical, labeled_canon) == "boundary"
+    assert _kind(engine, StylebookLocationCanonical, orphan_canon) is None
+    assert _kind(engine, StylebookLocationCanonical, other_canon) is None
+
+
+@requires_postgres
+def test_a_sql_null_geometry_json_is_counted_as_no_kind_and_stays_unlabeled() -> None:
+    from sqlalchemy import null
+
+    engine = create_engine(_DATABASE_URL)
+    with Session(engine) as session:
+        project_id, _ = _project(session, uuid4().hex[:8])
+        target = _location(session, project_id, "Sql Null", _TILTED, "nominatim")
+        session.execute(
+            SubstrateLocation.__table__.update()
+            .where(SubstrateLocation.__table__.c.id == target)
+            .values(geometry_json=null(), geometry=null(), geometry_type=null())
+        )
+        session.commit()
+    with Session(engine) as session:
+        report = backfill_geometry_kind(session, BackfillScope(project_id=project_id))
+    assert report.tables["substrate_location"].labeled == 0
+    assert report.tables["substrate_location"].skipped_no_kind >= 1
+    assert _kind(engine, SubstrateLocation, target) is None
+
+
+@requires_postgres
+def test_pagination_labels_every_row_across_small_batches(monkeypatch: pytest.MonkeyPatch) -> None:
+    from backfield_entities.geo import geometry_kind_backfill as backfill_module
+
+    monkeypatch.setattr(backfill_module, "BACKFILL_BATCH_SIZE", 2)
+    engine = create_engine(_DATABASE_URL)
+    with Session(engine) as session:
+        project_id, _ = _project(session, uuid4().hex[:8])
+        ids = [_location(session, project_id, f"Batch {n}", _TILTED, "nominatim") for n in range(5)]
+    with Session(engine) as session:
+        report = backfill_geometry_kind(session, BackfillScope(project_id=project_id))
+    assert report.tables["substrate_location"].labeled == 5
+    assert all(_kind(engine, SubstrateLocation, row_id) == "boundary" for row_id in ids)
+
+
+@requires_postgres
+def test_guarded_update_loses_to_a_concurrent_geometry_change() -> None:
+    """Two sessions: the backfill reads the shape, another writer changes only the geometry."""
+    from backfield_entities.geo.geometry_kind_backfill import _guarded_update
+    from sqlalchemy import Text, cast
+
+    engine = create_engine(_DATABASE_URL)
+    with Session(engine) as session:
+        project_id, _ = _project(session, uuid4().hex[:8])
+        target = _location(session, project_id, "Geometry Race", _TILTED, "nominatim")
+        expected_text = session.execute(
+            select(cast(SubstrateLocation.__table__.c.geometry_json, Text)).where(
+                SubstrateLocation.__table__.c.id == target
+            )
+        ).scalar_one()
+
+    with Session(engine) as session:
+        row = session.get(SubstrateLocation, target)
+        assert row is not None
+        row.geometry_json = _RECTANGLE
+        session.add(row)
+        session.commit()
+
+    with Session(engine) as session:
+        rowcount = _guarded_update(
+            session, SubstrateLocation.__table__, target, expected_text, "boundary"
+        )
+        session.commit()
+    assert rowcount == 0
+    with Session(engine) as session:
+        row = session.get(SubstrateLocation, target)
+        assert row is not None
+        assert row.geometry_json == _RECTANGLE
+        assert row.geometry_kind is None
