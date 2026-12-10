@@ -1,9 +1,7 @@
 """PostGIS coverage for the geometry-kind backfill.
 
-The backfill reads the stored ``geocode_type`` and the stored shape. It labels each
-unlabeled, non-point row, and a second run must find nothing to write. The rows below
-cover each kind, a point that must stay NULL, and a stylebook canonical whose kind
-comes from its primary saved place.
+Every test scopes the backfill to rows it creates (one project and one stylebook), so
+the shared dev database is not changed outside the test's own rows.
 
 These tests need ``BACKFIELD_DATABASE_URL_DIRECT`` pointing at PostgreSQL with PostGIS.
 """
@@ -23,8 +21,12 @@ from backfield_db import (
     SubstrateLocationCache,
 )
 from backfield_entities.geo.geometry_bind import assign_geojson_geometry
-from backfield_entities.geo.geometry_kind_backfill import backfill_geometry_kind
-from sqlmodel import Session, create_engine
+from backfield_entities.geo.geometry_kind_backfill import (
+    BackfillScope,
+    backfill_geometry_kind,
+)
+from sqlalchemy import Text, cast
+from sqlmodel import Session, create_engine, select
 
 from tests.project_helpers import project_ownership_fields
 
@@ -62,7 +64,9 @@ def _project(session: Session, suffix: str) -> tuple[int, int]:
     session.add(project)
     session.commit()
     session.refresh(project)
-    return int(project.id), int(project.stylebook_id)  # type: ignore[arg-type]
+    result = (int(project.id), int(project.stylebook_id))  # type: ignore[arg-type]
+    _CREATED.append(result)
+    return result
 
 
 def _location(
@@ -103,80 +107,197 @@ def _cache(
     return int(cache.id)  # type: ignore[arg-type]
 
 
-def _snapshot(session: Session, ids: dict[str, Any]) -> dict[str, str | None]:
-    locations = {
-        f"location:{key}": session.get(SubstrateLocation, value)
-        for key, value in ids.items()
-        if key.startswith("loc")
-    }
-    caches = {
-        f"cache:{key}": session.get(SubstrateLocationCache, value)
-        for key, value in ids.items()
-        if key.startswith("cache")
-    }
-    canonicals = {
-        f"canon:{key}": session.get(StylebookLocationCanonical, value)
-        for key, value in ids.items()
-        if key.startswith("canon")
-    }
-    rows = {**locations, **caches, **canonicals}
-    return {
-        label: (row.geometry_kind if row is not None else "missing") for label, row in rows.items()
-    }
+def _canonical(
+    session: Session,
+    stylebook_id: int,
+    geometry: dict[str, Any],
+    primary_id: int | None,
+) -> str:
+    canonical = StylebookLocationCanonical(
+        stylebook_id=stylebook_id,
+        label="Canon",
+        slug=f"canon-{uuid4().hex[:8]}",
+        location_type="neighborhood",
+        primary_substrate_location_id=primary_id,
+        status="active",
+    )
+    assign_geojson_geometry(session, canonical, geometry)
+    canonical.geometry_kind = None
+    session.add(canonical)
+    session.commit()
+    session.refresh(canonical)
+    return str(canonical.id)
+
+
+_CREATED: list[tuple[int, int]] = []
+
+
+@pytest.fixture(autouse=True)
+def _delete_created_rows() -> Any:
+    """Delete the rows each test created, so the dev DB keeps none of them."""
+    yield
+    if not _CREATED:
+        return
+    engine = create_engine(_DATABASE_URL)
+    with Session(engine) as session:
+        for project_id, stylebook_id in _CREATED:
+            for table in (SubstrateLocationCache.__table__, SubstrateLocation.__table__):
+                session.execute(table.delete().where(table.c.project_id == project_id))
+            session.execute(
+                StylebookLocationCanonical.__table__.delete().where(
+                    StylebookLocationCanonical.__table__.c.stylebook_id == stylebook_id
+                )
+            )
+        session.commit()
+    _CREATED.clear()
+
+
+def _kind(engine: Any, model: Any, row_id: Any) -> str | None:
+    with Session(engine) as session:
+        row = session.get(model, row_id)
+        assert row is not None
+        return row.geometry_kind
 
 
 @requires_postgres
 def test_backfill_labels_each_row_and_a_second_run_changes_nothing() -> None:
     engine = create_engine(_DATABASE_URL)
-    ids: dict[str, Any] = {}
     with Session(engine) as session:
         project_id, stylebook_id = _project(session, uuid4().hex[:8])
-        ids["loc_llm"] = _location(session, project_id, "Llm Park", _TILTED, "natural_llm_estimate")
-        ids["loc_viewport"] = _location(
-            session, project_id, "View Park", _RECTANGLE, "nominatim_natural"
-        )
-        ids["loc_boundary"] = _location(session, project_id, "Bound Town", _TILTED, "nominatim")
-        ids["loc_line"] = _location(session, project_id, "Main St", _LINE, "pelias_street_union")
-        ids["loc_point"] = _location(session, project_id, "Corner", _POINT, "pelias_structured")
-        ids["cache_llm"] = _cache(session, project_id, "Llm Cache", _RECTANGLE, "region_llm")
-        ids["cache_point"] = _cache(session, project_id, "Point Cache", _POINT, "pelias_structured")
+        loc_llm = _location(session, project_id, "Llm Park", _TILTED, "natural_llm_estimate")
+        loc_viewport = _location(session, project_id, "View Park", _RECTANGLE, "nominatim_natural")
+        loc_boundary = _location(session, project_id, "Bound Town", _TILTED, "nominatim")
+        loc_line = _location(session, project_id, "Main St", _LINE, "pelias_street_union")
+        loc_point = _location(session, project_id, "Corner", _POINT, "pelias_structured")
+        cache_llm = _cache(session, project_id, "Llm Cache", _RECTANGLE, "region_llm")
+        cache_point = _cache(session, project_id, "Point Cache", _POINT, "pelias_structured")
+        canon_llm = _canonical(session, stylebook_id, _TILTED, loc_llm)
 
-        canonical = StylebookLocationCanonical(
-            stylebook_id=stylebook_id,
-            label="Canon Llm",
-            slug=f"canon-llm-{uuid4().hex[:8]}",
-            location_type="neighborhood",
-            primary_substrate_location_id=ids["loc_llm"],
-            status="active",
-        )
-        session.add(canonical)
-        session.commit()
-        session.refresh(canonical)
-        assign_geojson_geometry(session, canonical, _TILTED)
-        canonical.geometry_kind = None
-        session.add(canonical)
-        session.commit()
-        ids["canon_llm"] = str(canonical.id)  # canonical ids are UUID strings
+    scope = BackfillScope(project_id=project_id, stylebook_id=stylebook_id)
+    with Session(engine) as session:
+        first = backfill_geometry_kind(session, scope)
+    assert first.labeled_total == 6
+
+    assert _kind(engine, SubstrateLocation, loc_llm) == "llm_box"
+    assert _kind(engine, SubstrateLocation, loc_viewport) == "viewport_box"
+    assert _kind(engine, SubstrateLocation, loc_boundary) == "boundary"
+    assert _kind(engine, SubstrateLocation, loc_line) == "line"
+    assert _kind(engine, SubstrateLocation, loc_point) is None
+    assert _kind(engine, SubstrateLocationCache, cache_llm) == "llm_box"
+    assert _kind(engine, SubstrateLocationCache, cache_point) is None
+    assert _kind(engine, StylebookLocationCanonical, canon_llm) == "llm_box"
 
     with Session(engine) as session:
-        first = backfill_geometry_kind(session)
-    with Session(engine) as session:
-        after_first = _snapshot(session, ids)
-
-    with Session(engine) as session:
-        second = backfill_geometry_kind(session)
-    with Session(engine) as session:
-        after_second = _snapshot(session, ids)
-
-    assert first.labeled_total > 0
+        second = backfill_geometry_kind(session, scope)
     assert second.labeled_total == 0
-    assert after_second == after_first
+    assert _kind(engine, SubstrateLocation, loc_llm) == "llm_box"
 
-    assert after_first["location:loc_llm"] == "llm_box"
-    assert after_first["location:loc_viewport"] == "viewport_box"
-    assert after_first["location:loc_boundary"] == "boundary"
-    assert after_first["location:loc_line"] == "line"
-    assert after_first["location:loc_point"] is None
-    assert after_first["cache:cache_llm"] == "llm_box"
-    assert after_first["cache:cache_point"] is None
-    assert after_first["canon:canon_llm"] == "llm_box"
+
+@requires_postgres
+def test_canonical_with_an_imported_boundary_is_not_labeled_from_an_llm_primary() -> None:
+    """F4: the canonical's own shape decides. Its LLM primary does not."""
+    engine = create_engine(_DATABASE_URL)
+    with Session(engine) as session:
+        project_id, stylebook_id = _project(session, uuid4().hex[:8])
+        primary = _location(session, project_id, "Llm Primary", _TILTED, "natural_llm_estimate")
+        imported = _canonical(session, stylebook_id, _RECTANGLE, primary)
+        copied = _canonical(session, stylebook_id, _TILTED, primary)
+
+    scope = BackfillScope(project_id=project_id, stylebook_id=stylebook_id)
+    with Session(engine) as session:
+        backfill_geometry_kind(session, scope)
+    assert _kind(engine, StylebookLocationCanonical, imported) == "viewport_box"
+    assert _kind(engine, StylebookLocationCanonical, copied) == "llm_box"
+
+
+@requires_postgres
+def test_stale_point_type_does_not_hide_a_polygon() -> None:
+    """F5: a geometry_type that says Point must not stop a polygon from being labeled."""
+    engine = create_engine(_DATABASE_URL)
+    with Session(engine) as session:
+        project_id, _ = _project(session, uuid4().hex[:8])
+        stale = _location(session, project_id, "Stale Type", _TILTED, "nominatim")
+        row = session.get(SubstrateLocation, stale)
+        assert row is not None
+        row.geometry_type = "Point"
+        session.add(row)
+        session.commit()
+
+    with Session(engine) as session:
+        report = backfill_geometry_kind(session, BackfillScope(project_id=project_id))
+    assert report.tables["substrate_location"].labeled == 1
+    assert _kind(engine, SubstrateLocation, stale) == "boundary"
+
+
+@requires_postgres
+def test_json_null_geometry_stays_unlabeled_and_is_counted_as_no_kind() -> None:
+    """F5: a JSON null is no geometry. It keeps NULL and is reported, not labeled."""
+    engine = create_engine(_DATABASE_URL)
+    with Session(engine) as session:
+        project_id, _ = _project(session, uuid4().hex[:8])
+        empty = _location(session, project_id, "Empty", _TILTED, "nominatim")
+        row = session.get(SubstrateLocation, empty)
+        assert row is not None
+        row.geometry_json = None
+        row.geometry = None
+        row.geometry_type = None
+        session.add(row)
+        session.commit()
+
+    with Session(engine) as session:
+        report = backfill_geometry_kind(session, BackfillScope(project_id=project_id))
+    assert report.tables["substrate_location"].labeled == 0
+    assert report.tables["substrate_location"].skipped_no_kind >= 1
+    assert _kind(engine, SubstrateLocation, empty) is None
+
+
+@requires_postgres
+def test_a_rerun_does_not_overwrite_an_existing_label() -> None:
+    """F5 decision: a label that is already set is never changed by a rerun."""
+    engine = create_engine(_DATABASE_URL)
+    with Session(engine) as session:
+        project_id, _ = _project(session, uuid4().hex[:8])
+        labeled = _location(session, project_id, "Labeled", _TILTED, "nominatim")
+        row = session.get(SubstrateLocation, labeled)
+        assert row is not None
+        row.geometry_kind = "caller_box"
+        session.add(row)
+        session.commit()
+
+    with Session(engine) as session:
+        report = backfill_geometry_kind(session, BackfillScope(project_id=project_id))
+    assert report.tables["substrate_location"].labeled == 0
+    assert _kind(engine, SubstrateLocation, labeled) == "caller_box"
+
+
+@requires_postgres
+def test_guarded_update_loses_to_a_concurrent_label() -> None:
+    """F6: the backfill must not overwrite a label a writer set after it read the row."""
+    from backfield_entities.geo.geometry_kind_backfill import _guarded_update
+
+    engine = create_engine(_DATABASE_URL)
+    with Session(engine) as session:
+        project_id, _ = _project(session, uuid4().hex[:8])
+        target = _location(session, project_id, "Raced", _TILTED, "nominatim")
+        # The text the backfill read before the concurrent write.
+        expected_text = session.execute(
+            select(cast(SubstrateLocation.__table__.c.geometry_json, Text)).where(
+                SubstrateLocation.__table__.c.id == target
+            )
+        ).scalar_one()
+
+    # A writer labels the row after the backfill read it and before it updates.
+    with Session(engine) as session:
+        row = session.get(SubstrateLocation, target)
+        assert row is not None
+        row.geometry_kind = "caller_box"
+        session.add(row)
+        session.commit()
+
+    with Session(engine) as session:
+        rowcount = _guarded_update(
+            session, SubstrateLocation.__table__, target, expected_text, "viewport_box"
+        )
+        session.commit()
+    assert rowcount == 0
+    assert _kind(engine, SubstrateLocation, target) == "caller_box"

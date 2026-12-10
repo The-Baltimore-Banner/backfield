@@ -16,7 +16,7 @@ from backfield_entities.entities.location.geometry_apply import (
     substrate_has_editorial_geometry_override,
 )
 from backfield_entities.geo.geometry_bind import geometry_bind_value, geometry_is_geography_safe
-from backfield_entities.geo.geometry_kind import geometry_kind_for_stored, normalize_geometry_kind
+from backfield_entities.geo.geometry_kind import normalize_geometry_kind, resolve_stored_kind
 from backfield_entities.geo.h3_index import derive_h3_index
 from backfield_entities.ingest.geocode_cache.fingerprint import (
     substrate_location_cache_query_fingerprint,
@@ -202,11 +202,13 @@ def _merge_location_cache_row(
     row.location_type = candidate.location_type or row.location_type
     row.geocode_type = candidate.geocode_type or row.geocode_type
     row.geocode_layer = candidate.geocode_layer or row.geocode_layer
-    row.geometry_kind = candidate.geometry_kind or row.geometry_kind
     row.formatted_address = candidate.formatted_address or row.formatted_address
     row.geometry = candidate.geometry or row.geometry
     row.geometry_type = candidate.geometry_type or row.geometry_type
     row.geometry_json = candidate.geometry_json or row.geometry_json
+    # The kind follows the geometry. A kept geometry keeps its kind.
+    if candidate.geometry_json:
+        row.geometry_kind = candidate.geometry_kind
     row.h3_cell = candidate.h3_cell or row.h3_cell
     row.h3_resolution = (
         candidate.h3_resolution if candidate.h3_resolution is not None else row.h3_resolution
@@ -672,12 +674,15 @@ def _apply_substrate_location_merge(
         loc.external_id = external_id or loc.external_id
         loc.geocode_type = geocode_type or loc.geocode_type
         loc.geocode_layer = geocode_layer or loc.geocode_layer
-        loc.geometry_kind = geometry_kind or loc.geometry_kind
         loc.formatted_address = formatted_address or loc.formatted_address
         if not keep_editorial_geometry:
             loc.geometry = geometry_value or loc.geometry
             loc.geometry_type = geometry_type_str or loc.geometry_type
             loc.geometry_json = geometry_json or loc.geometry_json
+            # The kind follows the geometry. A kept geometry keeps its kind, and a new
+            # geometry (even a point, whose kind is None) replaces the old one.
+            if geometry_json:
+                loc.geometry_kind = geometry_kind
     if geometry_json is not None and not clear_geocode_identity and not keep_editorial_geometry:
         loc.h3_cell = h3_cell
         loc.h3_resolution = h3_resolution
@@ -733,12 +738,10 @@ def _location_fields_for_entry(
     formatted_address = _formatted_address_from_entry(entry)
     geocode_layer = _geocode_layer_from_entry(entry)
     geocode_type, geocode_result = _geocode_meta_from_entry(entry)
-    # A stored geometry always gets a kind. When the agent did not label it, derive one
-    # from the geocoder and the shape, so an unlabeled place is never written.
-    geometry_kind = (
-        _geometry_kind_from_entry(entry) or geometry_kind_for_stored(geocode_type, geometry_json)
-        if geometry_json is not None
-        else None
+    # A stored geometry always gets a kind. An LLM geocoder keeps its llm_box label; any
+    # other label is used only when it fits the shape; otherwise the shape decides.
+    geometry_kind = resolve_stored_kind(
+        geocode_type, geometry_json, label=_geometry_kind_from_entry(entry)
     )
     disposition = str(entry.get("geocode_disposition") or "").strip().lower()
     authoritative_rejection = bucket == "needs_review" and (

@@ -70,6 +70,11 @@ def is_axis_aligned_rectangle(geometry_json: Mapping[str, Any] | None) -> bool:
     ys = {corner[1] for corner in corners}
     if len(xs) != 2 or len(ys) != 2:
         return False
+    # The four corners must be the four distinct corners of the box. A retraced ring
+    # such as (0,0),(1,0),(0,0),(0,1) has the right extent but repeats a corner.
+    box_corners = {(x, y) for x in xs for y in ys}
+    if set(corners) != box_corners or len(set(corners)) != 4:
+        return False
     for index, start in enumerate(corners):
         end = corners[(index + 1) % 4]
         if start[0] != end[0] and start[1] != end[1]:
@@ -116,3 +121,47 @@ def geometry_kind_for_stored(
     if is_axis_aligned_rectangle(geometry_json):
         return GEOMETRY_KIND_VIEWPORT_BOX
     return GEOMETRY_KIND_BOUNDARY
+
+
+def kind_fits_shape(kind: str | None, geometry_json: Mapping[str, Any] | None) -> bool:
+    """True when ``kind`` can describe ``geometry_json``.
+
+    A line takes only ``line``. A point takes no kind. A polygon takes ``boundary``,
+    ``llm_box``, or ``caller_box``. ``viewport_box`` also needs an axis-aligned rectangle.
+    """
+    if kind is None or not isinstance(geometry_json, Mapping):
+        return False
+    geometry_type = str(geometry_json.get("type") or "").lower()
+    if geometry_type in _LINE_TYPES:
+        return kind == GEOMETRY_KIND_LINE
+    if geometry_type not in _POLYGON_TYPES:
+        return False
+    if kind == GEOMETRY_KIND_VIEWPORT_BOX:
+        return is_axis_aligned_rectangle(geometry_json)
+    return kind in (GEOMETRY_KIND_BOUNDARY, GEOMETRY_KIND_LLM_BOX, GEOMETRY_KIND_CALLER_BOX)
+
+
+def resolve_stored_kind(
+    geocoder: str | None,
+    geometry_json: Mapping[str, Any] | None,
+    label: str | None = None,
+) -> str | None:
+    """Choose the kind to store with a geometry from a geocoder, a shape, and an optional label.
+
+    The rules, in order:
+
+    1. A point or missing geometry has no kind.
+    2. A geometry from an LLM geocoder is always ``llm_box`` (or ``line``). Its
+       provenance is known, so no incoming label may replace it.
+    3. Otherwise a label is used when it fits the shape.
+    4. Otherwise the kind comes from the shape alone.
+    """
+    derived = geometry_kind_for_stored(geocoder, geometry_json)
+    if derived is None:
+        return None
+    if is_llm_geocoder(geocoder):
+        return derived
+    normalized = normalize_geometry_kind(label)
+    if normalized is not None and kind_fits_shape(normalized, geometry_json):
+        return normalized
+    return derived

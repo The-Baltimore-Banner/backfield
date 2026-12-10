@@ -4,7 +4,11 @@ from __future__ import annotations
 
 from typing import Any, Protocol
 
-from backfield_entities.geo.geometry_kind import geometry_kind_for_stored, normalize_geometry_kind
+from backfield_entities.geo.geometry_kind import (
+    geometry_kind_for_stored,
+    kind_fits_shape,
+    normalize_geometry_kind,
+)
 from backfield_entities.geo.h3_index import apply_h3_fields
 from sqlmodel import Session
 
@@ -212,7 +216,8 @@ def assign_geojson_geometry(
     ``geometry`` is cleared (article geo-search keys off PostGIS).
 
     ``geometry_kind`` is the caller's label (for example ``caller_box`` on the editor
-    path). When the caller passes None, the kind is derived from the shape alone.
+    path). It must fit the shape, or this raises :class:`GeometryBindError`. When the
+    caller passes None, the kind is derived from the shape alone.
     """
     if geometry_json is None:
         row.geometry_json = None
@@ -234,9 +239,15 @@ def assign_geojson_geometry(
     gt = normalize_geojson_type(copied.get("type")) or copied.get("type")
     row.geometry_type = str(gt) if gt else None
     row.geometry = bind
-    row.geometry_kind = normalize_geometry_kind(geometry_kind) or geometry_kind_for_stored(
-        None, copied
-    )
+    if geometry_kind is not None:
+        explicit = normalize_geometry_kind(geometry_kind)
+        if explicit is None or not kind_fits_shape(explicit, copied):
+            raise GeometryBindError(
+                f"Geometry kind {geometry_kind!r} does not fit a {copied.get('type')!r} shape."
+            )
+        row.geometry_kind = explicit
+    else:
+        row.geometry_kind = geometry_kind_for_stored(None, copied)
     cell, resolution = apply_h3_fields(geometry_json=copied)
     row.h3_cell = cell
     row.h3_resolution = resolution

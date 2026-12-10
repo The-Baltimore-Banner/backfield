@@ -614,12 +614,13 @@ def patch_canonical_location_geometry(
     if canon is None or int(canon.stylebook_id) != int(sb.id):
         raise HTTPException(status_code=404, detail="Canonical location not found")
     try:
-        assign_geojson_geometry(
-            session,
-            canon,
-            body.geometry_json,
-            geometry_kind=body.geometry_kind,
+        # An unchanged shape keeps the kind it already has. Without this, a save that
+        # changes nothing would re-derive the kind and turn an llm_box into a viewport_box.
+        unchanged = (
+            isinstance(body.geometry_json, dict) and body.geometry_json == canon.geometry_json
         )
+        kind = body.geometry_kind or (canon.geometry_kind if unchanged else None)
+        assign_geojson_geometry(session, canon, body.geometry_json, geometry_kind=kind)
     except GeometryBindError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     canon.updated_at = datetime.now(UTC)

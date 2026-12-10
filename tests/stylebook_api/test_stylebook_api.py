@@ -2344,6 +2344,93 @@ def test_patch_canonical_geometry_writes_postgis_and_h3(
         assert row.geometry_kind == "caller_box"
 
 
+def _canonical_with_kind_and_admin(engine: Engine, *, slug: str, geometry: dict, kind: str | None) -> tuple[str, int]:
+    with Session(engine) as s:
+        proj = s.exec(select(BackfieldProject).where(BackfieldProject.slug == "demo-proj")).one()
+        ws = s.get(BackfieldWorkspace, int(proj.workspace_id))  # type: ignore[arg-type]
+        canon = StylebookLocationCanonical(
+            stylebook_id=int(ws.stylebook_id),
+            label=slug,
+            slug=slug,
+            location_type="neighborhood",
+            primary_substrate_location_id=None,
+            status="active",
+            geometry_json=geometry,
+            geometry_type=geometry.get("type"),
+            geometry_kind=kind,
+        )
+        s.add(canon)
+        user = BackfieldUser(email=f"{slug}@example.com", password_hash="x")
+        s.add(user)
+        s.commit()
+        s.refresh(canon)
+        s.refresh(user)
+        return str(canon.id), int(user.id)  # type: ignore[arg-type]
+
+
+def test_unchanged_canonical_geometry_keeps_its_stored_kind(
+    client: TestClient, stylebook_test_engine: Engine
+) -> None:
+    """F2: a save that changes no shape must keep an llm_box, not re-derive viewport_box."""
+    engine = stylebook_test_engine
+    gj: dict = {
+        "type": "Polygon",
+        "coordinates": [
+            [[-87.8, 41.7], [-87.6, 41.7], [-87.6, 41.9], [-87.8, 41.9], [-87.8, 41.7]]
+        ],
+    }
+    cid, admin_id = _canonical_with_kind_and_admin(
+        engine, slug=f"keep-kind-{uuid4().hex[:8]}", geometry=gj, kind="llm_box"
+    )
+
+    def _admin_auth() -> dict[str, Any]:
+        with Session(engine) as s:
+            u = s.get(BackfieldUser, admin_id)
+            assert u is not None
+            return _session_auth_for_user(u, org_id=1, org_role="org_admin")
+
+    app.dependency_overrides[get_auth_dep] = _admin_auth
+    try:
+        r = client.patch(
+            f"/v1/stylebooks/default/canonical-locations/{cid}/geometry",
+            json={"geometry_json": gj},
+        )
+        assert r.status_code == 200
+    finally:
+        app.dependency_overrides.pop(get_auth_dep, None)
+    with Session(engine) as s:
+        row = s.get(StylebookLocationCanonical, cid)
+        assert row is not None
+        assert row.geometry_kind == "llm_box"
+
+
+def test_a_caller_box_label_on_a_point_is_refused(
+    client: TestClient, stylebook_test_engine: Engine
+) -> None:
+    """F9: the label must fit the shape. A caller_box on a point is a 400, not a stored row."""
+    engine = stylebook_test_engine
+    gj: dict = {"type": "Point", "coordinates": [-87.7, 41.8]}
+    cid, admin_id = _canonical_with_kind_and_admin(
+        engine, slug=f"label-point-{uuid4().hex[:8]}", geometry={"type": "Polygon", "coordinates": [[[0, 0], [1, 0], [1, 1], [0, 1], [0, 0]]]}, kind=None
+    )
+
+    def _admin_auth() -> dict[str, Any]:
+        with Session(engine) as s:
+            u = s.get(BackfieldUser, admin_id)
+            assert u is not None
+            return _session_auth_for_user(u, org_id=1, org_role="org_admin")
+
+    app.dependency_overrides[get_auth_dep] = _admin_auth
+    try:
+        r = client.patch(
+            f"/v1/stylebooks/default/canonical-locations/{cid}/geometry",
+            json={"geometry_json": gj, "geometry_kind": "caller_box"},
+        )
+        assert r.status_code == 400
+    finally:
+        app.dependency_overrides.pop(get_auth_dep, None)
+
+
 def test_apply_canonical_geometry_to_linked_saved_places(
     client: TestClient, stylebook_test_engine: Engine
 ) -> None:

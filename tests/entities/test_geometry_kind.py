@@ -17,7 +17,9 @@ from backfield_entities.geo.geometry_kind import (
     GEOMETRY_KIND_VIEWPORT_BOX,
     geometry_kind_for_stored,
     is_axis_aligned_rectangle,
+    kind_fits_shape,
     normalize_geometry_kind,
+    resolve_stored_kind,
 )
 
 
@@ -130,3 +132,61 @@ def test_normalize_accepts_only_the_known_values() -> None:
     assert normalize_geometry_kind("unknown") is None
     assert normalize_geometry_kind(None) is None
     assert normalize_geometry_kind(3) is None
+
+
+def test_a_retraced_ring_is_not_a_rectangle() -> None:
+    """F9: the extent is a box, but the ring repeats corners and covers two of them twice."""
+    retraced = {"type": "Polygon", "coordinates": [[[0, 0], [1, 0], [0, 0], [0, 1], [0, 0]]]}
+    assert is_axis_aligned_rectangle(retraced) is False
+
+
+def test_a_retraced_ring_is_a_boundary_not_a_viewport_box() -> None:
+    retraced = {"type": "Polygon", "coordinates": [[[0, 0], [1, 0], [0, 0], [0, 1], [0, 0]]]}
+    assert geometry_kind_for_stored("nominatim", retraced) == GEOMETRY_KIND_BOUNDARY
+
+
+@pytest.mark.parametrize(
+    ("kind", "geometry", "expected"),
+    [
+        (GEOMETRY_KIND_LINE, _line(), True),
+        (GEOMETRY_KIND_BOUNDARY, _line(), False),
+        (GEOMETRY_KIND_CALLER_BOX, _point(), False),
+        (GEOMETRY_KIND_LLM_BOX, _point(), False),
+        (GEOMETRY_KIND_VIEWPORT_BOX, _tilted_quad(), False),
+        (GEOMETRY_KIND_VIEWPORT_BOX, _rectangle(), True),
+        (GEOMETRY_KIND_CALLER_BOX, _rectangle(), True),
+        (GEOMETRY_KIND_BOUNDARY, _tilted_quad(), True),
+        (None, _rectangle(), False),
+        (GEOMETRY_KIND_BOUNDARY, None, False),
+    ],
+)
+def test_a_label_must_fit_its_shape(
+    kind: str | None, geometry: dict | None, expected: bool
+) -> None:
+    assert kind_fits_shape(kind, geometry) is expected
+
+
+def test_an_llm_geocoder_keeps_llm_box_against_a_boundary_label() -> None:
+    """F3: LLM provenance is not replaced by an incoming label."""
+    assert resolve_stored_kind("natural_llm_estimate", _tilted_quad(), "boundary") == (
+        GEOMETRY_KIND_LLM_BOX
+    )
+    assert resolve_stored_kind("region_llm", _rectangle(), "caller_box") == GEOMETRY_KIND_LLM_BOX
+
+
+def test_a_non_llm_label_that_fits_is_used() -> None:
+    assert resolve_stored_kind("pelias_structured", _rectangle(), "caller_box") == (
+        GEOMETRY_KIND_CALLER_BOX
+    )
+
+
+def test_a_label_that_does_not_fit_falls_back_to_the_shape() -> None:
+    assert resolve_stored_kind("pelias_structured", _point(), "caller_box") is None
+    assert (
+        resolve_stored_kind("nominatim", _tilted_quad(), "viewport_box") == GEOMETRY_KIND_BOUNDARY
+    )
+
+
+def test_no_label_and_no_geometry_resolve_to_none() -> None:
+    assert resolve_stored_kind("natural_llm_estimate", None, "llm_box") is None
+    assert resolve_stored_kind("pelias_structured", _point()) is None
