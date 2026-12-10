@@ -394,3 +394,145 @@ def test_guarded_update_loses_to_a_concurrent_geometry_change() -> None:
         assert row is not None
         assert row.geometry_json == _RECTANGLE
         assert row.geometry_kind is None
+
+
+@requires_postgres
+def test_a_stylebook_only_run_leaves_other_stylebooks_saved_places_and_cache_unlabeled() -> None:
+    """Finding 1: a stylebook scope reaches only that stylebook's projects and canonicals."""
+    engine = create_engine(_DATABASE_URL)
+    with Session(engine) as session:
+        project_a, stylebook_a = _project(session, uuid4().hex[:8])
+        project_b, stylebook_b = _project(session, uuid4().hex[:8])
+        loc_a = _location(session, project_a, "Stylebook A", _TILTED, "nominatim")
+        loc_b = _location(session, project_b, "Stylebook B", _TILTED, "nominatim")
+        cache_b = _cache(session, project_b, "Stylebook B Cache", _TILTED, "nominatim")
+        canon_a = _canonical(session, stylebook_a, _TILTED, None)
+        canon_b = _canonical(session, stylebook_b, _TILTED, None)
+
+    with Session(engine) as session:
+        backfill_geometry_kind(session, BackfillScope(stylebook_id=stylebook_a))
+
+    assert _kind(engine, SubstrateLocation, loc_a) == "boundary"
+    assert _kind(engine, SubstrateLocation, loc_b) is None
+    assert _kind(engine, SubstrateLocationCache, cache_b) is None
+    assert _kind(engine, StylebookLocationCanonical, canon_a) == "boundary"
+    assert _kind(engine, StylebookLocationCanonical, canon_b) is None
+
+
+def _snapshot_primary(session: Session, primary_id: int) -> tuple[Any, ...]:
+    from backfield_entities.geo.geometry_kind_backfill import _load_primaries
+
+    return _load_primaries(session, {primary_id})[primary_id]
+
+
+def _canonical_text(session: Session, canon_id: str) -> str:
+    from sqlalchemy import Text, cast
+
+    return session.execute(
+        select(cast(StylebookLocationCanonical.__table__.c.geometry_json, Text)).where(
+            StylebookLocationCanonical.__table__.c.id == canon_id
+        )
+    ).scalar_one()
+
+
+@requires_postgres
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        pytest.param(lambda row: setattr(row, "geocode_type", "nominatim"), id="geocoder"),
+        pytest.param(lambda row: setattr(row, "geometry_kind", "caller_box"), id="kind"),
+        pytest.param(lambda row: setattr(row, "geometry_json", _RECTANGLE), id="geometry"),
+    ],
+)
+def test_a_primary_change_between_read_and_update_blocks_the_copied_label(mutate: Any) -> None:
+    """Finding 4: the canonical's label depends on its primary. A change to the primary after
+    the read must stop the update, so a stale kind is never copied."""
+    from backfield_entities.geo.geometry_kind_backfill import _canonical_guard, _guarded_update
+
+    engine = create_engine(_DATABASE_URL)
+    with Session(engine) as session:
+        project_id, stylebook_id = _project(session, uuid4().hex[:8])
+        primary = _location(session, project_id, "Race Primary", _TILTED, "natural_llm_estimate")
+        canon = _canonical(session, stylebook_id, _TILTED, primary)
+        canon_text = _canonical_text(session, canon)
+        snapshot = _snapshot_primary(session, primary)
+
+    with Session(engine) as session:
+        row = session.get(SubstrateLocation, primary)
+        assert row is not None
+        mutate(row)
+        session.add(row)
+        session.commit()
+
+    with Session(engine) as session:
+        rowcount = _guarded_update(
+            session,
+            StylebookLocationCanonical.__table__,
+            canon,
+            canon_text,
+            "llm_box",
+            _canonical_guard(StylebookLocationCanonical.__table__, primary, snapshot),
+        )
+        session.commit()
+    assert rowcount == 0
+    assert _kind(engine, StylebookLocationCanonical, canon) is None
+
+
+@requires_postgres
+def test_the_primary_guard_allows_an_update_when_the_primary_is_unchanged() -> None:
+    """The guard must not block a legitimate update."""
+    from backfield_entities.geo.geometry_kind_backfill import _canonical_guard, _guarded_update
+
+    engine = create_engine(_DATABASE_URL)
+    with Session(engine) as session:
+        project_id, stylebook_id = _project(session, uuid4().hex[:8])
+        primary = _location(session, project_id, "Steady Primary", _TILTED, "natural_llm_estimate")
+        canon = _canonical(session, stylebook_id, _TILTED, primary)
+        canon_text = _canonical_text(session, canon)
+        snapshot = _snapshot_primary(session, primary)
+    with Session(engine) as session:
+        rowcount = _guarded_update(
+            session,
+            StylebookLocationCanonical.__table__,
+            canon,
+            canon_text,
+            "llm_box",
+            _canonical_guard(StylebookLocationCanonical.__table__, primary, snapshot),
+        )
+        session.commit()
+    assert rowcount == 1
+    assert _kind(engine, StylebookLocationCanonical, canon) == "llm_box"
+
+
+@requires_postgres
+def test_a_saved_place_geocoder_change_between_read_and_update_blocks_the_label() -> None:
+    """The saved place's own geocoder is a label input too. A change after the read blocks it."""
+    from backfield_entities.geo.geometry_kind_backfill import _guarded_update
+    from sqlalchemy import Text, cast
+
+    engine = create_engine(_DATABASE_URL)
+    table = SubstrateLocation.__table__
+    with Session(engine) as session:
+        project_id, _ = _project(session, uuid4().hex[:8])
+        target = _location(session, project_id, "Geocoder Race", _TILTED, "natural_llm_estimate")
+        text = session.execute(
+            select(cast(table.c.geometry_json, Text)).where(table.c.id == target)
+        ).scalar_one()
+    with Session(engine) as session:
+        row = session.get(SubstrateLocation, target)
+        assert row is not None
+        row.geocode_type = "nominatim"
+        session.add(row)
+        session.commit()
+    with Session(engine) as session:
+        rowcount = _guarded_update(
+            session,
+            table,
+            target,
+            text,
+            "llm_box",
+            table.c.geocode_type.is_not_distinct_from("natural_llm_estimate"),
+        )
+        session.commit()
+    assert rowcount == 0
+    assert _kind(engine, SubstrateLocation, target) is None

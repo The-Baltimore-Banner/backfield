@@ -190,3 +190,45 @@ def test_a_label_that_does_not_fit_falls_back_to_the_shape() -> None:
 def test_no_label_and_no_geometry_resolve_to_none() -> None:
     assert resolve_stored_kind("natural_llm_estimate", None, "llm_box") is None
     assert resolve_stored_kind("pelias_structured", _point()) is None
+
+
+_TRIANGLE = {"type": "Polygon", "coordinates": [[[0, 0], [2, 0], [1, 2], [0, 0]]]}
+_WITH_HOLE = {
+    "type": "Polygon",
+    "coordinates": [
+        [[0, 0], [4, 0], [4, 4], [0, 4], [0, 0]],
+        [[1, 1], [2, 1], [2, 2], [1, 2], [1, 1]],
+    ],
+}
+_MULTIPOLYGON = {
+    "type": "MultiPolygon",
+    "coordinates": [[[[0, 0], [1, 0], [1, 1], [0, 1], [0, 0]]]],
+}
+_RETRACED = {"type": "Polygon", "coordinates": [[[0, 0], [1, 0], [0, 0], [0, 1], [0, 0]]]}
+
+
+@pytest.mark.parametrize(
+    ("label", "geometry"),
+    [
+        pytest.param(GEOMETRY_KIND_CALLER_BOX, _TRIANGLE, id="caller-triangle"),
+        pytest.param(GEOMETRY_KIND_CALLER_BOX, _WITH_HOLE, id="caller-hole"),
+        pytest.param(GEOMETRY_KIND_CALLER_BOX, _MULTIPOLYGON, id="caller-multipolygon"),
+        pytest.param(GEOMETRY_KIND_CALLER_BOX, _RETRACED, id="caller-retraced"),
+        pytest.param(GEOMETRY_KIND_VIEWPORT_BOX, _TRIANGLE, id="viewport-triangle"),
+        pytest.param(GEOMETRY_KIND_VIEWPORT_BOX, _WITH_HOLE, id="viewport-hole"),
+        pytest.param(GEOMETRY_KIND_VIEWPORT_BOX, _RETRACED, id="viewport-retraced"),
+    ],
+)
+def test_a_box_label_is_refused_for_a_shape_that_is_not_a_rectangle(
+    label: str, geometry: dict
+) -> None:
+    """A caller or viewport box must be one axis-aligned rectangle with no holes."""
+    assert kind_fits_shape(label, geometry) is False
+
+
+def test_a_caller_box_fits_a_single_axis_aligned_rectangle() -> None:
+    assert kind_fits_shape(GEOMETRY_KIND_CALLER_BOX, _rectangle()) is True
+
+
+def test_a_boundary_still_fits_a_triangle() -> None:
+    assert kind_fits_shape(GEOMETRY_KIND_BOUNDARY, _TRIANGLE) is True

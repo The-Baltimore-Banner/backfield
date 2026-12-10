@@ -118,6 +118,19 @@ class PatchCanonicalLocationBody(BaseModel):
     status: str | None = None
 
 
+def _same_shape(incoming: Any, stored: Any) -> bool:
+    """True when two GeoJSON objects have the same type and coordinates.
+
+    Other members (a bbox, a foreign member, key order) do not change the shape, so they
+    must not change the kind either.
+    """
+    if not isinstance(incoming, dict) or not isinstance(stored, dict):
+        return False
+    return incoming.get("type") == stored.get("type") and incoming.get("coordinates") == stored.get(
+        "coordinates"
+    )
+
+
 class PatchCanonicalGeometryBody(BaseModel):
     geometry_json: dict[str, Any] | None = None
     # Only the drawing editor sends a label, and it can only say "caller_box". Any other
@@ -615,9 +628,7 @@ def patch_canonical_location_geometry(
         # An unchanged shape keeps the kind it already has, whatever label the caller sends.
         # Dict equality ignores key order, so a reordered copy of the same shape counts as
         # unchanged. A changed shape takes the caller's label, or the shape's own kind.
-        unchanged = (
-            isinstance(body.geometry_json, dict) and body.geometry_json == canon.geometry_json
-        )
+        unchanged = _same_shape(body.geometry_json, canon.geometry_json)
         if unchanged and canon.geometry_kind is not None:
             kind = canon.geometry_kind
         else:

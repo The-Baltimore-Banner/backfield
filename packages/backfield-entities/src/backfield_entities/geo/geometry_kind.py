@@ -126,8 +126,9 @@ def geometry_kind_for_stored(
 def kind_fits_shape(kind: str | None, geometry_json: Mapping[str, Any] | None) -> bool:
     """True when ``kind`` can describe ``geometry_json``.
 
-    A line takes only ``line``. A point takes no kind. A polygon takes ``boundary``,
-    ``llm_box``, or ``caller_box``. ``viewport_box`` also needs an axis-aligned rectangle.
+    A line takes only ``line``. A point takes no kind. A polygon takes ``boundary`` or
+    ``llm_box``. ``viewport_box`` and ``caller_box`` need an axis-aligned rectangle: one
+    ring, four distinct corners, no holes, and no MultiPolygon.
     """
     if kind is None or not isinstance(geometry_json, Mapping):
         return False
@@ -136,9 +137,11 @@ def kind_fits_shape(kind: str | None, geometry_json: Mapping[str, Any] | None) -
         return kind == GEOMETRY_KIND_LINE
     if geometry_type not in _POLYGON_TYPES:
         return False
-    if kind == GEOMETRY_KIND_VIEWPORT_BOX:
+    if kind in (GEOMETRY_KIND_VIEWPORT_BOX, GEOMETRY_KIND_CALLER_BOX):
+        # A box is one ring of four corners, axis-aligned, with no holes. A caller box is
+        # a rectangle a person drew, so it follows the same rule as a viewport box.
         return is_axis_aligned_rectangle(geometry_json)
-    return kind in (GEOMETRY_KIND_BOUNDARY, GEOMETRY_KIND_LLM_BOX, GEOMETRY_KIND_CALLER_BOX)
+    return kind in (GEOMETRY_KIND_BOUNDARY, GEOMETRY_KIND_LLM_BOX)
 
 
 def resolve_stored_kind(
