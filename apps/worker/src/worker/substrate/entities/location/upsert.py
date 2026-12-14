@@ -109,18 +109,29 @@ def _upsert_location_cache(
     if not normalized_query:
         return
 
-    if geometry_value is None and not geocode_type:
-        # Nothing was resolved for this query, so there is nothing to cache.
+    if geometry_value is None and geometry_json is None and not geocode_result:
+        # Nothing came back for this query at all, so there is nothing to cache.
         #
         # Writing the row anyway is how a provider outage becomes permanent.
-        # The pilot carried cache rows for "Haiti" and "Syria" with no
-        # geometry and no geocode_type, written on 2026-12-09 while the
-        # geocoder was returning HTTP 401. A later lookup hits that row and
-        # never calls the geocoder again, so the failure outlives the outage.
+        # The pilot carried cache rows for "Haiti" and "Syria" with no geometry
+        # and no geocode block, written on 2026-12-09 while the geocoder was
+        # returning HTTP 401. A cache hit skips the geocoder entirely, so for
+        # those queries the row becomes the source of truth and the failure
+        # outlives the outage.
         #
-        # This is the same collapse the provider-health counters exist to end:
-        # "the provider rejected us" and "no such place" are not the same
-        # thing, and only the second is safe to remember.
+        # The test is the RESULT, not ``geocode_type`` and not geometry alone:
+        #
+        # - ``geocode_type`` is read off the entry, and nothing establishes
+        #   that it cannot survive onto a lookup that failed. A guard resting
+        #   on an unverified assumption is a guard with a hole in it.
+        # - Geometry alone is too strict. A provider can resolve an identity
+        #   without one -- the pilot's "accepted_authoritative_identity"
+        #   entries are exactly that -- and dropping those would quietly
+        #   disable caching for a whole class of successful lookups.
+        #
+        # ``geocode_result`` is the payload the provider actually returned.
+        # Present means something came back; absent with no geometry means
+        # nothing did.
         return
 
     fingerprint = substrate_location_cache_query_fingerprint(

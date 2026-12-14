@@ -176,3 +176,41 @@ def test_a_run_that_touched_no_article_reports_nothing() -> None:
 
 def _session() -> Session:
     return Session(create_engine(_DATABASE_URL))
+
+
+@requires_postgres
+def test_a_run_that_called_no_geocoder_is_not_judged_on_coverage() -> None:
+    """A graph with no geocode node must not be failed for having no geometry.
+
+    Measured on the restored pilot: a healthy run sits at 72-93% coverage, not
+    near 100%, so the margin above the 50% floor is real but not large. A graph
+    that never geocodes at all has no business being measured against it.
+    """
+    suffix = uuid4().hex[:12]
+    with _session() as session:
+        run_id = _run_with_coverage(session, suffix, total=80, geocoded=0)
+        coverage = collect_run_geometry_coverage(session, run_id)
+        assert coverage["with_geometry"] == 0
+        # No geocoder ran, so no verdict.
+        assert coverage_failure_reason(coverage, health={}) is None
+        # A geocoder did run, so the same numbers are a failure.
+        assert (
+            coverage_failure_reason(
+                coverage, health={"pelias": {"attempted": 80, "failed_call": 80}}
+            )
+            is not None
+        )
+
+
+@requires_postgres
+def test_the_healthy_baseline_ratio_clears_the_floor() -> None:
+    """Pins the measured headroom, so a later floor change has to face it.
+
+    Run fec56aea (2026-09-14, 100 articles) sits at 310/428, about 72%. That is
+    what "healthy" looks like here, and the floor must stay below it.
+    """
+    suffix = uuid4().hex[:12]
+    with _session() as session:
+        run_id = _run_with_coverage(session, suffix, total=428, geocoded=310)
+        coverage = collect_run_geometry_coverage(session, run_id)
+        assert coverage_failure_reason(coverage, health={"pelias": {}}) is None

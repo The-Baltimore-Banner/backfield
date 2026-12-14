@@ -775,9 +775,17 @@ def _finalize_s3_parent_run(session: Session, run_id: str) -> None:
     if geocoder_coverage:
         payload_updates[COVERAGE_KEY] = geocoder_coverage
     run.result_json = merge_run_result_payload(run.result_json, **payload_updates)
-    geocoder_failure = geocoder_failure_reason(geocoder_health) or coverage_failure_reason(
-        geocoder_coverage
-    )
+    # Both reasons, not the first one. The 2026-12-04 shape trips both, and an
+    # operator who sees only "the provider failed" cannot tell whether any
+    # geometry came out of the run.
+    geocoder_failure = " ".join(
+        reason
+        for reason in (
+            geocoder_failure_reason(geocoder_health),
+            coverage_failure_reason(geocoder_coverage, health=geocoder_health),
+        )
+        if reason
+    ) or None
     previous_status = run.status
     if failed_count:
         run.status = "failed"

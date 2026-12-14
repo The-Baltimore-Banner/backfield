@@ -98,11 +98,17 @@ def test_a_resolved_lookup_is_still_cached() -> None:
         assert rows[0].normalized_query == "baltimore"
 
 
-def test_a_known_no_match_from_a_working_provider_is_still_cached() -> None:
-    """A provider that answered "no such place" told us something worth keeping.
+def test_a_lookup_that_named_a_provider_but_resolved_nothing_is_not_cached() -> None:
+    """The guard keys on geometry, not on ``geocode_type``.
 
-    It is identified by ``geocode_type`` being set: the router recorded which
-    provider answered. Only the case where nothing at all came back is dropped.
+    Whether a provider name can survive onto a lookup that failed is not
+    established anywhere in this codebase, so the guard does not depend on it.
+    Nothing came back here -- no geometry and no result payload -- so nothing
+    is remembered, even though the entry names a provider.
+
+    The cost is that a genuine "no such place" is re-queried next run. This
+    layer cannot tell a rejection from a real absence, which is the subject of
+    this whole change, and only the second would be safe to cache.
     """
     engine = create_engine("sqlite://", echo=False)
     SQLModel.metadata.create_all(engine)
@@ -121,6 +127,38 @@ def test_a_known_no_match_from_a_working_provider_is_still_cached() -> None:
             geometry_value=None,
             geometry_type_str=None,
             formatted_address=None,
+            h3_cell=None,
+            h3_resolution=None,
+        )
+        session.commit()
+        assert _rows(session) == []
+
+
+def test_an_identity_only_result_with_no_geometry_is_still_cached() -> None:
+    """Geometry alone is the wrong test, and this is why.
+
+    A provider can resolve an identity without returning a geometry. The
+    pilot's "accepted_authoritative_identity" entries are exactly that, and
+    several existing tests in this repo encode the same shape. Keying the
+    guard on geometry alone silently disabled caching for all of them.
+    """
+    engine = create_engine("sqlite://", echo=False)
+    SQLModel.metadata.create_all(engine)
+    with Session(engine) as session:
+        project_id = _project(session)
+        _upsert_location_cache(
+            session,
+            project_id=project_id,
+            query_text="El Salvador",
+            location_type="country",
+            entry={"location": "El Salvador"},
+            geocode_type="pelias_structured",
+            geocode_layer=None,
+            geocode_result={"id": "iso-country:SV"},
+            geometry_json=None,
+            geometry_value=None,
+            geometry_type_str=None,
+            formatted_address="El Salvador",
             h3_cell=None,
             h3_resolution=None,
         )

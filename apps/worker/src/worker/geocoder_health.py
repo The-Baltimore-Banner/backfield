@@ -50,10 +50,27 @@ _MIN_ATTEMPTS_ENV = "BACKFIELD_GEOCODER_MIN_ATTEMPTS"
 HEALTH_KEY = "geocoder_provider_health"
 COVERAGE_KEY = "geocoder_coverage"
 
-#: Fraction of an article's live location mentions that must carry geometry
-#: before the run is called covered. Measured from the pilot: the restored
-#: corpus sits near 100% and the 2026-12-04 damaged run reached 88 of 821,
-#: about 11%.
+#: Fraction of a run's live location mentions that must carry geometry before
+#: the run is called covered.
+#:
+#: Measured on the restored pilot, 2026-12-14, per run:
+#:
+#:   fec56aea  2026-09-14  100 articles  310/428   72%   healthy baseline
+#:   65aa2997  2026-12-09   13 articles   58/63    92%
+#:   7e31d19f  2026-12-09   12 articles   52/56    93%
+#:   1ec1ba40  2026-09-14    5 articles   11/14    79%
+#:   bf8a867f  2026-09-14    5 articles   11/14    79%
+#:   721e0e70  2026-10-14   20 articles   27/80    34%   Pelias dead that day
+#:   435314bd  2026-10-14    4 articles    4/19    21%   Pelias dead that day
+#:
+#: A healthy run sits at 72-93%, NOT near 100%: plenty of extracted places
+#: legitimately never geocode. The 2026-12-04 damaged run reached 88 of 821,
+#: about 11%. 0.5 sits in the gap, and the only runs above that fail it are
+#: the two from inside the outage.
+#:
+#: Caveat on those numbers: they are today's database attributed to past runs,
+#: so they are indicative rather than exact. In production this is measured
+#: when the run finalizes, which is the state that run actually produced.
 DEFAULT_MIN_COVERAGE_RATIO = 0.5
 _COVERAGE_ENV = "BACKFIELD_GEOCODER_MIN_COVERAGE_RATIO"
 
@@ -284,8 +301,19 @@ def collect_run_geometry_coverage(session: Any, run_id: str) -> dict[str, int]:
     }
 
 
-def coverage_failure_reason(coverage: dict[str, int]) -> str | None:
-    """A one-line reason when too little of what the run wrote has geometry."""
+def coverage_failure_reason(
+    coverage: dict[str, int],
+    *,
+    health: dict[str, dict[str, int]] | None = None,
+) -> str | None:
+    """A one-line reason when too little of what the run wrote has geometry.
+
+    ``health`` gates the check: when a run called no geocoder at all there is
+    nothing to say about geocoder coverage, and judging it on how much geometry
+    its articles happen to carry would fail graphs that never geocode.
+    """
+    if health is not None and not health:
+        return None
     mentions = int(coverage.get("mentions") or 0)
     if mentions < DEFAULT_MIN_COVERAGE_MENTIONS:
         return None

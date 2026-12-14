@@ -158,21 +158,16 @@ def test_missing_credential_is_recorded_as_skipped_not_as_a_failure() -> None:
     )
 
     with _tracking():
-        # No pelias_api_key. The fallback providers are stubbed out: without
-        # this the test reaches the PUBLIC Nominatim service over the network,
-        # which is slow, rate-limited and not ours to call from a test run.
+        # Both keys are None, and every provider call in ``Point.geocode`` is
+        # behind its own key guard, so nothing leaves the machine. (Its
+        # docstring claims a Nominatim fallback; the code has no Nominatim
+        # path at all. Noted rather than relied on -- the guards are what make
+        # this safe.)
         with patch("backfield_observability.external.emit_external_request"):
-            with patch.object(
-                point_mod, "nominatim_geocode", return_value=None, create=True
-            ):
-                try:
-                    _run(
-                        lambda: point.geocode(
-                            pelias_api_key=None, geocodio_api_key=None
-                        )
-                    )
-                except Exception:
-                    pass
+            result = _run(
+                lambda: point.geocode(pelias_api_key=None, geocodio_api_key=None)
+            )
+        assert result is None
 
         snap = snapshot_geocoder_health().get("pelias", {})
         assert snap.get("skipped_no_credential") == 1
