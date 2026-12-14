@@ -16,7 +16,8 @@ from sqlmodel import Session, col, select
 
 from backfield_entities.canonical.link_matrix import types_are_comparable
 from backfield_entities.entities.location.types import is_address_like_location_type
-from backfield_entities.geo.geometry_bind import assign_geojson_geometry
+from backfield_entities.geo.geometry_bind import assign_geojson_geometry_exact_kind
+from backfield_entities.geo.geometry_kind import same_geometry_shape
 from backfield_entities.ingest.geocode_cache.fingerprint import normalize_substrate_cache_query
 
 GEOMETRY_EDITORIAL_OVERRIDE_KEY = "geometry_editorial_override"
@@ -58,9 +59,7 @@ def substrate_has_editorial_geometry_override(location: SubstrateLocation) -> bo
 
 def mark_geometry_editorial_override(location: SubstrateLocation) -> None:
     details = (
-        dict(location.source_details_json)
-        if isinstance(location.source_details_json, dict)
-        else {}
+        dict(location.source_details_json) if isinstance(location.source_details_json, dict) else {}
     )
     details[GEOMETRY_EDITORIAL_OVERRIDE_KEY] = True
     location.source_details_json = details
@@ -68,9 +67,7 @@ def mark_geometry_editorial_override(location: SubstrateLocation) -> None:
 
 def clear_geometry_editorial_override(location: SubstrateLocation) -> None:
     details = (
-        location.source_details_json
-        if isinstance(location.source_details_json, dict)
-        else None
+        location.source_details_json if isinstance(location.source_details_json, dict) else None
     )
     if not isinstance(details, dict) or GEOMETRY_EDITORIAL_OVERRIDE_KEY not in details:
         return
@@ -107,7 +104,14 @@ def apply_canonical_geometry_to_substrates(
             skipped.append(GeometryApplySkip(id=sid, reason=SKIP_NOT_LINKED))
             continue
         gj = dict(canon.geometry_json) if isinstance(canon.geometry_json, dict) else None
-        assign_geojson_geometry(session, loc, gj, geometry_kind=canon.geometry_kind)
+        # Provenance policy: an identical shape keeps the place's own kind. A changed shape
+        # takes the canonical's kind, which may be None. The kind is never derived from the
+        # shape here.
+        if same_geometry_shape(gj, loc.geometry_json):
+            kind = loc.geometry_kind
+        else:
+            kind = canon.geometry_kind
+        assign_geojson_geometry_exact_kind(session, loc, gj, kind=kind)
         mark_geometry_editorial_override(loc)
         loc.updated_at = now
         session.add(loc)

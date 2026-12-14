@@ -219,6 +219,33 @@ def assign_geojson_geometry(
     path). It must fit the shape, or this raises :class:`GeometryBindError`. When the
     caller passes None, the kind is derived from the shape alone.
     """
+    _assign_geometry(session, row, geometry_json, geometry_kind=geometry_kind, derive_kind=True)
+
+
+def assign_geojson_geometry_exact_kind(
+    session: Session,
+    row: HasLocationGeometry,
+    geometry_json: dict[str, Any] | None,
+    *,
+    kind: str | None,
+) -> None:
+    """Write GeoJSON and PostGIS like :func:`assign_geojson_geometry`, but write ``kind`` as given.
+
+    Use this when the caller already decided the kind by provenance policy. A None ``kind``
+    is written as NULL. It is never derived from the shape. A non-None ``kind`` must fit the
+    shape, or this raises :class:`GeometryBindError` before any field is written.
+    """
+    _assign_geometry(session, row, geometry_json, geometry_kind=kind, derive_kind=False)
+
+
+def _assign_geometry(
+    session: Session,
+    row: HasLocationGeometry,
+    geometry_json: dict[str, Any] | None,
+    *,
+    geometry_kind: str | None,
+    derive_kind: bool,
+) -> None:
     if geometry_json is None:
         row.geometry_json = None
         row.geometry = None
@@ -236,7 +263,7 @@ def assign_geojson_geometry(
         )
 
     # Validate everything before the first write, so a rejected call leaves the row as it was.
-    kind = geometry_kind_for_stored(None, copied)
+    kind = geometry_kind_for_stored(None, copied) if derive_kind else None
     if geometry_kind is not None:
         explicit = normalize_geometry_kind(geometry_kind)
         if explicit is None or not kind_fits_shape(explicit, copied):

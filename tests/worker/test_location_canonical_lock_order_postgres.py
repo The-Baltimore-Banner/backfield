@@ -469,10 +469,10 @@ def test_a_rebind_that_updates_a_canonical_first_does_not_deadlock_a_place_first
         except Exception as exc:
             outcome["worker"] = f"{type(exc).__name__}: {exc}"
 
-    real_assign = rebind_postgis.assign_geojson_geometry
+    real_assign = rebind_postgis.assign_geojson_geometry_exact_kind
 
-    def assign_then_start_worker(session: Any, row: Any, geojson: Any) -> Any:
-        result = real_assign(session, row, geojson)
+    def assign_then_start_worker(session: Any, row: Any, geojson: Any, *, kind: Any) -> Any:
+        result = real_assign(session, row, geojson, kind=kind)
         if isinstance(row, StylebookLocationCanonical) and not workers:
             thread = threading.Thread(target=worker)
             workers.append(thread)
@@ -480,7 +480,9 @@ def test_a_rebind_that_updates_a_canonical_first_does_not_deadlock_a_place_first
             outcome["worker_has_place"] = worker_has_place.wait(timeout=5)
         return result
 
-    monkeypatch.setattr(rebind_postgis, "assign_geojson_geometry", assign_then_start_worker)
+    monkeypatch.setattr(
+        rebind_postgis, "assign_geojson_geometry_exact_kind", assign_then_start_worker
+    )
     try:
         with Session(engine) as session:
             try:
