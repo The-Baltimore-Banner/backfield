@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import json
 import logging
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -254,14 +255,33 @@ def _primary_unchanged_under_lock(
 
 
 def _lock_canonical_row(session: Session, table: Any, row_id: Any) -> None:
-    """Lock the canonical row before the primary, the order a canonical-first writer uses.
-
-    A writer that updates a canonical and then its primary holds the canonical lock while it
-    waits for the primary. If this backfill held the primary's share lock first, the two
-    would wait on each other and PostgreSQL would abort one of them. Taking the canonical
-    lock first keeps both paths in the same order.
-    """
+    """Lock the canonical row FOR UPDATE."""
     session.execute(select(table.c.id).where(table.c.id == row_id).with_for_update()).first()
+
+
+def _lock_primary_then_canonical(
+    session: Session,
+    table: Any,
+    row_id: Any,
+    primary_id: int | None,
+    primary: tuple[str | None, Any, str | None, str | None] | None,
+    *,
+    between: Callable[[], None] | None = None,
+) -> bool:
+    """Lock the primary, then the canonical. Return True when the primary is unchanged.
+
+    Lock order, the same as the worker link and the canonical delete:
+    1. The primary saved place, FOR SHARE. Its label inputs are compared with the batch read.
+    2. The canonical row, FOR UPDATE. The guarded UPDATE runs after this lock.
+    ``between`` runs after step 1 and before step 2. Tests use it to start a writer.
+    """
+    still_current = True
+    if primary_id is not None and primary is not None:
+        still_current = _primary_unchanged_under_lock(session, primary_id, primary)
+    if between is not None:
+        between()
+    _lock_canonical_row(session, table, row_id)
+    return still_current
 
 
 def _backfill_canonicals(session: Session, *, scope: BackfillScope) -> TableBackfillCount:
@@ -296,11 +316,11 @@ def _backfill_canonicals(session: Session, *, scope: BackfillScope) -> TableBack
             primary = primaries.get(primary_key) if primary_key is not None else None
             kind = _kind_for_canonical(_parse_json(text), primary)
             extra = _canonical_guard(table, primary_key, primary)
-            _lock_canonical_row(session, table, row_id)
-            still_current = (
-                primary_key is None
-                or primary is None
-                or _primary_unchanged_under_lock(session, primary_key, primary)
+            # Lock order for each canonical: (1) its primary saved place, FOR SHARE;
+            # (2) the canonical row, FOR UPDATE. The worker link and the canonical delete use
+            # the same order.
+            still_current = _lock_primary_then_canonical(
+                session, table, row_id, primary_key, primary
             )
             rowcount = (
                 _guarded_update(session, table, row_id, text, kind, extra)

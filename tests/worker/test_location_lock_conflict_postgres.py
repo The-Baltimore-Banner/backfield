@@ -25,7 +25,7 @@ from sqlalchemy.exc import OperationalError
 from sqlmodel import Session, create_engine, select
 from worker.substrate.entities.location import upsert as location_upsert
 
-from tests.project_helpers import project_ownership_fields
+from tests.project_helpers import delete_test_project_tree, project_ownership_fields
 
 _DATABASE_URL = os.getenv("BACKFIELD_DATABASE_URL_DIRECT", "")
 
@@ -35,36 +35,19 @@ requires_postgres = pytest.mark.skipif(
 )
 
 _CREATED_PROJECTS: list[int] = []
-_CREATED_ORGS: list[int] = []
 
 
 @pytest.fixture(autouse=True)
 def _delete_created_rows() -> Any:
+    """Delete the organization, project, stylebook, workspace, and rows each test created."""
     yield
     if not _CREATED_PROJECTS:
         return
     engine = create_engine(_DATABASE_URL)
     with Session(engine) as session:
         for project_id in _CREATED_PROJECTS:
-            session.execute(
-                SubstrateLocation.__table__.delete().where(
-                    SubstrateLocation.__table__.c.project_id == project_id
-                )
-            )
-            session.execute(
-                BackfieldProject.__table__.delete().where(
-                    BackfieldProject.__table__.c.id == project_id
-                )
-            )
-        for org_id in _CREATED_ORGS:
-            session.execute(
-                BackfieldOrganization.__table__.delete().where(
-                    BackfieldOrganization.__table__.c.id == org_id
-                )
-            )
-        session.commit()
+            delete_test_project_tree(session, project_id)
     _CREATED_PROJECTS.clear()
-    _CREATED_ORGS.clear()
 
 
 def _location_id() -> int:
@@ -77,7 +60,6 @@ def _location_id() -> int:
         session.commit()
         session.refresh(organization)
         organization_id = int(organization.id)  # type: ignore[arg-type]
-        _CREATED_ORGS.append(organization_id)
         project = BackfieldProject(
             **project_ownership_fields(session, organization_id),
             organization_id=organization_id,

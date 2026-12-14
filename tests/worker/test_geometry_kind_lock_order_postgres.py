@@ -1,9 +1,8 @@
 """PostgreSQL lock order: the backfill against a worker that links a saved place to a canonical.
 
-The backfill locks a canonical row first (FOR UPDATE), then its primary saved place (FOR SHARE).
-A worker that links a saved place to a canonical locks the saved place first (its UPDATE), then
-checks the canonical's foreign key (FOR KEY SHARE). When the canonical's primary is that saved
-place, the two sessions take the same two rows in opposite orders.
+The backfill locks a saved place first (FOR SHARE), then its canonical (FOR UPDATE). A worker that
+links a saved place to a canonical locks the saved place first (its UPDATE), then checks the
+canonical's foreign key (FOR KEY SHARE). The two sessions take the rows in the same order.
 
 Every test creates its own organization, project, stylebook, and rows, and deletes them afterward.
 ``lock_timeout`` bounds every wait, so a wait cannot hang the run.
@@ -160,22 +159,15 @@ def _cleanup(engine: Any, seeded: dict[str, Any]) -> None:
 
 
 @requires_postgres
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "BBA1-5276 lock order: the backfill locks canonical then place; a worker that links a "
-        "place to a canonical locks the place then the canonical. Reproduced as a PostgreSQL "
-        "deadlock. Remove this marker when the lock order is fixed."
-    ),
-)
 def test_a_worker_that_links_a_place_to_the_canonical_does_not_deadlock_the_backfill() -> None:
-    """The backfill holds the canonical and waits for the place. A worker holds the place and waits
-    for the canonical. Both must finish without a deadlock error.
+    """The backfill and a worker that links a place to a canonical take the same two locks in the
+    same order: the place first, then the canonical. Both must finish without a deadlock error.
 
-    Schedule. The backfill locks the canonical row FOR UPDATE, using the same helper as the
-    backfill. The worker updates the place and links it to that canonical, so its foreign-key
-    check waits for the canonical. The backfill then takes FOR SHARE on the place, which the
-    worker's update holds, so it waits too. PostgreSQL must abort one side with a deadlock error.
+    Schedule. The backfill takes FOR SHARE on the place, through the same helper the backfill
+    uses, and then the helper runs its ``between`` hook. The hook starts the worker. The worker
+    updates the place, which waits for the backfill's share lock. The backfill then takes FOR
+    UPDATE on the canonical. The worker has not locked the canonical yet, so nothing waits. The
+    backfill commits, the worker proceeds, and both commit.
     """
     engine = _engine()
     seeded = _seed(engine)
@@ -206,16 +198,23 @@ def test_a_worker_that_links_a_place_to_the_canonical_does_not_deadlock_the_back
             except Exception as exc:
                 outcome["worker"] = f"{type(exc).__name__}: {exc}"
 
-        with Session(engine) as session:
-            backfill_module._lock_canonical_row(session, table, canon)
+        def start_worker_and_wait() -> None:
             thread = threading.Thread(target=worker)
             worker_started.append(thread)
             thread.start()
-            waiting = _wait_for_lock_waiter(engine, "geometry_kind_lock_order_worker")
-            outcome["worker_waited"] = str(waiting)
+            outcome["worker_waited"] = str(
+                _wait_for_lock_waiter(engine, "geometry_kind_lock_order_worker")
+            )
+
+        with Session(engine) as session:
             try:
-                unchanged = backfill_module._primary_unchanged_under_lock(
-                    session, place, primary_tuple
+                unchanged = backfill_module._lock_primary_then_canonical(
+                    session,
+                    table,
+                    canon,
+                    place,
+                    primary_tuple,
+                    between=start_worker_and_wait,
                 )
                 session.commit()
                 outcome["backfill"] = f"committed unchanged={unchanged}"

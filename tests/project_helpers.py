@@ -4,7 +4,17 @@ from __future__ import annotations
 
 from typing import Final
 
-from backfield_db import BackfieldWorkspace, Stylebook
+from backfield_db import (
+    BackfieldOrganization,
+    BackfieldProject,
+    BackfieldWorkspace,
+    Stylebook,
+    StylebookLocationCanonical,
+    SubstrateLocation,
+    SubstrateLocationCache,
+    SubstrateLocationMention,
+    SubstrateLocationMentionOccurrence,
+)
 from sqlmodel import Session, col, select
 
 _UNSET: Final = object()
@@ -74,3 +84,58 @@ def project_ownership_fields(
     if stylebook_id is _UNSET or stylebook_id is None:
         fields["stylebook_id"] = int(stylebook.id)
     return fields
+
+
+def delete_test_project_tree(session: Session, project_id: int) -> None:
+    """Delete one test project and every row the test created with it, found by its own ids.
+
+    The rows go in this order: mention rows, cache rows, the canonical link on saved places,
+    canonicals of the test stylebook, saved places, the project, the workspace, the stylebook,
+    and the organization. The canonical link is cleared before the canonicals are deleted,
+    because a saved place and a canonical each hold a foreign key to the other with no
+    ON DELETE rule.
+    """
+    project = session.get(BackfieldProject, int(project_id))
+    if project is None:
+        return
+    organization_id = int(project.organization_id)
+    workspace_id = int(project.workspace_id)
+    stylebook_id = int(project.stylebook_id)
+    location = SubstrateLocation.__table__
+    location_ids = select(location.c.id).where(location.c.project_id == int(project_id))
+    mention = SubstrateLocationMention.__table__
+    mention_ids = select(mention.c.id).where(mention.c.location_id.in_(location_ids))
+
+    session.execute(
+        SubstrateLocationMentionOccurrence.__table__.delete().where(
+            SubstrateLocationMentionOccurrence.__table__.c.location_mention_id.in_(mention_ids)
+        )
+    )
+    session.execute(mention.delete().where(mention.c.location_id.in_(location_ids)))
+    session.execute(
+        SubstrateLocationCache.__table__.delete().where(
+            SubstrateLocationCache.__table__.c.project_id == int(project_id)
+        )
+    )
+    session.execute(
+        location.update()
+        .where(location.c.project_id == int(project_id))
+        .values(stylebook_location_canonical_id=None)
+    )
+    session.execute(
+        StylebookLocationCanonical.__table__.delete().where(
+            StylebookLocationCanonical.__table__.c.stylebook_id == stylebook_id
+        )
+    )
+    session.execute(location.delete().where(location.c.project_id == int(project_id)))
+    project_table = BackfieldProject.__table__
+    session.execute(project_table.delete().where(project_table.c.id == int(project_id)))
+    workspace_table = BackfieldWorkspace.__table__
+    session.execute(workspace_table.delete().where(workspace_table.c.id == workspace_id))
+    session.execute(Stylebook.__table__.delete().where(Stylebook.__table__.c.id == stylebook_id))
+    session.execute(
+        BackfieldOrganization.__table__.delete().where(
+            BackfieldOrganization.__table__.c.id == organization_id
+        )
+    )
+    session.commit()

@@ -29,7 +29,7 @@ from backfield_entities.geo.geometry_kind_backfill import (
 from sqlalchemy import Text, cast, text
 from sqlmodel import Session, create_engine, select
 
-from tests.project_helpers import project_ownership_fields
+from tests.project_helpers import delete_test_project_tree, project_ownership_fields
 
 _DATABASE_URL = os.getenv("BACKFIELD_DATABASE_URL_DIRECT", "")
 
@@ -135,21 +135,14 @@ _CREATED: list[tuple[int, int]] = []
 
 @pytest.fixture(autouse=True)
 def _delete_created_rows() -> Any:
-    """Delete the rows each test created, so the dev DB keeps none of them."""
+    """Delete the organization, project, stylebook, workspace, and rows each test created."""
     yield
     if not _CREATED:
         return
     engine = create_engine(_DATABASE_URL)
     with Session(engine) as session:
-        for project_id, stylebook_id in _CREATED:
-            for table in (SubstrateLocationCache.__table__, SubstrateLocation.__table__):
-                session.execute(table.delete().where(table.c.project_id == project_id))
-            session.execute(
-                StylebookLocationCanonical.__table__.delete().where(
-                    StylebookLocationCanonical.__table__.c.stylebook_id == stylebook_id
-                )
-            )
-        session.commit()
+        for project_id, _stylebook_id in _CREATED:
+            delete_test_project_tree(session, project_id)
     _CREATED.clear()
 
 
@@ -595,9 +588,10 @@ def test_a_primary_change_that_commits_during_the_canonical_update_is_raced(
 
     Schedule. The backfill reads the primary (an llm_box from an LLM geocoder). Writer C
     then holds the canonical row and changes the primary's geocoder, without committing. The
-    backfill's UPDATE of the canonical waits on C. C commits. The canonical must stay unlabeled,
-    and the row must be counted as raced. Under READ COMMITTED the old EXISTS guard used the
-    statement's start snapshot, so it still saw the old primary and labeled the row.
+    backfill's FOR SHARE on the primary waits on C. C commits. The backfill then reads the
+    changed primary, so the canonical must stay unlabeled and the row must be counted as raced.
+    Under READ COMMITTED the old EXISTS guard used the statement's start snapshot, so it still
+    saw the old primary and labeled the row.
     """
     import threading
 
@@ -629,7 +623,9 @@ def test_a_primary_change_that_commits_during_the_canonical_update_is_raced(
                     .values(geocode_type="nominatim")
                 )
                 changed.set()
-                waited.append(_wait_for_lock_waiter(engine, "stylebook_location_canonical"))
+                # The backfill takes FOR SHARE on the primary before the canonical, so its
+                # waiting statement is the primary read, not the canonical UPDATE.
+                waited.append(_wait_for_lock_waiter(engine, "WHERE substrate_location.id"))
                 transaction.commit()
         except BaseException as exc:  # surfaced by the test below
             errors.append(exc)
@@ -664,12 +660,16 @@ def test_a_primary_change_that_commits_during_the_canonical_update_is_raced(
 def test_a_writer_that_locks_the_canonical_first_does_not_deadlock_the_backfill(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """R1: the backfill and a canonical-first writer must not deadlock.
+    """R1: the backfill and a place-first writer must not deadlock.
 
-    Schedule. The backfill takes FOR SHARE on the primary. Writer B then updates the canonical
-    row and tries to update the primary. The backfill then updates the canonical row. A
-    backfill that locks the primary before the canonical waits on B while B waits on the
-    backfill's share lock, a cycle that PostgreSQL resolves by aborting one side.
+    Schedule. The backfill takes FOR SHARE on the primary. Writer B then updates the primary,
+    which waits for the share lock, and only then would update the canonical row. The backfill
+    takes FOR UPDATE on the canonical row, which B has not locked, and commits. B then
+    proceeds and commits.
+
+    This is the order the worker link and the canonical delete use. A writer that updates the
+    canonical first and the primary second would deadlock with this backfill: the backfill
+    takes the primary first, so the two sessions wait on each other.
 
     ``lock_timeout`` bounds every wait, so the test cannot hang. The backfill must finish
     without an error, and writer B must commit.
@@ -695,17 +695,17 @@ def test_a_writer_that_locks_the_canonical_first_does_not_deadlock_the_backfill(
                 transaction = connection.begin()
                 connection.execute(
                     text(
-                        "/* geometry_kind_writer_b */ UPDATE stylebook_location_canonical "
-                        "SET label = 'Writer B' WHERE id = :id"
-                    ),
-                    {"id": canon},
-                )
-                connection.execute(
-                    text(
                         "/* geometry_kind_writer_b */ UPDATE substrate_location "
                         "SET geocode_type = 'nominatim' WHERE id = :id"
                     ),
                     {"id": primary},
+                )
+                connection.execute(
+                    text(
+                        "/* geometry_kind_writer_b */ UPDATE stylebook_location_canonical "
+                        "SET label = 'Writer B' WHERE id = :id"
+                    ),
+                    {"id": canon},
                 )
                 transaction.commit()
                 outcome["writer_b"] = "committed"

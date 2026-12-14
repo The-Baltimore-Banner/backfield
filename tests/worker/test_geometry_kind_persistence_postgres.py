@@ -20,7 +20,7 @@ from backfield_entities.geo.geometry_bind import assign_geojson_geometry
 from sqlmodel import Session, create_engine, select
 from worker.substrate.entities.location.upsert import _upsert_location
 
-from tests.project_helpers import project_ownership_fields
+from tests.project_helpers import delete_test_project_tree, project_ownership_fields
 
 _DATABASE_URL = os.getenv("BACKFIELD_DATABASE_URL_DIRECT", "")
 
@@ -65,18 +65,13 @@ def _project(session: Session) -> int:
 
 @pytest.fixture
 def scratch_project() -> Any:
-    """A project for one test. Its substrate rows are deleted afterward."""
+    """A project for one test. Its organization and every row under it are deleted afterward."""
     engine = create_engine(_DATABASE_URL)
     with Session(engine) as session:
         project_id = _project(session)
     yield engine, project_id
-    from backfield_db import SubstrateLocationCache
-
     with Session(engine) as session:
-        for model in (SubstrateLocationCache, SubstrateLocation):
-            table = model.__table__
-            session.execute(table.delete().where(table.c.project_id == project_id))
-        session.commit()
+        delete_test_project_tree(session, project_id)
 
 
 def _entry(
