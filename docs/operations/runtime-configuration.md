@@ -227,6 +227,15 @@ bundled in the installed package. Container environment keys remain available fo
 operator compatibility, but are not the normal credential-management path. `STYLEBOOK_API_URL`,
 `PROJECT_SLUG`, and `SERVICE_API_TOKEN` enable worker/node access to Stylebook caching and APIs.
 
+Pelias controls:
+
+- `PELIAS_BASE_URL`: Pelias API base URL, for example `http://localhost:4000/v1` for a local
+  server. Unset means the hosted Geocode.Earth API, and the Pelias calls need `PELIAS_API_KEY`.
+  When it names another server and no key is set, backfield calls that server without a key.
+  The stand-in value `local-no-key` is never sent. A trailing slash is removed.
+- For a local server, set `GEOCODE_PELIAS_MAX_RPS=0` to turn off the shared request-rate cap.
+  The 10 requests-per-second default matches the hosted limit.
+
 Overpass controls:
 
 - `OVERPASS_API_URL`: primary interpreter

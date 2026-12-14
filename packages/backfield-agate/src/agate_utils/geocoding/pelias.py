@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import os
 import re
 import time
 from typing import Any, Dict, List, Optional
@@ -35,6 +36,49 @@ _MAX_RETRY_DELAY_S = 30.0
 _BASE_RETRY_DELAY_S = 0.75
 _RATE_LIMITED_RETRY_DELAY_S = 8.0
 
+# Hosted Geocode.Earth API. Used when PELIAS_BASE_URL is unset.
+PELIAS_DEFAULT_BASE_URL = "https://api.geocode.earth/v1"
+# Stand-in key for a local Pelias server that takes no key. It lets the existing
+# ``if pelias_api_key:`` gates pass. ``_pelias_get`` removes it before any request.
+PELIAS_LOCAL_PLACEHOLDER_KEY = "local-no-key"
+
+
+def pelias_base_url() -> str:
+    """Return the Pelias API base URL, read at call time.
+
+    ``PELIAS_BASE_URL`` points backfield at another Pelias server, such as a local one.
+    A trailing slash is removed.
+    """
+    raw = os.getenv("PELIAS_BASE_URL", "").strip()
+    return (raw or PELIAS_DEFAULT_BASE_URL).rstrip("/")
+
+
+def pelias_uses_local_server() -> bool:
+    """True when ``PELIAS_BASE_URL`` names a server other than the hosted default."""
+    return pelias_base_url() != PELIAS_DEFAULT_BASE_URL
+
+
+def pelias_key_or_local_placeholder(api_key: Optional[str]) -> Optional[str]:
+    """Return the key that Pelias calls should use.
+
+    A real key is returned as is. With no key, a non-default ``PELIAS_BASE_URL`` gets the
+    placeholder. The hosted path gets ``None``, so its calls stay blocked as before.
+    """
+    if api_key:
+        return api_key
+    if pelias_uses_local_server():
+        return PELIAS_LOCAL_PLACEHOLDER_KEY
+    return None
+
+
+def _without_placeholder_key(params: dict[str, Any]) -> dict[str, Any]:
+    """Return ``params`` without the local placeholder key, so it never reaches a request."""
+    if params.get("api_key") != PELIAS_LOCAL_PLACEHOLDER_KEY:
+        return params
+    out = dict(params)
+    del out["api_key"]
+    return out
+
 
 def _redact_pelias_url(url_str: str) -> str:
     return _PELIAS_API_KEY_IN_URL.sub(r"\1api_key=<redacted>", url_str)
@@ -60,6 +104,7 @@ async def _pelias_get(
     from agate_utils.geocoding.request_gate import acquire_geocode_request_slot_async
     from backfield_observability.external import emit_external_request
 
+    params = _without_placeholder_key(params)
     transient = (httpx.ConnectTimeout, httpx.ReadTimeout, httpx.PoolTimeout)
     last_response: httpx.Response | None = None
 
@@ -319,7 +364,7 @@ async def geocode_search(
         GeocodingResult if successful, None otherwise
     """
     try:
-        url = "https://api.geocode.earth/v1/search"
+        url = f"{pelias_base_url()}/search"
         params = {
             "text": text,
             "size": size,
@@ -365,7 +410,7 @@ async def geocode_search_candidates(
     """
     out: list[GeocodingResult] = []
     try:
-        url = "https://api.geocode.earth/v1/search"
+        url = f"{pelias_base_url()}/search"
         params: dict[str, Any] = {
             "text": text,
             "size": size,
@@ -429,8 +474,8 @@ async def geocode_structured(
         GeocodingResult if successful, None otherwise
     """
     try:
-        url = "https://api.geocode.earth/v1/search/structured"
-        
+        url = f"{pelias_base_url()}/search/structured"
+
         params = {"country": country}
         
         # Add provided components
@@ -509,7 +554,7 @@ async def geocode_structured_candidates(
     """Structured Pelias request returning one ``GeocodingResult`` per feature."""
     out: list[GeocodingResult] = []
     try:
-        url = "https://api.geocode.earth/v1/search/structured"
+        url = f"{pelias_base_url()}/search/structured"
 
         params: dict[str, Any] = {"country": country, "size": size}
         if address:
@@ -582,7 +627,7 @@ async def reverse_geocode(
         GeocodingResult if successful, None otherwise
     """
     try:
-        url = "https://api.geocode.earth/v1/reverse"
+        url = f"{pelias_base_url()}/reverse"
         params = {
             "point.lat": lat,
             "point.lon": lon,

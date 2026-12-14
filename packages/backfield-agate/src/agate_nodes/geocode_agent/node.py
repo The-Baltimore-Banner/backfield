@@ -14,6 +14,7 @@ from agate_utils.geocoding.provider_health import (
     end_geocoder_health_tracking,
 )
 
+from agate_utils.geocoding.pelias import pelias_key_or_local_placeholder
 from .agent import run_advanced_geocoding_agent
 from .location_limits import location_needs_review_entry, split_locations_for_geocoding
 from .place_dedupe import deduplicate_consolidated_places
@@ -331,7 +332,7 @@ async def _run_geocode_agent_pipeline_tracked(
     )
         
     # Get API keys from context
-    pelias_api_key = ctx.get_api_key("PELIAS_API_KEY")
+    pelias_api_key = pelias_key_or_local_placeholder(ctx.get_api_key("PELIAS_API_KEY"))
     geocodio_api_key = ctx.get_api_key("GEOCODIO_API_KEY")
     openai_api_key = ctx.get_api_key("OPENAI_API_KEY")
     brave_search_api_key = ctx.get_api_key("BRAVE_SEARCH_API_KEY")
