@@ -15,6 +15,10 @@ from backfield_entities.ingest.db_output_settings import (
 from sqlmodel import Session
 
 from worker.substrate.content.article import _sync_images, _upsert_article
+from worker.substrate.content.geography_guard import (
+    assert_geography_retained,
+    count_article_geometry,
+)
 from worker.substrate.content.geography_reset import (
     ArticleGeographyReplaceStats,
     replace_machine_geography_for_article,
@@ -180,7 +184,14 @@ def persist_from_consolidated(
         stylebook_id = None
 
     replace_stats: ArticleGeographyReplaceStats | None = None
+    geometry_before_replace: int | None = None
     if "places" in active_keys and policy == "replace" and article.id is not None:
+        # Count what this article has BEFORE anything is deleted. The check
+        # that uses it runs after the whole persist, so a replacement that
+        # turns out to carry nothing is rolled back instead of committed.
+        geometry_before_replace = count_article_geometry(
+            session, article_id=int(article.id)
+        )
         replace_stats = replace_machine_geography_for_article(
             session,
             project_id=int(project_id),
@@ -233,6 +244,16 @@ def persist_from_consolidated(
         domain_summaries.append(summary)
         retired_mentions += handler_result.retired_mentions
         disposed_substrates += handler_result.disposed_substrates
+
+    if geometry_before_replace is not None:
+        # Post-condition, inside the persist transaction: the fresh write has
+        # run by now, so this compares what the article ended with against what
+        # it started with. Raising rolls back the delete as well as the write.
+        assert_geography_retained(
+            session,
+            article_id=int(article.id),
+            before=int(geometry_before_replace),
+        )
 
     summaries_tuple = tuple(domain_summaries)
     return PersistResult(

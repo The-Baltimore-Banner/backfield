@@ -9,6 +9,7 @@ from agate_utils.geocoding.geocodio import (
 )
 
 from ..base import Location
+from agate_utils.geocoding.provider_health import record_geocoder_skipped_no_credential
 
 logger = logging.getLogger(__name__)
 
@@ -33,6 +34,10 @@ class Point(Location):
         geocodio_api_key: Optional[str] = None,
     ) -> Optional[GeocodingResult]:
         """Geocode a point using the Pelias → Geocodio → Nominatim fallback chain."""
+        # A provider that was never asked is not a provider that found
+        # nothing. Without this the two are the same NULL geometry.
+        if not pelias_api_key:
+            record_geocoder_skipped_no_credential("pelias")
         logger.info("Geocoding point: %s", self.name)
 
         try:

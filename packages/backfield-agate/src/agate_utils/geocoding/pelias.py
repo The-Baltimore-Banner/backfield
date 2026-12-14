@@ -16,7 +16,13 @@ from agate_utils.geocoding.geocoding_types import (
     bbox_west_south_east_north_to_polygon_coordinates,
 )
 from agate_utils.geocoding.lookup_budget import retry_delay_seconds
-from agate_utils.geocoding.provider_health import record_geocoder_http_status
+from agate_utils.geocoding.provider_health import (
+    record_geocoder_attempt,
+    record_geocoder_failed_call,
+    record_geocoder_http_status,
+    record_geocoder_match,
+    record_geocoder_transport_error,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -56,6 +62,10 @@ async def _pelias_get(
 
     transient = (httpx.ConnectTimeout, httpx.ReadTimeout, httpx.PoolTimeout)
     last_response: httpx.Response | None = None
+
+    # One attempt per logical call, not per retry: the error ratio is "how many
+    # of the things we asked for failed", and retries would inflate both sides.
+    record_geocoder_attempt("pelias")
 
     for attempt in range(1, _MAX_HTTP_RETRIES + 1):
         started = time.perf_counter()
@@ -101,10 +111,15 @@ async def _pelias_get(
                 return response
             # Never retry auth failures — the key is dead for the whole run.
             if response.status_code in (401, 403):
+                record_geocoder_failed_call("pelias")
                 return response
             if response.status_code not in _RETRYABLE_HTTP_STATUSES:
+                record_geocoder_failed_call("pelias")
                 return response
             if attempt >= _MAX_HTTP_RETRIES:
+                # Retries exhausted. THIS is a failed call; the individual 429s
+                # along the way are not, which is why they are counted apart.
+                record_geocoder_failed_call("pelias")
                 return response
 
             rate_limited = response.status_code == 429
@@ -131,6 +146,11 @@ async def _pelias_get(
                 error_type=type(exc).__name__,
                 outcome="exception",
             )
+            # A timeout, DNS failure or reset has no HTTP status, so
+            # ``record_geocoder_http_status`` never saw it. Without this a full
+            # network outage recorded nothing and looked like a healthy run.
+            record_geocoder_transport_error("pelias")
+            record_geocoder_failed_call("pelias")
             raise
 
     assert last_response is not None
@@ -315,6 +335,10 @@ async def geocode_search(
             response = await _pelias_get(client, url, params)
             response.raise_for_status()
             data = response.json()
+        # The request succeeded, so whatever the body says is an ANSWER. An
+        # empty feature list here is a genuine "no such place" and must never
+        # be counted as a provider failure -- that collapse is the bug.
+        record_geocoder_match("pelias", bool(data.get("features")))
         
         features = data.get("features", [])
         if not features:
@@ -357,6 +381,10 @@ async def geocode_search_candidates(
             response = await _pelias_get(client, url, params)
             response.raise_for_status()
             data = response.json()
+        # The request succeeded, so whatever the body says is an ANSWER. An
+        # empty feature list here is a genuine "no such place" and must never
+        # be counted as a provider failure -- that collapse is the bug.
+        record_geocoder_match("pelias", bool(data.get("features")))
 
         for feature in data.get("features", []):
             if not isinstance(feature, dict):
@@ -431,6 +459,10 @@ async def geocode_structured(
             response = await _pelias_get(client, url, params)
             response.raise_for_status()
             data = response.json()
+        # The request succeeded, so whatever the body says is an ANSWER. An
+        # empty feature list here is a genuine "no such place" and must never
+        # be counted as a provider failure -- that collapse is the bug.
+        record_geocoder_match("pelias", bool(data.get("features")))
         
         features = data.get("features", [])
         if not features:
@@ -506,6 +538,10 @@ async def geocode_structured_candidates(
             response = await _pelias_get(client, url, params)
             response.raise_for_status()
             data = response.json()
+        # The request succeeded, so whatever the body says is an ANSWER. An
+        # empty feature list here is a genuine "no such place" and must never
+        # be counted as a provider failure -- that collapse is the bug.
+        record_geocoder_match("pelias", bool(data.get("features")))
 
         for feature in data.get("features", []):
             if not isinstance(feature, dict):
@@ -563,6 +599,10 @@ async def reverse_geocode(
             response = await _pelias_get(client, url, params)
             response.raise_for_status()
             data = response.json()
+        # The request succeeded, so whatever the body says is an ANSWER. An
+        # empty feature list here is a genuine "no such place" and must never
+        # be counted as a provider failure -- that collapse is the bug.
+        record_geocoder_match("pelias", bool(data.get("features")))
         
         features = data.get("features", [])
         if not features:

@@ -109,6 +109,20 @@ def _upsert_location_cache(
     if not normalized_query:
         return
 
+    if geometry_value is None and not geocode_type:
+        # Nothing was resolved for this query, so there is nothing to cache.
+        #
+        # Writing the row anyway is how a provider outage becomes permanent.
+        # The pilot carried cache rows for "Haiti" and "Syria" with no
+        # geometry and no geocode_type, written on 2026-12-09 while the
+        # geocoder was returning HTTP 401. A later lookup hits that row and
+        # never calls the geocoder again, so the failure outlives the outage.
+        #
+        # This is the same collapse the provider-health counters exist to end:
+        # "the provider rejected us" and "no such place" are not the same
+        # thing, and only the second is safe to remember.
+        return
+
     fingerprint = substrate_location_cache_query_fingerprint(
         project_id=project_id,
         normalized_query=normalized_query,
