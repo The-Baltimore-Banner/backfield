@@ -459,3 +459,123 @@ def test_cache_insert_path_keeps_llm_box_when_a_later_lookup_adds_a_bbox(
         ).one()
         assert row.geometry_json == _LLM_POLYGON_WITH_BBOX
         assert row.geometry_kind == "llm_box"
+
+
+def _clear_kind(engine: Any, model: Any, row_id: int) -> None:
+    """Set a row back to unlabeled, as a row written before the migration is."""
+    with Session(engine) as session:
+        row = session.get(model, row_id)
+        assert row is not None
+        row.geometry_kind = None
+        session.add(row)
+        session.commit()
+
+
+@requires_postgres
+def test_a_merge_sees_a_row_another_session_committed_after_this_session_loaded_it(
+    scratch_project: Any,
+) -> None:
+    """R2: a merge must read the committed row, not the copy this session loaded earlier.
+
+    The row is unlabeled. Session A loads it. Session B moves it to the tilted polygon,
+    labels it caller_box, and commits. A then merges an LLM estimate of that same polygon.
+    The shape is already stored, so B's caller_box must stay. A stale copy still has the
+    rectangle and a NULL kind, so the merge writes llm_box over B's label.
+    """
+    engine, project_id = scratch_project
+    cid = f"stale-substrate-{uuid4().hex[:8]}"
+    location_id = _upsert(
+        engine,
+        project_id,
+        _entry(canonical_id=cid, geocode_type="natural_llm_estimate", geometry=_LLM_POLYGON),
+    )
+    _clear_kind(engine, SubstrateLocation, location_id)
+
+    session_a = Session(engine)
+    try:
+        stale = session_a.get(SubstrateLocation, location_id)
+        assert stale is not None
+        assert stale.geometry_kind is None
+
+        with Session(engine) as session_b:
+            row = session_b.get(SubstrateLocation, location_id)
+            assert row is not None
+            assign_geojson_geometry(session_b, row, _OTHER_POLYGON, geometry_kind="caller_box")
+            session_b.add(row)
+            session_b.commit()
+
+        result = _upsert_location(
+            session_a,
+            project_id=project_id,
+            bucket="points",
+            entry=_entry(
+                canonical_id=cid, geocode_type="natural_llm_estimate", geometry=_OTHER_POLYGON
+            ),
+            run_id="run-stale",
+            graph_id="graph-stale",
+        )
+        assert result is not None
+        session_a.commit()
+    finally:
+        session_a.close()
+
+    stored = _reload(engine, location_id)
+    assert stored.geometry_json == _OTHER_POLYGON
+    assert stored.geometry_kind == "caller_box"
+
+
+@requires_postgres
+def test_a_cache_merge_sees_a_cache_row_another_session_committed(
+    scratch_project: Any,
+) -> None:
+    """R2: the cache merge must read the committed cache row, not a copy loaded earlier."""
+    from backfield_db import SubstrateLocationCache
+
+    engine, project_id = scratch_project
+    cid = f"stale-cache-{uuid4().hex[:8]}"
+    entry = _entry(canonical_id=cid, geocode_type="natural_llm_estimate", geometry=_LLM_POLYGON)
+    _upsert(engine, project_id, entry)
+    with Session(engine) as session:
+        cache_id = int(
+            session.exec(
+                select(SubstrateLocationCache).where(
+                    SubstrateLocationCache.project_id == project_id
+                )
+            )
+            .first()
+            .id  # type: ignore[union-attr]
+        )
+    _clear_kind(engine, SubstrateLocationCache, cache_id)
+
+    session_a = Session(engine)
+    try:
+        stale = session_a.get(SubstrateLocationCache, cache_id)
+        assert stale is not None
+        assert stale.geometry_kind is None
+
+        with Session(engine) as session_b:
+            row = session_b.get(SubstrateLocationCache, cache_id)
+            assert row is not None
+            assign_geojson_geometry(session_b, row, _OTHER_POLYGON, geometry_kind="caller_box")
+            session_b.add(row)
+            session_b.commit()
+
+        _upsert_location(
+            session_a,
+            project_id=project_id,
+            bucket="points",
+            entry=_entry(
+                canonical_id=cid, geocode_type="natural_llm_estimate", geometry=_OTHER_POLYGON
+            ),
+            run_id="run-stale-cache",
+            graph_id="graph-stale-cache",
+        )
+        session_a.commit()
+    finally:
+        session_a.close()
+
+    with Session(engine) as session:
+        stored_cache = session.get(SubstrateLocationCache, cache_id)
+        assert stored_cache is not None
+        assert stored_cache.geometry_json == _OTHER_POLYGON
+        assert stored_cache.geometry_kind == "caller_box"

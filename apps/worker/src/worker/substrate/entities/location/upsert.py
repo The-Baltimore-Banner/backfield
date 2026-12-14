@@ -191,6 +191,7 @@ def _select_location_cache_row_for_update(
             col(SubstrateLocationCache.query_fingerprint) == query_fingerprint,
         )
         .with_for_update()
+        .execution_options(populate_existing=True)
     ).first()
 
 
@@ -566,6 +567,7 @@ def _lock_substrate_location_row(session: Session, location_id: int) -> Substrat
         select(SubstrateLocation)
         .where(col(SubstrateLocation.id) == int(location_id))
         .with_for_update(key_share=True)
+        .execution_options(populate_existing=True)
     ).first()
     if row is None:
         raise RuntimeError(f"substrate_location id={location_id} disappeared during upsert lock")
@@ -580,7 +582,11 @@ def _select_existing_substrate_location(
     external_id: str | None,
     fingerprint: str,
 ) -> SubstrateLocation | None:
-    """Load an existing durable location row with ``FOR UPDATE`` when found."""
+    """Load an existing durable location row with ``FOR UPDATE`` when found.
+
+    ``populate_existing`` refreshes a copy this session loaded earlier, so the merge that
+    follows compares against the committed row and not a stale copy.
+    """
     if external_source and external_id:
         row = session.exec(
             select(SubstrateLocation)
@@ -590,6 +596,7 @@ def _select_existing_substrate_location(
                 col(SubstrateLocation.external_id) == external_id,
             )
             .with_for_update(key_share=True)
+            .execution_options(populate_existing=True)
         ).first()
         if row is not None:
             return row
@@ -600,6 +607,7 @@ def _select_existing_substrate_location(
             col(SubstrateLocation.identity_fingerprint) == fingerprint,
         )
         .with_for_update(key_share=True)
+        .execution_options(populate_existing=True)
     ).first()
 
 

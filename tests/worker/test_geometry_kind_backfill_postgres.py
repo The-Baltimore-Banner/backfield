@@ -629,7 +629,7 @@ def test_a_primary_change_that_commits_during_the_canonical_update_is_raced(
                     .values(geocode_type="nominatim")
                 )
                 changed.set()
-                waited.append(_wait_for_lock_waiter(engine, "geometry_kind"))
+                waited.append(_wait_for_lock_waiter(engine, "stylebook_location_canonical"))
                 transaction.commit()
         except BaseException as exc:  # surfaced by the test below
             errors.append(exc)
@@ -653,8 +653,93 @@ def test_a_primary_change_that_commits_during_the_canonical_update_is_raced(
     writers[0].join(timeout=15)
 
     assert not errors, errors
-    assert waited == [True], "the backfill UPDATE never waited on writer C"
+    assert waited == [True], "the backfill never waited on writer C for the canonical row"
     counts = report.tables["stylebook_location_canonical"]
     assert counts.raced == 1
     assert counts.labeled == 0
     assert _kind(engine, StylebookLocationCanonical, canon) is None
+
+
+@requires_postgres
+def test_a_writer_that_locks_the_canonical_first_does_not_deadlock_the_backfill(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R1: the backfill and a canonical-first writer must not deadlock.
+
+    Schedule. The backfill takes FOR SHARE on the primary. Writer B then updates the canonical
+    row and tries to update the primary. The backfill then updates the canonical row. A
+    backfill that locks the primary before the canonical waits on B while B waits on the
+    backfill's share lock, a cycle that PostgreSQL resolves by aborting one side.
+
+    ``lock_timeout`` bounds every wait, so the test cannot hang. The backfill must finish
+    without an error, and writer B must commit.
+    """
+    import threading
+    import time as time_module
+
+    from backfield_entities.geo import geometry_kind_backfill as backfill_module
+
+    engine = create_engine(_DATABASE_URL, connect_args={"options": "-c lock_timeout=10s"})
+    with Session(engine) as session:
+        project_id, stylebook_id = _project(session, uuid4().hex[:8])
+        primary = _location(session, project_id, "Deadlock Guard", _TILTED, "natural_llm_estimate")
+        canon = _canonical(session, stylebook_id, _TILTED, primary)
+    _set_primary_kind(engine, primary, "llm_box")
+
+    outcome: dict[str, Any] = {}
+    writers: list[threading.Thread] = []
+
+    def writer_b() -> None:
+        try:
+            with engine.connect() as connection:
+                transaction = connection.begin()
+                connection.execute(
+                    text(
+                        "/* geometry_kind_writer_b */ UPDATE stylebook_location_canonical "
+                        "SET label = 'Writer B' WHERE id = :id"
+                    ),
+                    {"id": canon},
+                )
+                connection.execute(
+                    text(
+                        "/* geometry_kind_writer_b */ UPDATE substrate_location "
+                        "SET geocode_type = 'nominatim' WHERE id = :id"
+                    ),
+                    {"id": primary},
+                )
+                transaction.commit()
+                outcome["writer_b"] = "committed"
+        except Exception as exc:
+            outcome["writer_b"] = f"{type(exc).__name__}: {exc}"
+
+    real_unchanged = backfill_module._primary_unchanged_under_lock
+
+    def unchanged_then_start_writer(session: Any, primary_id: int, primary_row: Any) -> bool:
+        result = real_unchanged(session, primary_id, primary_row)
+        if not writers:
+            thread = threading.Thread(target=writer_b)
+            writers.append(thread)
+            thread.start()
+            outcome["writer_b_waited"] = _wait_for_lock_waiter(engine, "geometry_kind_writer_b")
+        return result
+
+    monkeypatch.setattr(
+        backfill_module, "_primary_unchanged_under_lock", unchanged_then_start_writer
+    )
+    errors: list[str] = []
+    started = time_module.monotonic()
+    report = None
+    try:
+        with Session(engine) as session:
+            report = backfill_geometry_kind(session, BackfillScope(project_id=project_id))
+    except Exception as exc:
+        errors.append(f"{type(exc).__name__}: {exc}")
+    elapsed = time_module.monotonic() - started
+    writers[0].join(timeout=20)
+
+    assert not errors, errors
+    assert outcome.get("writer_b") == "committed", outcome
+    assert outcome.get("writer_b_waited") is True, outcome
+    assert elapsed < 8, f"backfill took {elapsed:.1f}s; a wait should resolve in about 1s"
+    assert report is not None
+    assert report.tables["stylebook_location_canonical"].labeled == 1

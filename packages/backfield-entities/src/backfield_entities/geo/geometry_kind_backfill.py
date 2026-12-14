@@ -253,6 +253,17 @@ def _primary_unchanged_under_lock(
     return current is not None and tuple(current) == (primary[0], primary[3], primary[2])
 
 
+def _lock_canonical_row(session: Session, table: Any, row_id: Any) -> None:
+    """Lock the canonical row before the primary, the order a canonical-first writer uses.
+
+    A writer that updates a canonical and then its primary holds the canonical lock while it
+    waits for the primary. If this backfill held the primary's share lock first, the two
+    would wait on each other and PostgreSQL would abort one of them. Taking the canonical
+    lock first keeps both paths in the same order.
+    """
+    session.execute(select(table.c.id).where(table.c.id == row_id).with_for_update()).first()
+
+
 def _backfill_canonicals(session: Session, *, scope: BackfillScope) -> TableBackfillCount:
     """Label canonicals in scope.
 
@@ -285,6 +296,7 @@ def _backfill_canonicals(session: Session, *, scope: BackfillScope) -> TableBack
             primary = primaries.get(primary_key) if primary_key is not None else None
             kind = _kind_for_canonical(_parse_json(text), primary)
             extra = _canonical_guard(table, primary_key, primary)
+            _lock_canonical_row(session, table, row_id)
             still_current = (
                 primary_key is None
                 or primary is None
