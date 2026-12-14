@@ -1,4 +1,4 @@
-"""PostgreSQL lock order: canonical delete, prune, merge, and PostGIS rebind against place writers.
+"""PostgreSQL lock order: canonical delete, prune, merge, stylebook delete, and PostGIS rebind.
 
 The worker takes a saved place's row lock first (its UPDATE), then the canonical's row lock.
 Each test below runs a real function in one thread and a worker in another thread. The worker
@@ -21,10 +21,13 @@ import pytest
 from backfield_db import (
     BackfieldOrganization,
     BackfieldProject,
+    Stylebook,
     StylebookActivity,
     StylebookLocationCanonical,
     SubstrateLocation,
 )
+from backfield_entities.catalog import stylebook_library
+from backfield_entities.catalog.stylebook_library import create_stylebook, delete_stylebook
 from backfield_entities.entities.location import delete as delete_module
 from backfield_entities.entities.location import merge as merge_module
 from backfield_entities.entities.location import persist as persist_module
@@ -506,3 +509,201 @@ def test_a_rebind_that_updates_a_canonical_first_does_not_deadlock_a_place_first
         assert outcome.get("rebound") == 2, outcome
     finally:
         _cleanup(engine, seeded)
+
+
+def _seed_stylebook_target(engine: Any) -> dict[str, Any]:
+    """The seeded organization and project, plus a second stylebook with one canonical.
+
+    ``delete_stylebook`` refuses to delete the last stylebook of an organization, and it deletes
+    only the stylebook it is given. The target is the non-default stylebook that holds
+    the canonical.
+    """
+    seeded = _seed(engine)
+    suffix = uuid4().hex[:8]
+    with Session(engine) as session:
+        target = create_stylebook(
+            session,
+            organization_id=seeded["organization_id"],
+            name=f"Kind target book {suffix}",
+            is_default=False,
+        )
+        session.commit()
+        session.refresh(target)
+        target_id = int(target.id)  # type: ignore[arg-type]
+        canonical = StylebookLocationCanonical(
+            stylebook_id=target_id,
+            label="Kind library canon",
+            slug=f"kind-library-canon-{suffix}",
+            location_type="neighborhood",
+            status="active",
+            geometry_json=_TILTED,
+        )
+        session.add(canonical)
+        session.commit()
+        session.refresh(canonical)
+        seeded["target_stylebook_id"] = target_id
+        seeded["target_canonical_id"] = str(canonical.id)
+    return seeded
+
+
+def _cleanup_stylebook_target(engine: Any, seeded: dict[str, Any]) -> None:
+    """Remove the target stylebook if a failed delete left it behind, then the shared tree.
+
+    The places of the project keep no link to the target's canonical, so the canonical can go.
+    ``delete_test_project_tree`` removes only the project's own stylebook, so this runs first.
+    """
+    target_id = seeded["target_stylebook_id"]
+    with Session(engine) as session:
+        session.execute(
+            StylebookActivity.__table__.delete().where(
+                StylebookActivity.__table__.c.stylebook_id == target_id
+            )
+        )
+        session.execute(
+            SubstrateLocation.__table__.update()
+            .where(
+                SubstrateLocation.__table__.c.stylebook_location_canonical_id
+                == seeded["target_canonical_id"]
+            )
+            .values(stylebook_location_canonical_id=None)
+        )
+        session.execute(
+            StylebookLocationCanonical.__table__.delete().where(
+                StylebookLocationCanonical.__table__.c.stylebook_id == target_id
+            )
+        )
+        session.execute(Stylebook.__table__.delete().where(Stylebook.__table__.c.id == target_id))
+        session.commit()
+    _cleanup(engine, seeded)
+
+
+def _run_library_delete_race(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    place_lock_active: bool,
+    link_after_lock: bool = False,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Run ``delete_stylebook`` with a place linked after its read and before its canonical DELETE.
+
+    The hook fires before the second call to ``lock_places_linked_to_canonicals``, the call in
+    the canonical-tree step. That is the window after the read of the canonical ids. The hook
+    commits a link from a place to the target canonical, then starts a worker that locks the
+    place and waits for the canonical. ``place_lock_active=False`` removes the place lock, the
+    code as it was before the fix.
+    """
+    engine = _engine()
+    seeded = _seed_stylebook_target(engine)
+    place = seeded["place_ids"][0]
+    canonical = seeded["target_canonical_id"]
+    outcome: dict[str, Any] = {}
+    workers: list[threading.Thread] = []
+    real_lock = stylebook_library.lock_places_linked_to_canonicals
+    calls = {"count": 0}
+
+    def link_then_start_worker() -> None:
+        with engine.connect() as connection:
+            transaction = connection.begin()
+            connection.execute(
+                text(
+                    "/* kind_lock_order_link */ UPDATE substrate_location "
+                    "SET stylebook_location_canonical_id = :c, canonical_link_status = 'linked' "
+                    "WHERE id = :p"
+                ),
+                {"c": canonical, "p": place},
+            )
+            transaction.commit()
+        holds_place = threading.Event()
+        workers.append(
+            _start_worker(
+                engine,
+                outcome,
+                place=place,
+                canonical=canonical,
+                label="Worker",
+                holds_place=holds_place,
+            )
+        )
+        outcome["worker_holds_place"] = holds_place.wait(timeout=10)
+
+    def hooked_lock(session: Any, canonical_ids: Any) -> None:
+        calls["count"] += 1
+        if calls["count"] == 2 and not link_after_lock:
+            link_then_start_worker()
+        if place_lock_active:
+            real_lock(session, canonical_ids)
+        if calls["count"] == 2 and link_after_lock:
+            link_then_start_worker()
+
+    monkeypatch.setattr(stylebook_library, "lock_places_linked_to_canonicals", hooked_lock)
+    try:
+        with Session(engine) as session:
+            try:
+                delete_stylebook(session, seeded["target_stylebook_id"])
+                session.commit()
+                outcome["delete"] = "committed"
+            except Exception as exc:
+                session.rollback()
+                outcome["delete"] = f"{type(exc).__name__}: {exc}"
+        for thread in workers:
+            thread.join(timeout=20)
+        outcome["lock_calls"] = calls["count"]
+    finally:
+        _cleanup_stylebook_target(engine, seeded)
+    return outcome, seeded
+
+
+@requires_postgres
+def test_a_place_linked_after_the_read_does_not_deadlock_the_stylebook_delete(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """B, stylebook delete: a place linked after the canonical read must not deadlock the delete.
+
+    The library delete locks the places linked to the canonicals before it deletes them. A
+    worker that links a place between the read and the DELETE then waits on the place lock
+    instead of holding the canonical, so both transactions commit.
+    """
+    outcome, _ = _run_library_delete_race(monkeypatch, place_lock_active=True)
+    assert outcome.get("lock_calls") == 2, outcome
+    assert outcome.get("worker_holds_place") is True, outcome
+    assert outcome.get("worker_waited") is True, outcome
+    assert outcome.get("delete") == "committed", outcome
+    assert outcome.get("worker") == "committed", outcome
+
+
+@requires_postgres
+def test_negative_control_without_the_place_lock_deadlocks_the_stylebook_delete(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Negative control: the same schedule without the place lock must deadlock.
+
+    This shows the race test above discriminates. If this test ever stops seeing a deadlock,
+    the schedule no longer reaches the race, and the positive test proves nothing.
+    """
+    outcome, _ = _run_library_delete_race(monkeypatch, place_lock_active=False)
+    assert outcome.get("lock_calls") == 2, outcome
+    assert outcome.get("worker_holds_place") is True, outcome
+    failures = [str(outcome.get("delete")), str(outcome.get("worker"))]
+    assert any("deadlock detected" in failure for failure in failures), outcome
+
+
+@requires_postgres
+@pytest.mark.xfail(
+    strict=True,
+    reason=(
+        "Known gap: a place linked after the second place lock and before the canonical DELETE "
+        "still deadlocks the stylebook delete. The place lock covers only links that already "
+        "exist when it runs."
+    ),
+)
+def test_a_place_linked_after_the_place_lock_does_not_deadlock_the_stylebook_delete(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Residual window: a link committed after the place lock, before the canonical DELETE.
+
+    Expected to fail until the delete no longer needs the canonical lock before the place lock.
+    ``strict=True`` turns an unexpected pass into a failure, so the marker must be removed when
+    the gap closes.
+    """
+    outcome, _ = _run_library_delete_race(monkeypatch, place_lock_active=True, link_after_lock=True)
+    assert outcome.get("delete") == "committed", outcome
+    assert outcome.get("worker") == "committed", outcome
