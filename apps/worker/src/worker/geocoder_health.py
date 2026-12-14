@@ -246,9 +246,14 @@ def collect_run_geometry_coverage(session: Any, run_id: str) -> dict[str, int]:
     other.
 
     Measured in the database, from the articles the run touched, rather than
-    from the item payload. The stored ``places`` payload is not a reliable
-    source: on run 65aa2997 no place entry carried a ``geocoding`` key, not
-    even the ones that ended up with geometry.
+    by parsing the item payload. The database is where geometry actually ends
+    up, after the persist has bound it, so it answers the question directly
+    and cannot drift from however the payload happens to be shaped.
+
+    (An earlier version of this note claimed the payload carries no geocode
+    block at all. That was wrong: it was checking for a ``geocoding`` key,
+    while the persist reads ``geocode``. On run 65aa2997, 4 of 7 area entries
+    do carry ``geocode``; the 3 that do not are identity-resolved countries.)
     """
     from backfield_db import AgateProcessedItem, SubstrateLocation, SubstrateLocationMention
     from sqlalchemy import func

@@ -134,13 +134,17 @@ def test_a_lookup_that_named_a_provider_but_resolved_nothing_is_not_cached() -> 
         assert _rows(session) == []
 
 
-def test_an_identity_only_result_with_no_geometry_is_still_cached() -> None:
+def test_a_result_with_no_geometry_is_still_cached() -> None:
     """Geometry alone is the wrong test, and this is why.
 
-    A provider can resolve an identity without returning a geometry. The
-    pilot's "accepted_authoritative_identity" entries are exactly that, and
-    several existing tests in this repo encode the same shape. Keying the
-    guard on geometry alone silently disabled caching for all of them.
+    Five existing tests in this repo -- in ``test_geocode_layer_persisted``
+    and ``test_persist_lock_order`` -- write a cache row from a result that
+    carries no geometry. Keying the guard on geometry alone broke all five.
+
+    Honest limit on this shape: it does not appear in the pilot's 243 cache
+    rows at all (2 have neither geometry nor result, 3 have geometry without a
+    result, 238 have both). So this pins the contract those tests encode
+    rather than a case measured in production data.
     """
     engine = create_engine("sqlite://", echo=False)
     SQLModel.metadata.create_all(engine)
