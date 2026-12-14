@@ -26,6 +26,7 @@ from backfield_entities.entities.location.geometry_apply import (
 )
 from backfield_entities.entities.location.persist import create_standalone_canonical
 from backfield_entities.geo.geometry_bind import GeometryBindError, assign_geojson_geometry
+from backfield_entities.geo.geometry_kind import same_geometry_shape
 from backfield_events import record_canonical_updated
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
@@ -116,19 +117,6 @@ class PatchCanonicalLocationBody(BaseModel):
     location_type: str | None = None
     formatted_address: str | None = None
     status: str | None = None
-
-
-def _same_shape(incoming: Any, stored: Any) -> bool:
-    """True when two GeoJSON objects have the same type and coordinates.
-
-    Other members (a bbox, a foreign member, key order) do not change the shape, so they
-    must not change the kind either.
-    """
-    if not isinstance(incoming, dict) or not isinstance(stored, dict):
-        return False
-    return incoming.get("type") == stored.get("type") and incoming.get("coordinates") == stored.get(
-        "coordinates"
-    )
 
 
 class PatchCanonicalGeometryBody(BaseModel):
@@ -628,7 +616,7 @@ def patch_canonical_location_geometry(
         # An unchanged shape keeps the kind it already has, whatever label the caller sends.
         # Dict equality ignores key order, so a reordered copy of the same shape counts as
         # unchanged. A changed shape takes the caller's label, or the shape's own kind.
-        unchanged = _same_shape(body.geometry_json, canon.geometry_json)
+        unchanged = same_geometry_shape(body.geometry_json, canon.geometry_json)
         if unchanged and canon.geometry_kind is not None:
             kind = canon.geometry_kind
         else:

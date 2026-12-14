@@ -16,7 +16,11 @@ from backfield_entities.entities.location.geometry_apply import (
     substrate_has_editorial_geometry_override,
 )
 from backfield_entities.geo.geometry_bind import geometry_bind_value, geometry_is_geography_safe
-from backfield_entities.geo.geometry_kind import normalize_geometry_kind, resolve_stored_kind
+from backfield_entities.geo.geometry_kind import (
+    normalize_geometry_kind,
+    resolve_stored_kind,
+    same_geometry_shape,
+)
 from backfield_entities.geo.h3_index import derive_h3_index
 from backfield_entities.ingest.geocode_cache.fingerprint import (
     substrate_location_cache_query_fingerprint,
@@ -207,9 +211,11 @@ def _merge_location_cache_row(
     row.geometry_type = candidate.geometry_type or row.geometry_type
     previous_geometry_json = row.geometry_json
     row.geometry_json = candidate.geometry_json or row.geometry_json
-    # The kind follows the geometry. An identical shape keeps its stored kind.
+    # The kind follows the geometry. An identical shape keeps its stored kind, whatever a bbox
+    # or other member adds to the GeoJSON.
     if candidate.geometry_json and (
-        candidate.geometry_json != previous_geometry_json or row.geometry_kind is None
+        not same_geometry_shape(candidate.geometry_json, previous_geometry_json)
+        or row.geometry_kind is None
     ):
         row.geometry_kind = candidate.geometry_kind
     row.h3_cell = candidate.h3_cell or row.h3_cell
@@ -683,10 +689,11 @@ def _apply_substrate_location_merge(
             loc.geometry = geometry_value or loc.geometry
             loc.geometry_type = geometry_type_str or loc.geometry_type
             loc.geometry_json = geometry_json or loc.geometry_json
-            # The kind follows the geometry. An identical shape keeps its stored kind. A
-            # changed shape takes the incoming kind, and a point's kind is None.
+            # The kind follows the geometry. An identical shape keeps its stored kind, whatever
+            # a bbox adds. A changed shape takes the incoming kind, and a point's kind is None.
             if geometry_json and (
-                geometry_json != previous_geometry_json or loc.geometry_kind is None
+                not same_geometry_shape(geometry_json, previous_geometry_json)
+                or loc.geometry_kind is None
             ):
                 loc.geometry_kind = geometry_kind
     if geometry_json is not None and not clear_geocode_identity and not keep_editorial_geometry:

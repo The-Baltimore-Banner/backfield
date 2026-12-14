@@ -9,6 +9,7 @@ These tests need ``BACKFIELD_DATABASE_URL_DIRECT`` pointing at PostgreSQL with P
 from __future__ import annotations
 
 import os
+import time
 from typing import Any
 from uuid import uuid4
 
@@ -25,7 +26,7 @@ from backfield_entities.geo.geometry_kind_backfill import (
     BackfillScope,
     backfill_geometry_kind,
 )
-from sqlalchemy import Text, cast
+from sqlalchemy import Text, cast, text
 from sqlmodel import Session, create_engine, select
 
 from tests.project_helpers import project_ownership_fields
@@ -536,3 +537,124 @@ def test_a_saved_place_geocoder_change_between_read_and_update_blocks_the_label(
         session.commit()
     assert rowcount == 0
     assert _kind(engine, SubstrateLocation, target) is None
+
+
+_BBOX_RECTANGLE = {**_RECTANGLE, "bbox": [-76.7, 39.2, -76.5, 39.4]}
+
+
+def _set_primary_kind(engine: Any, primary_id: int, kind: str) -> None:
+    with Session(engine) as session:
+        row = session.get(SubstrateLocation, primary_id)
+        assert row is not None
+        row.geometry_kind = kind
+        session.add(row)
+        session.commit()
+
+
+@requires_postgres
+def test_a_canonical_with_a_bbox_added_to_its_llm_primary_copies_llm_box() -> None:
+    """F3: the same coordinates plus a bbox are the same shape, so the primary's llm_box is kept.
+
+    Before the fix the whole geometry dict was compared, the bbox made the shapes differ, and
+    the canonical was labeled viewport_box from its rectangle.
+    """
+    engine = create_engine(_DATABASE_URL)
+    with Session(engine) as session:
+        project_id, stylebook_id = _project(session, uuid4().hex[:8])
+        primary = _location(session, project_id, "Bbox Primary", _RECTANGLE, "natural_llm_estimate")
+        canon = _canonical(session, stylebook_id, _BBOX_RECTANGLE, primary)
+    _set_primary_kind(engine, primary, "llm_box")
+
+    with Session(engine) as session:
+        backfill_geometry_kind(session, BackfillScope(project_id=project_id))
+
+    assert _kind(engine, StylebookLocationCanonical, canon) == "llm_box"
+
+
+def _wait_for_lock_waiter(engine: Any, marker: str, timeout: float = 10.0) -> bool:
+    """True once a backend on this database waits on a lock in a statement that contains marker."""
+    statement = text(
+        "SELECT count(*) FROM pg_stat_activity "
+        "WHERE datname = current_database() AND pid <> pg_backend_pid() "
+        "AND wait_event_type = 'Lock' AND query ILIKE :marker"
+    )
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        with engine.connect() as connection:
+            if connection.execute(statement, {"marker": f"%{marker}%"}).scalar_one() > 0:
+                return True
+        time.sleep(0.05)
+    return False
+
+
+@requires_postgres
+def test_a_primary_change_that_commits_during_the_canonical_update_is_raced(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """F2: the primary changes after the backfill read it and before its UPDATE commits.
+
+    Schedule. The backfill reads the primary (an llm_box from an LLM geocoder). Writer C
+    then holds the canonical row and changes the primary's geocoder, without committing. The
+    backfill's UPDATE of the canonical waits on C. C commits. The canonical must stay unlabeled,
+    and the row must be counted as raced. Under READ COMMITTED the old EXISTS guard used the
+    statement's start snapshot, so it still saw the old primary and labeled the row.
+    """
+    import threading
+
+    from backfield_entities.geo import geometry_kind_backfill as backfill_module
+
+    engine = create_engine(_DATABASE_URL)
+    with Session(engine) as session:
+        project_id, stylebook_id = _project(session, uuid4().hex[:8])
+        primary = _location(session, project_id, "Race Guard", _TILTED, "natural_llm_estimate")
+        canon = _canonical(session, stylebook_id, _TILTED, primary)
+    _set_primary_kind(engine, primary, "llm_box")
+
+    changed = threading.Event()
+    waited: list[bool] = []
+    errors: list[BaseException] = []
+
+    def writer_c() -> None:
+        try:
+            with engine.connect() as connection:
+                transaction = connection.begin()
+                connection.execute(
+                    StylebookLocationCanonical.__table__.update()
+                    .where(StylebookLocationCanonical.__table__.c.id == canon)
+                    .values(label="Held by writer C")
+                )
+                connection.execute(
+                    SubstrateLocation.__table__.update()
+                    .where(SubstrateLocation.__table__.c.id == primary)
+                    .values(geocode_type="nominatim")
+                )
+                changed.set()
+                waited.append(_wait_for_lock_waiter(engine, "geometry_kind"))
+                transaction.commit()
+        except BaseException as exc:  # surfaced by the test below
+            errors.append(exc)
+            changed.set()
+
+    real_load = backfill_module._load_primaries
+    writers: list[threading.Thread] = []
+
+    def load_then_let_writer_change_the_primary(session: Any, primary_ids: set[int]) -> Any:
+        loaded = real_load(session, primary_ids)
+        if not writers and primary_ids:
+            writer = threading.Thread(target=writer_c)
+            writers.append(writer)
+            writer.start()
+            changed.wait(timeout=10)
+        return loaded
+
+    monkeypatch.setattr(backfill_module, "_load_primaries", load_then_let_writer_change_the_primary)
+    with Session(engine) as session:
+        report = backfill_geometry_kind(session, BackfillScope(project_id=project_id))
+    writers[0].join(timeout=15)
+
+    assert not errors, errors
+    assert waited == [True], "the backfill UPDATE never waited on writer C"
+    counts = report.tables["stylebook_location_canonical"]
+    assert counts.raced == 1
+    assert counts.labeled == 0
+    assert _kind(engine, StylebookLocationCanonical, canon) is None

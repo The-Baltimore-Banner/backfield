@@ -17,7 +17,7 @@ import pytest
 from backfield_db import BackfieldOrganization, BackfieldProject, SubstrateLocation
 from backfield_entities.entities.location.geometry_apply import mark_geometry_editorial_override
 from backfield_entities.geo.geometry_bind import assign_geojson_geometry
-from sqlmodel import Session, create_engine
+from sqlmodel import Session, create_engine, select
 from worker.substrate.entities.location.upsert import _upsert_location
 
 from tests.project_helpers import project_ownership_fields
@@ -352,3 +352,110 @@ def test_cache_merge_without_geometry_keeps_the_stored_geometry_and_kind(
         assert reloaded is not None
         assert reloaded.geometry_json == _LLM_POLYGON
         assert reloaded.geometry_kind == "llm_box"
+
+
+_LLM_POLYGON_WITH_BBOX = {**_LLM_POLYGON, "bbox": [-76.65, 39.31, -76.62, 39.33]}
+
+
+@requires_postgres
+def test_a_bbox_added_to_a_stored_llm_polygon_keeps_llm_box(scratch_project: Any) -> None:
+    """F3 (worker merge): same type and coordinates keep the stored kind, whatever the bbox."""
+    engine, project_id = scratch_project
+    cid = f"bbox-merge-{uuid4().hex[:8]}"
+    location_id = _upsert(
+        engine,
+        project_id,
+        _entry(canonical_id=cid, geocode_type="natural_llm_estimate", geometry=_LLM_POLYGON),
+    )
+    assert _reload(engine, location_id).geometry_kind == "llm_box"
+
+    same = _upsert(
+        engine,
+        project_id,
+        _entry(canonical_id=cid, geocode_type="nominatim_natural", geometry=_LLM_POLYGON_WITH_BBOX),
+    )
+    assert same == location_id
+    row = _reload(engine, same)
+    assert row.geometry_json == _LLM_POLYGON_WITH_BBOX
+    assert row.geometry_kind == "llm_box"
+
+
+@requires_postgres
+def test_cache_merge_with_a_bbox_added_keeps_llm_box(scratch_project: Any) -> None:
+    """F3 (cache merge): the cache merge applies the same shape rule as the location merge."""
+    from datetime import UTC, datetime
+
+    from backfield_db import SubstrateLocationCache
+    from worker.substrate.entities.location.upsert import _merge_location_cache_row
+
+    engine, project_id = scratch_project
+    row_id = _cache_row(engine, project_id, _LLM_POLYGON, "llm_box")
+    with Session(engine) as session:
+        row = session.get(SubstrateLocationCache, row_id)
+        assert row is not None
+        _merge_location_cache_row(
+            row,
+            _cache_candidate(_LLM_POLYGON_WITH_BBOX, "nominatim_natural", "viewport_box"),
+            now=datetime.now(UTC),
+        )
+        session.commit()
+    with Session(engine) as session:
+        reloaded = session.get(SubstrateLocationCache, row_id)
+        assert reloaded is not None
+        assert reloaded.geometry_json == _LLM_POLYGON_WITH_BBOX
+        assert reloaded.geometry_kind == "llm_box"
+
+
+@requires_postgres
+def test_cache_insert_path_keeps_llm_box_when_a_later_lookup_adds_a_bbox(
+    scratch_project: Any,
+) -> None:
+    """(c) The production cache insert path: insert a row, then a second lookup merges into it."""
+    from backfield_db import SubstrateLocationCache
+    from backfield_entities.geo.geometry_bind import geometry_bind_value
+    from worker.substrate.entities.location.upsert import _upsert_location_cache
+
+    engine, project_id = scratch_project
+    query = f"Druid Hill Park {uuid4().hex[:6]}"
+    common = {
+        "project_id": project_id,
+        "query_text": query,
+        "location_type": "neighborhood",
+        "entry": {"id": "entry-cache", "location": query},
+        "geocode_layer": None,
+        "geocode_result": None,
+        "formatted_address": None,
+        "h3_cell": None,
+        "h3_resolution": None,
+    }
+    with Session(engine) as session:
+        _upsert_location_cache(
+            session,
+            geocode_type="natural_llm_estimate",
+            geometry_kind="llm_box",
+            geometry_json=_LLM_POLYGON,
+            geometry_value=geometry_bind_value(session, _LLM_POLYGON),
+            geometry_type_str="Polygon",
+            **common,
+        )
+        session.commit()
+    with Session(engine) as session:
+        _upsert_location_cache(
+            session,
+            geocode_type="nominatim_natural",
+            geometry_kind="viewport_box",
+            geometry_json=_LLM_POLYGON_WITH_BBOX,
+            geometry_value=geometry_bind_value(session, _LLM_POLYGON_WITH_BBOX),
+            geometry_type_str="Polygon",
+            **common,
+        )
+        session.commit()
+    with Session(engine) as session:
+        row = session.exec(
+            select(SubstrateLocationCache).where(
+                SubstrateLocationCache.project_id == project_id,
+                SubstrateLocationCache.query_text == query,
+            )
+        ).one()
+        assert row.geometry_json == _LLM_POLYGON_WITH_BBOX
+        assert row.geometry_kind == "llm_box"

@@ -14,7 +14,7 @@ Rules:
   it can be stale. A row whose JSON is missing, JSON null, or a point keeps NULL.
 - A saved place or cache row takes its geocoder from its stored ``geocode_type``.
 - A stylebook canonical has no geocoder column. It copies the kind of its primary saved
-  place only when the two geometries are equal. Otherwise its kind comes from its shape.
+  place only when the two geometries have the same type and coordinates. Otherwise its kind comes from its shape.
 - Scope. A project scope reaches the project's saved places and cache, and the canonicals
   whose primary place is in the project. A stylebook scope reaches the saved places and
   cache of the stylebook's projects, and the stylebook's canonicals.
@@ -41,7 +41,7 @@ from backfield_db import (
     SubstrateLocationCache,
 )
 from backfield_db.session import create_direct_engine
-from backfield_entities.geo.geometry_kind import resolve_stored_kind
+from backfield_entities.geo.geometry_kind import resolve_stored_kind, same_geometry_shape
 from sqlalchemy import Text, and_, cast, update
 from sqlmodel import Session, select
 
@@ -193,7 +193,7 @@ def _kind_for_canonical(
     primary: tuple[str | None, Any, str | None, str | None] | None,
 ) -> str | None:
     """A canonical copies its primary's kind only when its geometry is the same shape."""
-    if primary is not None and primary[1] is not None and primary[1] == canonical_json:
+    if primary is not None and same_geometry_shape(canonical_json, primary[1]):
         primary_kind = primary[2]
         if primary_kind is None:
             primary_kind = resolve_stored_kind(primary[3], primary[1])
@@ -231,6 +231,27 @@ def _canonical_guard(
     return and_(*conditions)
 
 
+def _primary_unchanged_under_lock(
+    session: Session,
+    primary_id: int,
+    primary: tuple[str | None, Any, str | None, str | None],
+) -> bool:
+    """Lock the primary row for share, then compare its label inputs with the batch read.
+
+    ``FOR SHARE`` returns the latest committed version, and it blocks a writer of the primary
+    until this transaction ends. The EXISTS in the canonical UPDATE cannot do this: under READ
+    COMMITTED it uses the snapshot taken when the UPDATE started, so a primary change that
+    commits while the UPDATE waits on the canonical row is not seen.
+    """
+    table = SubstrateLocation.__table__
+    current = session.execute(
+        select(cast(table.c.geometry_json, Text), table.c.geocode_type, table.c.geometry_kind)
+        .where(table.c.id == primary_id)
+        .with_for_update(read=True)
+    ).first()
+    return current is not None and tuple(current) == (primary[0], primary[3], primary[2])
+
+
 def _backfill_canonicals(session: Session, *, scope: BackfillScope) -> TableBackfillCount:
     """Label canonicals in scope.
 
@@ -263,7 +284,16 @@ def _backfill_canonicals(session: Session, *, scope: BackfillScope) -> TableBack
             primary = primaries.get(primary_key) if primary_key is not None else None
             kind = _kind_for_canonical(_parse_json(text), primary)
             extra = _canonical_guard(table, primary_key, primary)
-            rowcount = _guarded_update(session, table, row_id, text, kind, extra) if kind else 0
+            still_current = (
+                primary_key is None
+                or primary is None
+                or _primary_unchanged_under_lock(session, primary_key, primary)
+            )
+            rowcount = (
+                _guarded_update(session, table, row_id, text, kind, extra)
+                if kind and still_current
+                else 0
+            )
             _record(count, kind, rowcount)
         session.commit()
         after_id = rows[-1][0]

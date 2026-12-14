@@ -144,13 +144,11 @@ def test_worker_labels_an_unlabeled_llm_polygon_as_llm_box() -> None:
 
 
 def test_worker_leaves_a_point_without_a_kind() -> None:
-    entry = _entry(
-        "pelias_structured",
-        {"id": "p"},
-        {"type": "Point", "coordinates": [-76.59, 39.28]},
-    )
+    point = {"type": "Point", "coordinates": [-76.59, 39.28]}
+    entry = _entry("pelias_structured", {"id": "p"}, point)
     fields = _location_fields_for_entry(project_id=1, bucket="points", entry=entry)
     assert fields is not None
+    assert fields.geometry_json == point
     assert fields.geometry_kind is None
 
 

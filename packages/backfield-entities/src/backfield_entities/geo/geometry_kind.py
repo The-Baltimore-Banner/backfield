@@ -97,6 +97,21 @@ def _open_ring_corners(ring: Sequence[Any]) -> list[tuple[float, float]] | None:
     return points
 
 
+def same_geometry_shape(
+    incoming: Mapping[str, Any] | None, stored: Mapping[str, Any] | None
+) -> bool:
+    """True when two GeoJSON objects have the same type and coordinates.
+
+    A bbox, a foreign member, or key order does not change the shape, so it must not change
+    the kind either. Every writer and the backfill use this rule.
+    """
+    if not isinstance(incoming, Mapping) or not isinstance(stored, Mapping):
+        return False
+    return incoming.get("type") == stored.get("type") and incoming.get("coordinates") == stored.get(
+        "coordinates"
+    )
+
+
 def geometry_kind_for_stored(
     geocoder: str | None,
     geometry_json: Mapping[str, Any] | None,

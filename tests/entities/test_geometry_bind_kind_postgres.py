@@ -27,16 +27,24 @@ _POLYGON = {
 _POINT = {"type": "Point", "coordinates": [-76.6, 39.3]}
 
 
+_COLUMNS = tuple(column.name for column in SubstrateLocation.__table__.columns)
+
+
+def _column_values(row: SubstrateLocation) -> dict[str, object]:
+    return {name: getattr(row, name) for name in _COLUMNS}
+
+
 @requires_postgres
 def test_a_rejected_explicit_kind_writes_no_field() -> None:
     engine = create_engine(_DATABASE_URL)
     row = SubstrateLocation(project_id=1, name="Reject", normalized_name="reject")
     with Session(engine) as session:
         assign_geojson_geometry(session, row, _POLYGON, geometry_kind="llm_box")
-        before = (row.geometry_json, row.geometry_type, row.geometry_kind, row.h3_cell)
-        with pytest.raises(GeometryBindError):
+        before = _column_values(row)
+        with pytest.raises(GeometryBindError) as excinfo:
             assign_geojson_geometry(session, row, _POINT, geometry_kind="caller_box")
-        after = (row.geometry_json, row.geometry_type, row.geometry_kind, row.h3_cell)
+        after = _column_values(row)
+    assert str(excinfo.value) == "Geometry kind 'caller_box' does not fit a 'Point' shape."
     assert after == before
     assert row.geometry_json == _POLYGON
     assert row.geometry_type == "Polygon"
