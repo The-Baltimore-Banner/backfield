@@ -14,7 +14,8 @@ Rules:
   it can be stale. A row whose JSON is missing, JSON null, or a point keeps NULL.
 - A saved place or cache row takes its geocoder from its stored ``geocode_type``.
 - A stylebook canonical has no geocoder column. It copies the kind of its primary saved
-  place only when the two geometries have the same type and coordinates. Otherwise its kind comes from its shape.
+  place only when both geometries have the same type and coordinates. Otherwise its kind
+  comes from its shape.
 - Scope. A project scope reaches the project's saved places and cache, and the canonicals
   whose primary place is in the project. A stylebook scope reaches the saved places and
   cache of the stylebook's projects, and the stylebook's canonicals.
