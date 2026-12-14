@@ -22,6 +22,7 @@ from agate_utils.geocoding.pelias import (
 from agate_utils.llm import call_llm
 
 from .point import Point
+from agate_utils.geocoding.provider_health import record_geocoder_skipped_no_credential
 
 logger = logging.getLogger(__name__)
 
@@ -268,6 +269,10 @@ class Address(Point):
 
         full_address = prep_data["full_address"]
         pelias_bias = self._pelias_search_bias_kwargs()
+        if not pelias_api_key:
+            # Recorded once for the whole lookup, not at each of the Pelias
+            # branches below, so one address counts as one skip.
+            record_geocoder_skipped_no_credential("pelias")
 
         # Pelias structured (best accuracy when address components present)
         if pelias_api_key:

@@ -14,6 +14,7 @@ from agate_utils.geocoding.pelias import (
 )
 
 from .area import Area
+from agate_utils.geocoding.provider_health import record_geocoder_skipped_no_credential
 
 logger = logging.getLogger(__name__)
 
@@ -80,6 +81,11 @@ class Country(Area):
         del geocodio_api_key, openai_api_key  # unused — countries stay Pelias-only
         logger.info("Geocoding country boundary: %s (%s)", self.name, self._expected_country_code())
         if not pelias_api_key:
+            # Countries are Pelias-only, so a missing key is the difference
+            # between a boundary and no geometry at all. This is the shape the
+            # pilot's "Haiti" and "Syria" rows had: identity accepted, geometry
+            # absent, and nothing anywhere saying the provider was never asked.
+            record_geocoder_skipped_no_credential("pelias")
             logger.info("No Pelias key for country '%s'; skipping boundary lookup", self.name)
             return None
 
