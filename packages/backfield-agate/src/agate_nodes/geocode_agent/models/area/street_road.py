@@ -16,6 +16,7 @@ from agate_utils.geocoding.pelias import geocode_search_candidates as pelias_sea
 from agate_utils.llm import call_llm
 
 from .area import Area
+from agate_utils.geocoding.provider_health import record_geocoder_skipped_no_credential
 
 logger = logging.getLogger(__name__)
 
@@ -462,6 +463,10 @@ class StreetRoad(Area):
         original_text: Optional[str] = None,
     ) -> Optional[GeocodingResult]:
         del geocodio_api_key  # unused — street spans use Pelias/Nominatim only
+        # A provider that was never asked is not a provider that found
+        # nothing. Without this the two are the same NULL geometry.
+        if not pelias_api_key:
+            record_geocoder_skipped_no_credential("pelias")
         logger.info("Geocoding street/road: %s in %s, %s", self.name, self.city, self.state_abbr)
 
         if pelias_api_key:

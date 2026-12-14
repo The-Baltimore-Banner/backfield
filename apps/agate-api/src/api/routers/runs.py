@@ -18,6 +18,11 @@ from agate_runtime.run_graph_spec import (
 )
 from agate_runtime.run_trigger import trigger_agate_run
 from agate_runtime.s3_batch import graph_spec_json_contains_s3_input
+from agate_utils.geocoding.provider_health import (
+    COUNTER_FIELDS,
+    merge_health_snapshots,
+    unhealthy_providers,
+)
 from api.deps import get_auth, get_session
 from api.processed_item import (
     OverlayGeometryValidationError,
@@ -146,6 +151,15 @@ class GeocoderProviderHealthOut(BaseModel):
     auth_error: int = 0
     rate_limit: int = 0
     http_error: int = 0
+    # A request that never got an HTTP status (timeout, DNS, reset).
+    transport_error: int = 0
+    # The denominator: how many times the provider was called at all.
+    attempted: int = 0
+    # Answers the provider gave. ``no_match`` is a normal result, not a fault.
+    matched: int = 0
+    no_match: int = 0
+    # Times the provider was never asked because no credential was configured.
+    skipped_no_credential: int = 0
 
 
 class RunEstimatedAiCostOut(BaseModel):
@@ -2917,24 +2931,23 @@ def get_run(
     return _serialize_run(session, r)
 
 
+#: Matches ``worker.geocoder_health.DEFAULT_ERROR_RATIO_THRESHOLD``. The API
+#: only reports; the worker is what fails the run.
+GEOCODER_ERROR_RATIO_THRESHOLD = 0.5
+
+
 def _merge_geocoder_health_maps(
     into: dict[str, dict[str, int]],
     raw: object,
 ) -> None:
-    if not isinstance(raw, dict):
-        return
-    for provider, counts in raw.items():
-        if not isinstance(provider, str) or not isinstance(counts, dict):
-            continue
-        bucket = into.setdefault(
-            provider,
-            {"auth_error": 0, "rate_limit": 0, "http_error": 0},
-        )
-        for key in ("auth_error", "rate_limit", "http_error"):
-            try:
-                bucket[key] += int(counts.get(key) or 0)
-            except (TypeError, ValueError):
-                continue
+    """Sum one health map into another, in place.
+
+    Delegates so that the set of counters is defined in exactly one place. A
+    local copy of the field list here silently dropped every counter added to
+    ``provider_health`` -- including ``attempted``, which the error ratio
+    divides by.
+    """
+    merge_health_snapshots(into, raw)
 
 
 def _geocoder_health_from_node_outputs(node_outputs: object) -> dict[str, dict[str, int]]:
@@ -2973,14 +2986,22 @@ def _geocoder_provider_health_for_run(
     rows = [
         GeocoderProviderHealthOut(
             provider=provider,
-            auth_error=int(counts.get("auth_error") or 0),
-            rate_limit=int(counts.get("rate_limit") or 0),
-            http_error=int(counts.get("http_error") or 0),
+            **{name: int(counts.get(name) or 0) for name in COUNTER_FIELDS},
         )
         for provider, counts in sorted(merged.items())
-        if any(int(counts.get(k) or 0) > 0 for k in ("auth_error", "rate_limit", "http_error"))
+        # Report a provider as soon as ANY counter moved. Filtering on errors
+        # alone would hide a healthy provider and leave the error ratio below
+        # with no denominator to divide by.
+        if any(int(counts.get(name) or 0) > 0 for name in COUNTER_FIELDS)
     ]
-    degraded = any(row.auth_error > 0 or row.rate_limit > 0 for row in rows)
+    # Degraded means the provider failed to answer, measured against how often
+    # it was asked. Counting raw 429s was misleading: a rate limit that the
+    # retry then satisfied is not a degraded run.
+    degraded = bool(
+        unhealthy_providers(merged, error_ratio_threshold=GEOCODER_ERROR_RATIO_THRESHOLD)
+    ) or any(
+        row.attempted == 0 and (row.auth_error or row.transport_error) for row in rows
+    )
     return rows, degraded
 
 

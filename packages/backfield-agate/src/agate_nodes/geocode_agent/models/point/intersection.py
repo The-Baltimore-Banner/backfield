@@ -15,6 +15,7 @@ from agate_utils.llm import call_llm
 
 from ...llm_auth import has_llm_auth
 from .point import Point
+from agate_utils.geocoding.provider_health import record_geocoder_skipped_no_credential
 
 logger = logging.getLogger(__name__)
 
@@ -206,6 +207,10 @@ class Intersection(Point):
         openai_api_key: Optional[str] = None,
     ) -> Optional[GeocodingResult]:
         logger.info("Geocoding intersection: %s", self.name)
+        # A provider that was never asked is not a provider that found
+        # nothing. Without this the two are the same NULL geometry.
+        if not pelias_api_key:
+            record_geocoder_skipped_no_credential("pelias")
 
         # Geocodio and the LLM block on network/gate waits; keep them off the event loop.
         geocodio_result = await asyncio.to_thread(self._try_geocodio, geocodio_api_key)

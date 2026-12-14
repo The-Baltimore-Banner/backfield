@@ -28,7 +28,13 @@ from agate_utils.geocoding.lookup_budget import (
     retry_delay_seconds,
     sleep_before_deadline,
 )
-from agate_utils.geocoding.provider_health import record_geocoder_http_status
+from agate_utils.geocoding.provider_health import (
+    record_geocoder_attempt,
+    record_geocoder_failed_call,
+    record_geocoder_http_status,
+    record_geocoder_match,
+    record_geocoder_transport_error,
+)
 from agate_utils.geocoding.request_gate import (
     GateWaitTimeout,
     acquire_geocode_request_slot,
@@ -257,6 +263,8 @@ class NominatimGeocoder:
             return None
         deadline = new_deadline(nominatim_lookup_budget_s())
         geocoder = self._get_geocoder()
+        # One attempt per logical call, outside the retry loop.
+        record_geocoder_attempt("nominatim")
         for attempt in range(1, _NOMINATIM_MAX_HTTP_RETRIES + 1):
             try:
                 with acquire_geocode_request_slot(
@@ -265,8 +273,12 @@ class NominatimGeocoder:
                     results = geocoder.geocode(query, **geocode_params)
             
                 if not results:
+                    # The call succeeded and Nominatim has no such place.
+                    # An answer, not a failure.
+                    record_geocoder_match("nominatim", False)
                     logger.warning("No Nominatim results")
                     return None
+                record_geocoder_match("nominatim", True)
             
                 if exactly_one:
                     return self._location_to_result(results, query, placetype)
@@ -276,26 +288,36 @@ class NominatimGeocoder:
                 ]
             
             except GateWaitTimeout:
+                # An attempt was counted and no answer came back. Without this
+                # a run where every call timed out at the gate reported zero
+                # errors and looked perfectly healthy.
+                record_geocoder_failed_call("nominatim")
                 logger.warning("Nominatim geocode gave up waiting for a request slot")
                 return None
             except GeocoderTimedOut:
+                record_geocoder_transport_error("nominatim")
+                record_geocoder_failed_call("nominatim")
                 logger.error("Nominatim geocode timeout")
                 return None
             except GeocoderQuotaExceeded:
                 record_geocoder_http_status("nominatim", 429)
                 if not _wait_to_retry_rate_limited(attempt, deadline):
+                    record_geocoder_failed_call("nominatim")
                     return None
             except GeocoderServiceError as e:
                 message = str(e).lower()
                 if "429" in message or "rate" in message:
                     record_geocoder_http_status("nominatim", 429)
                     if not _wait_to_retry_rate_limited(attempt, deadline):
+                        record_geocoder_failed_call("nominatim")
                         return None
                     continue
                 record_geocoder_http_status("nominatim", 502)
+                record_geocoder_failed_call("nominatim")
                 logger.error("Nominatim geocode service error: %s", type(e).__name__)
                 return None
             except Exception:
+                record_geocoder_failed_call("nominatim")
                 logger.error("Unexpected Nominatim geocode error", exc_info=True)
                 return None
         return None
@@ -350,6 +372,9 @@ class NominatimGeocoder:
             return []
         deadline = new_deadline(nominatim_lookup_budget_s())
 
+        # One attempt per logical call, outside the retry loop. Placed after
+        # the cache check above, so a cache hit is not counted as a call.
+        record_geocoder_attempt("nominatim")
         for attempt in range(1, _NOMINATIM_MAX_HTTP_RETRIES + 1):
             try:
                 with acquire_geocode_request_slot(
@@ -358,6 +383,10 @@ class NominatimGeocoder:
                     # Another worker may have fetched this query while we waited for the slot.
                     cached = get_cached_search(cache_key)
                     if cached is not None:
+                        # Another worker filled the cache while we waited for a
+                        # slot. The attempt was already counted, so it needs a
+                        # terminal outcome or the invariant breaks.
+                        record_geocoder_match("nominatim", bool(cached))
                         logger.debug("Nominatim search answered from the shared cache")
                         return cached
                     response = requests.get(
@@ -370,30 +399,41 @@ class NominatimGeocoder:
                     record_geocoder_http_status("nominatim", response.status_code)
                 if response.status_code == 429:
                     if not _wait_to_retry_rate_limited(attempt, deadline, response):
+                        record_geocoder_failed_call("nominatim")
                         return []
                     continue
                 response.raise_for_status()
                 results = response.json()
                 if not isinstance(results, list):
+                    record_geocoder_failed_call("nominatim")
                     logger.warning("Unexpected Nominatim response format")
                     return []
+                record_geocoder_match("nominatim", bool(results))
                 store_cached_search(cache_key, results)
                 return results
             except GateWaitTimeout:
+                record_geocoder_failed_call("nominatim")
                 logger.warning("Nominatim search gave up waiting for a request slot")
                 return []
             except requests.Timeout:
+                record_geocoder_transport_error("nominatim")
+                record_geocoder_failed_call("nominatim")
                 logger.error("Nominatim search timeout")
                 return []
             except requests.HTTPError:
+                record_geocoder_failed_call("nominatim")
                 logger.error("Nominatim HTTP error")
                 return []
             except requests.RequestException:
+                record_geocoder_transport_error("nominatim")
+                record_geocoder_failed_call("nominatim")
                 logger.error("Nominatim request error")
                 return []
             except Exception:
+                record_geocoder_failed_call("nominatim")
                 logger.error("Unexpected Nominatim search error", exc_info=True)
                 return []
+        record_geocoder_failed_call("nominatim")
         return []
     
 

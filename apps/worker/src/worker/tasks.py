@@ -100,6 +100,16 @@ from sqlalchemy.engine import Engine
 from sqlmodel import Session, col, select
 
 from worker.flags.replace_geography import clear_replace_article_geography_flags
+from worker.geocoder_health import (
+    COVERAGE_KEY,
+    HEALTH_KEY,
+    collect_item_geocoder_health,
+    collect_run_geometry_coverage,
+    coverage_failure_reason,
+    geocoder_failure_reason,
+    geocoder_health_from_payload,
+    health_summary_for_log,
+)
 from worker.nodes.db_output import run_db_output
 from worker.processed_item_claims import (
     active_execute_processed_item_ids,
@@ -746,11 +756,46 @@ def _finalize_s3_parent_run(session: Session, run_id: str) -> None:
     ]
     failed_count = sum(1 for _, _, status, _ in items if status == "failed")
     attention_count = sum(1 for _, _, status, _ in items if status == "needs_attention")
-    run.result_json = merge_run_result_payload(run.result_json, items=item_summary)
+    # Roll the per-item geocoder counters onto the run. The run API reads
+    # provider health from the run result only, and a batch run's result holds
+    # no node output, so without this the counts reached nobody.
+    geocoder_health = collect_item_geocoder_health(session, run_id)
+    payload_updates: dict[str, Any] = {"items": item_summary}
+    if geocoder_health:
+        payload_updates[HEALTH_KEY] = geocoder_health
+        logger.info(
+            "Run %s geocoder health: %s",
+            run_id,
+            health_summary_for_log(geocoder_health),
+        )
+    # The second, independent signal. Provider health answers "did the
+    # dependency work"; coverage answers "did we end up with geometry". A
+    # fallback provider can make the first bad and the second fine.
+    geocoder_coverage = collect_run_geometry_coverage(session, run_id)
+    if geocoder_coverage:
+        payload_updates[COVERAGE_KEY] = geocoder_coverage
+    run.result_json = merge_run_result_payload(run.result_json, **payload_updates)
+    # Both reasons, not the first one. The 2026-12-04 shape trips both, and an
+    # operator who sees only "the provider failed" cannot tell whether any
+    # geometry came out of the run.
+    geocoder_failure = " ".join(
+        reason
+        for reason in (
+            geocoder_failure_reason(geocoder_health),
+            coverage_failure_reason(geocoder_coverage, health=geocoder_health),
+        )
+        if reason
+    ) or None
     previous_status = run.status
     if failed_count:
         run.status = "failed"
         run.error_message = f"{failed_count} of {len(items)} file task(s) failed."
+    elif geocoder_failure is not None:
+        # A run whose geocoder was down is not a successful run, however many
+        # items individually finished. Reporting it green is what let a total
+        # outage pass unnoticed for weeks.
+        run.status = "failed"
+        run.error_message = geocoder_failure
     elif attention_count:
         run.status = "needs_attention"
         run.error_message = None
@@ -902,9 +947,18 @@ def execute_agate_run(
             else:
                 if replace_geography and not _graph_has_db_output(spec) and run.id is not None:
                     clear_replace_article_geography_flags(session, run_id=str(run.id))
-                run.status = "succeeded"
                 run.result_json = json.dumps(outputs)
-                run.error_message = None
+                # A single-item run stores executor output on the run itself,
+                # so the geocoder counters are already here.
+                single_run_geocoder_failure = geocoder_failure_reason(
+                    geocoder_health_from_payload(outputs)
+                )
+                if single_run_geocoder_failure is not None:
+                    run.status = "failed"
+                    run.error_message = single_run_geocoder_failure
+                else:
+                    run.status = "succeeded"
+                    run.error_message = None
         except Exception as e:
             run.status = "failed"
             run.error_message = str(e)
