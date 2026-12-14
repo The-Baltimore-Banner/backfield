@@ -80,6 +80,31 @@ def rebind_missing_location_postgis_geometry(
     if remaining is not None:
         canon_stmt = canon_stmt.limit(remaining)
 
+    substrate_filters: list[ColumnElement[bool]] = [
+        col(SubstrateLocation.geometry_json).is_not(None),
+        col(SubstrateLocation.geometry).is_(None),
+    ]
+    if project_id is not None:
+        substrate_filters.append(SubstrateLocation.project_id == int(project_id))
+    if stylebook_id is not None:
+        # Limit to saved places linked into the given Stylebook catalog.
+        linked_ids = select(StylebookLocationCanonical.id).where(
+            StylebookLocationCanonical.stylebook_id == int(stylebook_id)
+        )
+        substrate_filters.append(
+            col(SubstrateLocation.stylebook_location_canonical_id).in_(linked_ids)
+        )
+
+    if not dry_run:
+        # Lock order: lock every saved place this run may update (FOR NO KEY UPDATE, ascending
+        # id) before the first canonical update. A worker takes a place lock before a canonical.
+        session.exec(
+            select(col(SubstrateLocation.id))
+            .where(*substrate_filters)
+            .order_by(col(SubstrateLocation.id))
+            .with_for_update(key_share=True)
+        ).all()
+
     for canon in session.exec(canon_stmt).all():
         inspected += 1
         cid = str(canon.id)
@@ -121,21 +146,6 @@ def rebind_missing_location_postgis_geometry(
                     substrate_ids=tuple(substrate_ids),
                     canonical_ids=tuple(canonical_ids),
                 )
-
-    substrate_filters: list[ColumnElement[bool]] = [
-        col(SubstrateLocation.geometry_json).is_not(None),
-        col(SubstrateLocation.geometry).is_(None),
-    ]
-    if project_id is not None:
-        substrate_filters.append(SubstrateLocation.project_id == int(project_id))
-    if stylebook_id is not None:
-        # Limit to saved places linked into the given Stylebook catalog.
-        linked_ids = select(StylebookLocationCanonical.id).where(
-            StylebookLocationCanonical.stylebook_id == int(stylebook_id)
-        )
-        substrate_filters.append(
-            col(SubstrateLocation.stylebook_location_canonical_id).in_(linked_ids)
-        )
 
     substrate_stmt = select(SubstrateLocation).where(*substrate_filters)
     if remaining is not None:

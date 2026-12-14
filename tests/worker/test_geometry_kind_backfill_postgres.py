@@ -657,19 +657,20 @@ def test_a_primary_change_that_commits_during_the_canonical_update_is_raced(
 
 
 @requires_postgres
-def test_a_writer_that_locks_the_canonical_first_does_not_deadlock_the_backfill(
+def test_a_place_first_writer_does_not_deadlock_the_backfill(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """R1: the backfill and a place-first writer must not deadlock.
 
-    Schedule. The backfill takes FOR SHARE on the primary. Writer B then updates the primary,
-    which waits for the share lock, and only then would update the canonical row. The backfill
-    takes FOR UPDATE on the canonical row, which B has not locked, and commits. B then
-    proceeds and commits.
+    Schedule. Writer B updates the primary and holds it, before the backfill takes its share
+    lock. The backfill then takes FOR SHARE on the primary, which waits for B. B then updates the
+    canonical row. The backfill has not locked the canonical yet, so B proceeds, commits, and
+    the backfill follows.
 
-    This is the order the worker link and the canonical delete use. A writer that updates the
-    canonical first and the primary second would deadlock with this backfill: the backfill
-    takes the primary first, so the two sessions wait on each other.
+    This is the order the worker link and the canonical delete use. If the backfill locked the
+    canonical first, B would wait on the canonical while the backfill waited on B, and the two
+    would deadlock. The hook starts B before the backfill's share lock, so a reversed order
+    in the backfill helper makes this test fail.
 
     ``lock_timeout`` bounds every wait, so the test cannot hang. The backfill must finish
     without an error, and writer B must commit.
@@ -688,18 +689,21 @@ def test_a_writer_that_locks_the_canonical_first_does_not_deadlock_the_backfill(
 
     outcome: dict[str, Any] = {}
     writers: list[threading.Thread] = []
+    writer_b_has_primary = threading.Event()
 
     def writer_b() -> None:
         try:
             with engine.connect() as connection:
                 transaction = connection.begin()
+                # A column that is not a label input, so the backfill's guard still matches.
                 connection.execute(
                     text(
                         "/* geometry_kind_writer_b */ UPDATE substrate_location "
-                        "SET geocode_type = 'nominatim' WHERE id = :id"
+                        "SET name = 'Deadlock Guard B' WHERE id = :id"
                     ),
                     {"id": primary},
                 )
+                writer_b_has_primary.set()
                 connection.execute(
                     text(
                         "/* geometry_kind_writer_b */ UPDATE stylebook_location_canonical "
@@ -714,17 +718,18 @@ def test_a_writer_that_locks_the_canonical_first_does_not_deadlock_the_backfill(
 
     real_unchanged = backfill_module._primary_unchanged_under_lock
 
-    def unchanged_then_start_writer(session: Any, primary_id: int, primary_row: Any) -> bool:
-        result = real_unchanged(session, primary_id, primary_row)
+    def start_writer_then_lock_primary(session: Any, primary_id: int, primary_row: Any) -> bool:
+        # Writer B takes the primary before the backfill's share lock. The backfill's lock then
+        # waits on B. B's canonical update waits only if the backfill already holds the canonical.
         if not writers:
             thread = threading.Thread(target=writer_b)
             writers.append(thread)
             thread.start()
-            outcome["writer_b_waited"] = _wait_for_lock_waiter(engine, "geometry_kind_writer_b")
-        return result
+            outcome["writer_b_has_primary"] = writer_b_has_primary.wait(timeout=10)
+        return real_unchanged(session, primary_id, primary_row)
 
     monkeypatch.setattr(
-        backfill_module, "_primary_unchanged_under_lock", unchanged_then_start_writer
+        backfill_module, "_primary_unchanged_under_lock", start_writer_then_lock_primary
     )
     errors: list[str] = []
     started = time_module.monotonic()
@@ -739,7 +744,7 @@ def test_a_writer_that_locks_the_canonical_first_does_not_deadlock_the_backfill(
 
     assert not errors, errors
     assert outcome.get("writer_b") == "committed", outcome
-    assert outcome.get("writer_b_waited") is True, outcome
+    assert outcome.get("writer_b_has_primary") is True, outcome
     assert elapsed < 8, f"backfill took {elapsed:.1f}s; a wait should resolve in about 1s"
     assert report is not None
     assert report.tables["stylebook_location_canonical"].labeled == 1

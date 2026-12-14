@@ -35,6 +35,7 @@ from sqlmodel import Session, col, select
 from backfield_entities.canonical.link import CANONICAL_LINK_PENDING
 from backfield_entities.catalog.graph_stylebook_refs import reassign_stylebook_refs_in_org_graphs
 from backfield_entities.catalog.stylebook_record_slug import allocate_unique_stylebook_slug
+from backfield_entities.entities.location.linked_locks import lock_places_linked_to_canonicals
 
 
 class StylebookLibraryError(ValueError):
@@ -259,6 +260,8 @@ def _reset_substrate_links_for_stylebook_delete(
         ).all()
     )
     if location_ids:
+        # Lock order: linked saved places first, then the canonical rows (see linked_locks).
+        lock_places_linked_to_canonicals(session, location_ids)
         session.exec(
             update(SubstrateLocation)
             .where(col(SubstrateLocation.stylebook_location_canonical_id).in_(location_ids))
@@ -363,6 +366,8 @@ def _delete_stylebook_canonical_trees(session: Session, *, stylebook_id: int) ->
         ).all()
     )
     if location_ids:
+        # Lock order: a place linked since the reset must be locked before the canonical DELETE.
+        lock_places_linked_to_canonicals(session, location_ids)
         session.exec(
             delete(StylebookLocationAlias).where(
                 col(StylebookLocationAlias.location_canonical_id).in_(location_ids)

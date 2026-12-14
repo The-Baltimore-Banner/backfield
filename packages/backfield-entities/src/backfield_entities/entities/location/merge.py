@@ -17,6 +17,7 @@ from backfield_entities.entities.linking.substrate_actions import (
     link_substrate_to_canonical_atomic,
 )
 from backfield_entities.entities.location.link_identity import location_merge_pair_blocked
+from backfield_entities.entities.location.linked_locks import lock_places_linked_to_canonicals
 
 
 @dataclass(frozen=True)
@@ -88,6 +89,9 @@ def merge_location_canonical_into(
             "If they really are the same place, fix the place kind on one record first."
         )
 
+    # Lock order: the saved places linked to the source first, then the source row (linked_locks).
+    lock_places_linked_to_canonicals(session, [source_id])
+
     # The merged event subsumes the per-substrate relink evidence events below.
     suppress_canonical_evidence_events(
         session,
@@ -143,6 +147,9 @@ def merge_location_canonical_into(
         target_canonical_id=target_id,
         label=str(source.label),
     )
+    # A place linked after the first lock must be locked before the source DELETE, which sets
+    # its link to NULL.
+    lock_places_linked_to_canonicals(session, [source_id])
     session.delete(source)
     return MergeLocationCanonicalResult(
         source_id=source_id,

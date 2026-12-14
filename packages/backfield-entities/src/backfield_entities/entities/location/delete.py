@@ -18,6 +18,7 @@ from backfield_entities.activity import (
 )
 from backfield_entities.canonical.link import CANONICAL_LINK_PENDING
 from backfield_entities.connections.lifecycle import close_open_connections_for_canonical
+from backfield_entities.entities.location.linked_locks import lock_places_linked_to_canonicals
 
 
 @dataclass(frozen=True)
@@ -47,6 +48,9 @@ def delete_location_canonical_and_requeue(
     canon = session.get(StylebookLocationCanonical, canonical_id)
     if canon is None or int(canon.stylebook_id) != int(stylebook_id):
         raise LookupError("Canonical location not found")
+
+    # Lock order: the linked saved places first, then the canonical row (see linked_locks).
+    lock_places_linked_to_canonicals(session, [str(canon.id)])
 
     # The delete event subsumes the per-substrate evidence changes below.
     suppress_canonical_evidence_events(
@@ -109,6 +113,9 @@ def delete_location_canonical_and_requeue(
         entity_type="location",
         canonical_id=deleted_id,
     )
+    # A place linked after the first lock must be locked before the canonical DELETE, which
+    # sets its link to NULL.
+    lock_places_linked_to_canonicals(session, [deleted_id])
     session.delete(canon)
     return DeleteCanonicalAndRequeueResult(
         canonical_id=deleted_id,

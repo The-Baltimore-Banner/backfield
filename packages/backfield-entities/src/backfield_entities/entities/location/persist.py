@@ -42,6 +42,7 @@ from backfield_entities.connections.lifecycle import close_open_connections_for_
 from backfield_entities.entities.location.catalog_provenance import (
     is_location_catalog_editorial_provenance,
 )
+from backfield_entities.entities.location.linked_locks import lock_places_linked_to_canonicals
 from backfield_entities.entities.location.policy import plan_has_ambiguous_canonical_match
 from backfield_entities.entities.location.recall import location_alias_lookup_keys
 from backfield_entities.entities.location.types import is_address_like_location_type
@@ -780,4 +781,6 @@ def _delete_pruned_location_canonical(
         entity_type="location",
         canonical_id=str(canon.id),
     )
+    # Lock order: linked saved places first, then the canonical DELETE (see linked_locks).
+    lock_places_linked_to_canonicals(session, [str(canon.id)])
     session.delete(canon)
