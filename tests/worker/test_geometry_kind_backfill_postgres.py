@@ -743,3 +743,166 @@ def test_a_writer_that_locks_the_canonical_first_does_not_deadlock_the_backfill(
     assert elapsed < 8, f"backfill took {elapsed:.1f}s; a wait should resolve in about 1s"
     assert report is not None
     assert report.tables["stylebook_location_canonical"].labeled == 1
+
+
+@requires_postgres
+def test_a_writer_that_locks_two_places_between_canonical_rows_does_not_deadlock_the_backfill(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Lock span: each canonical's locks are released before the next canonical starts.
+
+    Canonical 1 uses place 1, and canonical 2 uses place 2. The backfill labels canonical 1 and
+    takes FOR SHARE on place 1 and FOR UPDATE on canonical 1. Before the backfill reaches
+    canonical 2, writer W updates place 2, then place 1, in one transaction. That is the
+    opposite order of the backfill, which takes place 1 before place 2.
+
+    Old code (one commit per batch). The backfill still holds place 1 when W asks for it, so W
+    waits. The backfill then asks for place 2, which W holds. Postgres reports a deadlock, and
+    one side fails.
+
+    New code (one commit per canonical). The backfill commits canonical 1 and releases place 1
+    before W starts, so W finishes, and the backfill then labels canonical 2.
+
+    ``lock_timeout`` bounds every wait, so the test cannot hang.
+    """
+    import threading
+
+    from backfield_entities.geo import geometry_kind_backfill as backfill_module
+
+    engine = create_engine(_DATABASE_URL, connect_args={"options": "-c lock_timeout=10s"})
+    with Session(engine) as session:
+        project_id, stylebook_id = _project(session, uuid4().hex[:8])
+        place_1 = _location(session, project_id, "Span Place One", _TILTED, "natural_llm_estimate")
+        place_2 = _location(session, project_id, "Span Place Two", _TILTED, "natural_llm_estimate")
+        canon_1 = _canonical(session, stylebook_id, _TILTED, place_1)
+        canon_2 = _canonical(session, stylebook_id, _TILTED, place_2)
+    _set_primary_kind(engine, place_1, "llm_box")
+    _set_primary_kind(engine, place_2, "llm_box")
+    # The backfill reads canonicals in id order. Canonical ids are UUIDs, and a UUID sorts the
+    # same way as its lowercase text form. The first canonical in that order is "row 1" here.
+    if str(canon_1) < str(canon_2):
+        first_place, second_place = place_1, place_2
+    else:
+        first_place, second_place = place_2, place_1
+
+    outcome: dict[str, Any] = {}
+    second_place_held = threading.Event()
+    writers: list[threading.Thread] = []
+
+    def writer_w() -> None:
+        # Only the name changes. The name is not a label input, so the guard does not race.
+        try:
+            with engine.connect() as connection:
+                transaction = connection.begin()
+                connection.execute(
+                    text(
+                        "/* geometry_kind_span_writer */ UPDATE substrate_location "
+                        "SET name = 'Span writer second' WHERE id = :id"
+                    ),
+                    {"id": second_place},
+                )
+                second_place_held.set()
+                connection.execute(
+                    text(
+                        "/* geometry_kind_span_writer */ UPDATE substrate_location "
+                        "SET name = 'Span writer first' WHERE id = :id"
+                    ),
+                    {"id": first_place},
+                )
+                transaction.commit()
+                outcome["writer"] = "committed"
+        except Exception as exc:
+            outcome["writer"] = f"{type(exc).__name__}: {exc}"
+        finally:
+            second_place_held.set()
+
+    real_unchanged = backfill_module._primary_unchanged_under_lock
+    calls: list[int] = []
+
+    def unchanged_then_start_writer_before_row_2(
+        session: Any, primary_id: int, primary_row: Any
+    ) -> bool:
+        calls.append(primary_id)
+        if len(calls) == 2:
+            # The second call is the second canonical's primary lock. The backfill has already
+            # locked the first place (and, on old code, still holds it).
+            thread = threading.Thread(target=writer_w)
+            writers.append(thread)
+            thread.start()
+            second_place_held.wait(timeout=10)
+            outcome["writer_waited_on_first_place"] = _wait_for_lock_waiter(
+                engine, "geometry_kind_span_writer", timeout=5
+            )
+        return real_unchanged(session, primary_id, primary_row)
+
+    monkeypatch.setattr(
+        backfill_module, "_primary_unchanged_under_lock", unchanged_then_start_writer_before_row_2
+    )
+    errors: list[str] = []
+    report = None
+    try:
+        with Session(engine) as session:
+            report = backfill_geometry_kind(session, BackfillScope(project_id=project_id))
+    except Exception as exc:
+        errors.append(f"{type(exc).__name__}: {exc}")
+    writers[0].join(timeout=20)
+
+    assert not writers[0].is_alive(), outcome
+    assert not errors, (errors, outcome)
+    assert outcome.get("writer") == "committed", outcome
+    assert report is not None
+    assert report.tables["stylebook_location_canonical"].labeled == 2
+    assert _kind(engine, StylebookLocationCanonical, canon_1) == "llm_box"
+    assert _kind(engine, StylebookLocationCanonical, canon_2) == "llm_box"
+
+
+@requires_postgres
+def test_canonical_counts_for_labeled_raced_and_skipped_rows_across_batches(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Counts: labeled, raced, and skipped_no_kind keep their meaning across batch boundaries.
+
+    Three canonicals, batch size 2, so the run crosses a batch boundary. One canonical is
+    labeled. One has its primary's guard fail (raced). One has no geometry (skipped_no_kind).
+    """
+    from backfield_entities.geo import geometry_kind_backfill as backfill_module
+
+    monkeypatch.setattr(backfill_module, "BACKFILL_BATCH_SIZE", 2)
+    engine = create_engine(_DATABASE_URL)
+    with Session(engine) as session:
+        project_id, stylebook_id = _project(session, uuid4().hex[:8])
+        place_ok = _location(session, project_id, "Count Ok", _TILTED, "natural_llm_estimate")
+        place_raced = _location(session, project_id, "Count Raced", _TILTED, "natural_llm_estimate")
+        place_none = _location(session, project_id, "Count None", _TILTED, "natural_llm_estimate")
+        canon_ok = _canonical(session, stylebook_id, _TILTED, place_ok)
+        canon_raced = _canonical(session, stylebook_id, _TILTED, place_raced)
+        canon_none = _canonical(session, stylebook_id, _TILTED, place_none)
+        row = session.get(StylebookLocationCanonical, canon_none)
+        assert row is not None
+        row.geometry_json = None
+        row.geometry = None
+        row.geometry_type = None
+        session.add(row)
+        session.commit()
+    for primary in (place_ok, place_raced, place_none):
+        _set_primary_kind(engine, primary, "llm_box")
+
+    real_unchanged = backfill_module._primary_unchanged_under_lock
+
+    def unchanged_except_raced(session: Any, primary_id: int, primary_row: Any) -> bool:
+        if primary_id == place_raced:
+            return False
+        return real_unchanged(session, primary_id, primary_row)
+
+    monkeypatch.setattr(backfill_module, "_primary_unchanged_under_lock", unchanged_except_raced)
+    with Session(engine) as session:
+        report = backfill_geometry_kind(session, BackfillScope(project_id=project_id))
+
+    counts = report.tables["stylebook_location_canonical"]
+    assert counts.labeled == 1
+    assert counts.by_kind == {"llm_box": 1}
+    assert counts.raced == 1
+    assert counts.skipped_no_kind == 1
+    assert _kind(engine, StylebookLocationCanonical, canon_ok) == "llm_box"
+    assert _kind(engine, StylebookLocationCanonical, canon_raced) is None
+    assert _kind(engine, StylebookLocationCanonical, canon_none) is None

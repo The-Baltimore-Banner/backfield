@@ -328,7 +328,9 @@ def _backfill_canonicals(session: Session, *, scope: BackfillScope) -> TableBack
                 else 0
             )
             _record(count, kind, rowcount)
-        session.commit()
+            # Commit each row on its own. The row's locks end here, so a row never holds the
+            # locks of an earlier row while it waits for a lock of its own.
+            session.commit()
         after_id = rows[-1][0]
     logger.info("geometry_kind backfill stylebook_location_canonical: %s", count)
     return count
