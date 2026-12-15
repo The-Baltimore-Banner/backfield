@@ -33,6 +33,7 @@ from ...poi_evidence import (
     select_uniquely_decisive_candidate,
 )
 from .address import Address
+from agate_utils.geocoding.provider_health import record_geocoder_skipped_no_credential
 
 logger = logging.getLogger(__name__)
 
@@ -617,6 +618,11 @@ class Place(Address):
         non-addressable by keyword heuristics.
         """
         logger.info("Starting place geocoding: %s", self.name)
+        if not pelias_api_key:
+            # Recorded here rather than in ``_geocode_pelias_decisive``, which
+            # this method calls twice: recording there would count one place
+            # as two skips.
+            record_geocoder_skipped_no_credential("pelias")
 
         if not has_llm_auth(openai_api_key, self._geographic_reasoning_model_config_id()):
             logger.warning("No LLM auth provided; falling back to Address geocoding")

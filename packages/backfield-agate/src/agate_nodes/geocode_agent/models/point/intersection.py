@@ -15,7 +15,6 @@ from agate_utils.llm import call_llm
 
 from ...llm_auth import has_llm_auth
 from .point import Point
-from agate_utils.geocoding.provider_health import record_geocoder_skipped_no_credential
 
 logger = logging.getLogger(__name__)
 
@@ -207,10 +206,11 @@ class Intersection(Point):
         openai_api_key: Optional[str] = None,
     ) -> Optional[GeocodingResult]:
         logger.info("Geocoding intersection: %s", self.name)
-        # A provider that was never asked is not a provider that found
-        # nothing. Without this the two are the same NULL geometry.
-        if not pelias_api_key:
-            record_geocoder_skipped_no_credential("pelias")
+        # No Pelias skip is recorded here on purpose. ``pelias_api_key`` is an
+        # unused parameter on this model: intersections go Geocodio, then
+        # Overpass, then an LLM point estimate, and never call Pelias at all.
+        # Recording a skip would claim Pelias was passed over for want of a
+        # credential, which is not what happened.
 
         # Geocodio and the LLM block on network/gate waits; keep them off the event loop.
         geocodio_result = await asyncio.to_thread(self._try_geocodio, geocodio_api_key)
