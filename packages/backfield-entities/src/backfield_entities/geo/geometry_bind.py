@@ -235,6 +235,9 @@ def assign_geojson_geometry_exact_kind(
     is written as NULL. It is never derived from the shape. A non-None ``kind`` must fit the
     shape, or this raises :class:`GeometryBindError` before any field is written.
     """
+    if geometry_json is None and kind is not None:
+        # A kind with no geometry would be dropped by the clearing branch. Refuse it instead.
+        raise GeometryBindError("a geometry kind needs a geometry")
     _assign_geometry(session, row, geometry_json, geometry_kind=kind, derive_kind=False)
 
 

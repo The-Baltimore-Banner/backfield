@@ -25,7 +25,11 @@ from backfield_entities.entities.location.geometry_apply import (
     suggest_substrate_for_geometry_apply,
 )
 from backfield_entities.entities.location.persist import create_standalone_canonical
-from backfield_entities.geo.geometry_bind import GeometryBindError, assign_geojson_geometry
+from backfield_entities.geo.geometry_bind import (
+    GeometryBindError,
+    assign_geojson_geometry,
+    assign_geojson_geometry_exact_kind,
+)
 from backfield_entities.geo.geometry_kind import same_geometry_shape
 from backfield_events import record_canonical_updated
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -616,12 +620,17 @@ def patch_canonical_location_geometry(
         # An unchanged shape keeps the kind it already has, whatever label the caller sends.
         # Dict equality ignores key order, so a reordered copy of the same shape counts as
         # unchanged. A changed shape takes the caller's label, or the shape's own kind.
+        # An unchanged shape keeps its stored kind, NULL included. A derived kind would label a
+        # legacy row, and only the backfill labels those.
         unchanged = same_geometry_shape(body.geometry_json, canon.geometry_json)
-        if unchanged and canon.geometry_kind is not None:
-            kind = canon.geometry_kind
+        if unchanged:
+            assign_geojson_geometry_exact_kind(
+                session, canon, body.geometry_json, kind=canon.geometry_kind
+            )
         else:
-            kind = body.geometry_kind
-        assign_geojson_geometry(session, canon, body.geometry_json, geometry_kind=kind)
+            assign_geojson_geometry(
+                session, canon, body.geometry_json, geometry_kind=body.geometry_kind
+            )
     except GeometryBindError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     canon.updated_at = datetime.now(UTC)

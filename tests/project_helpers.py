@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
-from typing import Final
+from collections.abc import Iterator
+from typing import Any, Final
 
+import pytest
 from backfield_db import (
     BackfieldOrganization,
     BackfieldProject,
@@ -15,9 +17,30 @@ from backfield_db import (
     SubstrateLocationMention,
     SubstrateLocationMentionOccurrence,
 )
-from sqlmodel import Session, col, select
+from sqlalchemy.engine import Engine
+from sqlmodel import Session, col, create_engine, select
 
 _UNSET: Final = object()
+_TEST_ENGINES: list[Engine] = []
+
+
+def make_test_engine(url: str, **kwargs: Any) -> Engine:
+    """Create an engine that ``dispose_test_engines`` disposes after the test.
+
+    A closed session returns its connection to the engine's pool, so an engine that is never
+    disposed keeps idle PostgreSQL connections until garbage collection.
+    """
+    engine = create_engine(url, **kwargs)
+    _TEST_ENGINES.append(engine)
+    return engine
+
+
+@pytest.fixture(autouse=True)
+def dispose_test_engines() -> Iterator[None]:
+    """Dispose every engine made by ``make_test_engine`` after each test in the module."""
+    yield
+    while _TEST_ENGINES:
+        _TEST_ENGINES.pop().dispose()
 
 
 def project_ownership_fields(

@@ -123,7 +123,7 @@ _LLM_POLYGON = {
 }
 
 
-def test_worker_keeps_the_label_the_agent_wrote() -> None:
+def test_worker_stores_the_agent_label_on_an_llm_polygon() -> None:
     entry = _entry(
         "natural_llm_estimate",
         {"id": "x", "geometry_kind": "llm_box"},
