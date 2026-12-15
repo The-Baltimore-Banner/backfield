@@ -29,6 +29,7 @@ from backfield_db import (
     SubstrateOrganization,
     SubstratePerson,
 )
+from backfield_db.deadlock import is_postgres_deadlock
 from sqlalchemy import delete, or_, update
 from sqlmodel import Session, col, select
 
@@ -429,7 +430,38 @@ def _delete_stylebook_canonical_trees(session: Session, *, stylebook_id: int) ->
         )
 
 
+_DELETE_STYLEBOOK_ATTEMPTS = 3
+
+
 def delete_stylebook(
+    session: Session,
+    stylebook_id: int,
+    *,
+    replacement_default_id: int | None = None,
+) -> None:
+    """Delete a stylebook, retrying the whole delete if PostgreSQL reports a deadlock.
+
+    The delete locks a canonical before the saved places it unlinks (ON DELETE SET NULL). A
+    link committed between the place lock and the canonical DELETE can deadlock with a worker
+    that locks the place first. PostgreSQL aborts one side, so a deadlock rolls back this
+    transaction. The retry starts a fresh transaction and runs the lock-then-delete logic again.
+    Any other error is raised at once. Rollback on retry discards uncommitted work in ``session``.
+    """
+    for attempt in range(1, _DELETE_STYLEBOOK_ATTEMPTS + 1):
+        try:
+            _delete_stylebook_once(
+                session,
+                stylebook_id,
+                replacement_default_id=replacement_default_id,
+            )
+            return
+        except Exception as exc:
+            if attempt == _DELETE_STYLEBOOK_ATTEMPTS or not is_postgres_deadlock(exc):
+                raise
+            session.rollback()
+
+
+def _delete_stylebook_once(
     session: Session,
     stylebook_id: int,
     *,

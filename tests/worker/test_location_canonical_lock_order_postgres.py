@@ -589,6 +589,7 @@ def _run_library_delete_race(
     *,
     place_lock_active: bool,
     link_after_lock: bool = False,
+    use_retry: bool = True,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Run ``delete_stylebook`` with a place linked after its read and before its canonical DELETE.
 
@@ -645,7 +646,11 @@ def _run_library_delete_race(
     try:
         with Session(engine) as session:
             try:
-                delete_stylebook(session, seeded["target_stylebook_id"])
+                # use_retry=False runs one attempt, so a deadlock stays visible to the control.
+                delete_fn = (
+                    delete_stylebook if use_retry else stylebook_library._delete_stylebook_once
+                )
+                delete_fn(session, seeded["target_stylebook_id"])
                 session.commit()
                 outcome["delete"] = "committed"
             except Exception as exc:
@@ -686,7 +691,7 @@ def test_negative_control_without_the_place_lock_deadlocks_the_stylebook_delete(
     This shows the race test above discriminates. If this test ever stops seeing a deadlock,
     the schedule no longer reaches the race, and the positive test proves nothing.
     """
-    outcome, _ = _run_library_delete_race(monkeypatch, place_lock_active=False)
+    outcome, _ = _run_library_delete_race(monkeypatch, place_lock_active=False, use_retry=False)
     assert outcome.get("lock_calls") == 2, outcome
     assert outcome.get("worker_holds_place") is True, outcome
     failures = [str(outcome.get("delete")), str(outcome.get("worker"))]
@@ -694,22 +699,14 @@ def test_negative_control_without_the_place_lock_deadlocks_the_stylebook_delete(
 
 
 @requires_postgres
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "Known gap: a place linked after the second place lock and before the canonical DELETE "
-        "still deadlocks the stylebook delete. The place lock covers only links that already "
-        "exist when it runs."
-    ),
-)
 def test_a_place_linked_after_the_place_lock_does_not_deadlock_the_stylebook_delete(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Residual window: a link committed after the place lock, before the canonical DELETE.
 
-    Expected to fail until the delete no longer needs the canonical lock before the place lock.
-    ``strict=True`` turns an unexpected pass into a failure, so the marker must be removed when
-    the gap closes.
+    The place lock covers only links that exist when it runs. A link committed after it can
+    still deadlock the canonical DELETE. PostgreSQL aborts the delete, and ``delete_stylebook``
+    retries the whole transaction, so the delete and the link both commit with no deadlock error.
     """
     outcome, _ = _run_library_delete_race(monkeypatch, place_lock_active=True, link_after_lock=True)
     assert outcome.get("delete") == "committed", outcome
