@@ -8,9 +8,14 @@ including a ref whose target is a scalar. For each response it flags a geometry
 property (geometry_json, geometry, coordinates) or a GeoJSON geometry type, and
 it records where the geometry sits.
 
-It does not visit response headers, links, callbacks, or request bodies. The
-export emits no geometry in those places. A test pins that the export has no
+It scans response headers too: the schema and content schemas of each header
+object are walked like a response body, at locations such as
+"/headers/<name>/schema". It does not visit links, callbacks, or request bodies.
+The export emits no geometry in those places. A test pins that the export has no
 links or callbacks, so this claim fails if that changes.
+
+A $ref on a response or header object may carry only summary and description
+next to it. Any other sibling key fails loudly, because OpenAPI 3.1 ignores it.
 
 Name-based recognition cannot see a geometry name that appears only as a
 patternProperties key. So the guard fails loudly on any patternProperties keyword
@@ -99,10 +104,24 @@ def _resolve_ref(document: dict[str, Any], ref: str) -> dict[str, Any]:
     return node
 
 
+REFERENCE_SIBLINGS = frozenset({"summary", "description"})
+
+
 def _deref(document: dict[str, Any], node: Any) -> Any:
-    """Follow $ref links on a response or path item (not on schema hits)."""
+    """Follow $ref links on a response or header object (not on schema hits).
+
+    A Reference Object in OpenAPI 3.1 may carry only summary and description next
+    to $ref. Any other sibling is ignored by the spec, so it is rejected here
+    instead of being dropped without a trace.
+    """
     for _ in range(MAX_REF_CHAIN):
         if isinstance(node, dict) and isinstance(node.get("$ref"), str):
+            extra = sorted(set(node) - {"$ref"} - REFERENCE_SIBLINGS)
+            if extra:
+                raise OpenAPIResolutionError(
+                    f"$ref {node['$ref']!r} has sibling keys {extra}; a 3.1 Reference "
+                    "Object may carry only summary and description"
+                )
             node = _resolve_ref(document, node["$ref"])
         else:
             return node
@@ -216,17 +235,55 @@ def _scan_schema(
             )
 
 
+def _reachable_pairs(document: dict[str, Any], ref: str) -> set[tuple[str, str]]:
+    """Return every (component, pointer) geometry hit reachable from a $ref target.
+
+    This walk is cycle-safe on its own: each ref string is expanded once. It is
+    the full expanded subtree, so a hit behind a chain of refs is included.
+    """
+    pairs: set[tuple[str, str]] = set()
+    seen: set[str] = set()
+    queue = [ref]
+    while queue:
+        current = queue.pop()
+        if current in seen:
+            continue
+        seen.add(current)
+        target = _resolve_ref(document, current)
+        hits: set[tuple[str, str, str]] = set()
+        pending: list[tuple[str, str, frozenset[int]]] = []
+        _scan_schema(document, target, current, "", "<reachable>", frozenset(), True, hits, pending)
+        pairs.update((component, pointer) for _, component, pointer in hits)
+        queue.extend(queued_ref for queued_ref, _, _ in pending)
+    return pairs
+
+
 def _drain_refs(
     document: dict[str, Any],
     pending: list[tuple[str, str, frozenset[int]]],
     hits: set[tuple[str, str, str]],
 ) -> None:
-    """Follow every queued $ref. A ref already on its own walk path closes a cycle."""
+    """Follow every queued $ref. A ref already on its own walk path closes a cycle.
+
+    A cycle is cut after one expansion, so the walk stays finite. The cut is safe
+    only when every geometry hit reachable through the cut target is already
+    recorded at the cut site. Otherwise the cut hides a use, and the guard raises.
+    """
     while pending:
         ref, site, ancestors = pending.pop()
         target = _resolve_ref(document, ref)
         if id(target) in ancestors:
-            _scan_schema(document, target, ref, "", site, ancestors, False, hits, pending)
+            direct: set[tuple[str, str, str]] = set()
+            _scan_schema(document, target, ref, "", site, ancestors, False, direct, [])
+            direct_pairs = {(component, pointer) for _, component, pointer in direct}
+            hidden = _reachable_pairs(document, ref) - direct_pairs
+            if hidden:
+                raise OpenAPIResolutionError(
+                    f"$ref cycle at {site} closes on {ref!r}, and the cycle hides geometry "
+                    f"that the cut does not report: {sorted(hidden)}. The guard cannot key "
+                    "recursive locations, so the schema needs a manual review"
+                )
+            hits.update(direct)
         else:
             _scan_schema(
                 document,
@@ -299,6 +356,33 @@ def find_geometry_exposures(document: dict[str, Any]) -> set[Exposure]:
                             hits,
                             pending,
                         )
+                for name, raw_header in (response.get("headers") or {}).items():
+                    header = _deref(document, raw_header)
+                    if not isinstance(header, dict):
+                        continue
+                    header_locations = []
+                    if "schema" in header:
+                        header_locations.append(
+                            (header["schema"], f"/headers/{_escape(name)}/schema")
+                        )
+                    for media_type, media in (header.get("content") or {}).items():
+                        if isinstance(media, dict) and "schema" in media:
+                            location = (
+                                f"/headers/{_escape(name)}/content/{_escape(media_type)}/schema"
+                            )
+                            header_locations.append((media["schema"], location))
+                    for schema, location in header_locations:
+                        _scan_schema(
+                            document,
+                            schema,
+                            INLINE,
+                            "",
+                            location,
+                            frozenset(),
+                            True,
+                            hits,
+                            pending,
+                        )
                 _drain_refs(document, pending, hits)
                 for occurrence, component, pointer in hits:
                     exposures.add((method, path, status, occurrence, component, pointer))
@@ -311,6 +395,26 @@ def compare_exposures(document: dict[str, Any]) -> tuple[set[Exposure], set[Expo
     return found - KNOWN_GEOMETRY_EXPOSURES, KNOWN_GEOMETRY_EXPOSURES - found
 
 
+def enumerate_public_routes(app: Any) -> list[tuple[str, str, Any]]:
+    """Return (method, path, route) for every route under /public/v1 in the app.
+
+    A route that is not an APIRoute has no method list here, so it is returned
+    with the method "<non-APIRoute>" and a route of None.
+    """
+    from fastapi.routing import APIRoute
+
+    routes: list[tuple[str, str, Any]] = []
+    for route in app.routes:
+        path = getattr(route, "path", "")
+        if not path.startswith(PUBLIC_PREFIX):
+            continue
+        if not isinstance(route, APIRoute):
+            routes.append(("<non-APIRoute>", path, None))
+            continue
+        routes.extend((method.upper(), path, route) for method in route.methods)
+    return routes
+
+
 def find_undocumented_public_routes(app: Any, document: dict[str, Any]) -> set[tuple[str, str]]:
     """Return (method, path) pairs under /public/v1 whose response is not declared.
 
@@ -319,27 +423,20 @@ def find_undocumented_public_routes(app: Any, document: dict[str, Any]) -> set[t
     content schema. A route that returns a raw Response without a model is caught
     here, because the export then has no schema for it to scan.
     """
-    from fastapi.routing import APIRoute
-
     documented = document.get("paths") or {}
     missing: set[tuple[str, str]] = set()
-    for route in app.routes:
-        path = getattr(route, "path", "")
-        if not path.startswith(PUBLIC_PREFIX):
+    for method, path, route in enumerate_public_routes(app):
+        if route is None:
+            missing.add((method, path))
             continue
-        if not isinstance(route, APIRoute):
-            missing.add(("<non-APIRoute>", path))
-            continue
-        for method in route.methods:
-            method = method.lower()
-            operation = (documented.get(path) or {}).get(method)
-            if (
-                not route.include_in_schema
-                or operation is None
-                or route.response_model is None
-                or not _declares_success_schema(operation)
-            ):
-                missing.add((method.upper(), path))
+        operation = (documented.get(path) or {}).get(method.lower())
+        if (
+            not route.include_in_schema
+            or operation is None
+            or route.response_model is None
+            or not _declares_success_schema(operation)
+        ):
+            missing.add((method, path))
     return missing
 
 
@@ -442,7 +539,13 @@ def test_public_routes_expose_only_known_geometry() -> None:
 
 
 def test_export_covers_every_registered_public_route() -> None:
+    """The check must enumerate real routes; an empty enumeration is a failure."""
     from core_api.main import app as core_app
+
+    enumerated = {(method, path) for method, path, _ in enumerate_public_routes(core_app)}
+    assert len(enumerated) > 0, "no /public/v1 routes enumerated from the app"
+    known_route = ("GET", f"{PUBLIC_PREFIX}/projects/{{project_slug}}/locations/search")
+    assert known_route in enumerated, sorted(enumerated)
 
     document = export_public_openapi.export_public_openapi()
     missing = find_undocumented_public_routes(core_app, document)
@@ -1194,3 +1297,155 @@ def test_percent_decoding_precedes_tilde_unescape() -> None:
     )
 
     assert _hit_pairs(find_geometry_exposures(document)) == {(ref, "/properties/geometry")}
+
+
+def test_recursive_wrapper_mutation_on_real_export_fails_closed() -> None:
+    """HIGH review item: a self-ref on the locations wrapper must not pass silently.
+
+    PaginatedResponse_PublicLocationOut_ gets properties.extra, a $ref back to itself.
+    Its items[] reaches PublicLocationOut. The walk closes the cycle on the wrapper,
+    and the cut hides a use that the old code dropped without a report. The guard
+    must raise instead.
+    """
+    import pytest
+
+    wrapper = "PaginatedResponse_PublicLocationOut_"
+    doc = export_public_openapi.export_public_openapi()
+    doc["components"]["schemas"][wrapper]["properties"]["extra"] = {
+        "$ref": f"#/components/schemas/{wrapper}"
+    }
+
+    with pytest.raises(OpenAPIResolutionError, match=wrapper):
+        find_geometry_exposures(doc)
+
+
+def test_synthetic_recursive_wrapper_without_geometry_terminates() -> None:
+    """Control: a recursive wrapper with no geometry anywhere terminates and passes."""
+    document = _document(
+        {
+            "/public/v1/tree": {
+                "get": {"responses": {"200": _json_response({"$ref": "#/components/schemas/Wrap"})}}
+            }
+        },
+        {
+            "Wrap": {
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string"},
+                    "extra": {"$ref": "#/components/schemas/Wrap"},
+                    "items": {
+                        "type": "array",
+                        "items": {"$ref": "#/components/schemas/Plain"},
+                    },
+                },
+            },
+            "Plain": {"type": "object", "properties": {"label": {"type": "string"}}},
+        },
+    )
+
+    assert find_geometry_exposures(document) == set()
+
+
+def test_synthetic_recursive_wrapper_hiding_geometry_fails_closed() -> None:
+    """Synthetic form of the HIGH item: a cycle on a wrapper hides a geometry use."""
+    import pytest
+
+    document = _document(
+        {
+            "/public/v1/tree": {
+                "get": {"responses": {"200": _json_response({"$ref": "#/components/schemas/Wrap"})}}
+            }
+        },
+        {
+            "Wrap": {
+                "type": "object",
+                "properties": {
+                    "extra": {"$ref": "#/components/schemas/Wrap"},
+                    "items": {
+                        "type": "array",
+                        "items": {"$ref": "#/components/schemas/Geo"},
+                    },
+                },
+            },
+            "Geo": {"type": "object", "properties": {"geometry_json": {"type": "object"}}},
+        },
+    )
+
+    with pytest.raises(OpenAPIResolutionError, match="#/components/schemas/Wrap"):
+        find_geometry_exposures(document)
+
+
+def test_header_schema_geometry_is_reported() -> None:
+    """MEDIUM review item: a header schema with geometry_json is reported at its location."""
+    header_schema = {"type": "object", "properties": {"geometry_json": {"type": "object"}}}
+    response = {
+        "description": "ok",
+        "headers": {
+            "X-Shape": {"schema": header_schema},
+            "X-Shape-Json": {"content": {"application/json": {"schema": header_schema}}},
+        },
+    }
+    document = _document({"/public/v1/h": {"get": {"responses": {"200": response}}}})
+
+    assert find_geometry_exposures(document) == {
+        (
+            "get",
+            "/public/v1/h",
+            "200",
+            "/headers/X-Shape/schema",
+            INLINE,
+            "/properties/geometry_json",
+        ),
+        (
+            "get",
+            "/public/v1/h",
+            "200",
+            "/headers/X-Shape-Json/content/application~1json/schema",
+            INLINE,
+            "/properties/geometry_json",
+        ),
+    }
+
+
+def test_response_ref_with_sibling_content_fails_loudly() -> None:
+    """LOW review item: a response $ref with a sibling content key is rejected, not dropped."""
+    import pytest
+
+    boundary = {
+        "description": "ok",
+        "content": {"application/json": {"schema": {"type": "object"}}},
+    }
+    bad = _document(
+        {
+            "/public/v1/sib": {
+                "get": {
+                    "responses": {
+                        "200": {
+                            "$ref": "#/components/responses/Boundary",
+                            "content": {"application/json": {"schema": {"type": "object"}}},
+                        }
+                    }
+                }
+            }
+        },
+        responses={"Boundary": boundary},
+    )
+    with pytest.raises(OpenAPIResolutionError, match="sibling keys"):
+        find_geometry_exposures(bad)
+
+    allowed = _document(
+        {
+            "/public/v1/sib": {
+                "get": {
+                    "responses": {
+                        "200": {
+                            "$ref": "#/components/responses/Boundary",
+                            "description": "same response",
+                        }
+                    }
+                }
+            }
+        },
+        responses={"Boundary": boundary},
+    )
+    assert find_geometry_exposures(allowed) == set()
