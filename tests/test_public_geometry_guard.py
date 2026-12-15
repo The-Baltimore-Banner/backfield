@@ -12,9 +12,10 @@ It does not visit response headers, links, callbacks, or request bodies. The
 export emits no geometry in those places. A test pins that the export has no
 links or callbacks, so this claim fails if that changes.
 
-Name-based recognition has a limit: a geometry name that appears only as a
-patternProperties key is not flagged. The export does not use patternProperties.
-A test pins this limit.
+Name-based recognition cannot see a geometry name that appears only as a
+patternProperties key. So the guard fails loudly on any patternProperties keyword
+instead of passing it. The export does not use patternProperties, and a test pins
+that the real document has none.
 
 An exposure key is (method, path, status, occurrence, component, pointer).
 The occurrence is the response location where the component enters the
@@ -61,6 +62,9 @@ MAX_REF_CHAIN = 32
 INLINE = "<inline>"
 # Response location of a 200 JSON schema. Every known exposure enters here.
 OCC_ROOT = "/content/application~1json/schema"
+# Response location of a list item. The export's paginated routes reach their
+# geometry component here, through the PaginatedResponse component.
+OCC_ITEM = OCC_ROOT + "/properties/items/items"
 
 Exposure = tuple[str, str, str, str, str, str]
 
@@ -76,10 +80,12 @@ def _escape(token: str) -> str:
 def _resolve_ref(document: dict[str, Any], ref: str) -> dict[str, Any]:
     if not ref.startswith("#/"):
         raise OpenAPIResolutionError(f"unsupported non-local $ref: {ref!r}")
+    # RFC 6901 section 6: the URI fragment is percent-decoded first, then the JSON
+    # pointer is split on "/", then each token is unescaped (~1 before ~0).
+    pointer = unquote(ref[1:])
     node: Any = document
-    for raw in ref[2:].split("/"):
-        # A URI fragment is percent-encoded before the JSON pointer is unescaped.
-        token = unquote(raw).replace("~1", "/").replace("~0", "~")
+    for raw in pointer.split("/")[1:]:
+        token = raw.replace("~1", "/").replace("~0", "~")
         if isinstance(node, dict) and token in node:
             node = node[token]
         elif isinstance(node, list) and token.isdigit() and int(token) < len(node):
@@ -104,10 +110,12 @@ def _deref(document: dict[str, Any], node: Any) -> Any:
 
 
 def _is_geojson_type(document: dict[str, Any], node: Any, depth: int = 0) -> bool:
-    """True when a schema node is, or can only be, a GeoJSON geometry type."""
+    """True when a schema node is, or can only be, a GeoJSON geometry type.
+
+    The const and enum next to a $ref are checked before the ref is followed.
+    """
     if depth > MAX_REF_CHAIN:
         raise OpenAPIResolutionError("schema nesting too deep while checking GeoJSON type")
-    node = _deref(document, node)
     if not isinstance(node, dict):
         return False
     values: list[Any] = []
@@ -117,6 +125,10 @@ def _is_geojson_type(document: dict[str, Any], node: Any, depth: int = 0) -> boo
         values.extend(node["enum"])
     if any(isinstance(value, str) and value in GEOJSON_TYPES for value in values):
         return True
+    if isinstance(node.get("$ref"), str):
+        target = _resolve_ref(document, node["$ref"])
+        if _is_geojson_type(document, target, depth + 1):
+            return True
     for key in ("allOf", "anyOf", "oneOf"):
         for option in node.get(key) or []:
             if _is_geojson_type(document, option, depth + 1):
@@ -130,22 +142,33 @@ def _scan_schema(
     component: str,
     pointer: str,
     occurrence: str,
+    ancestors: frozenset[int],
+    follow: bool,
     hits: set[tuple[str, str, str]],
-    pending: list[tuple[str, str]],
+    pending: list[tuple[str, str, frozenset[int]]],
 ) -> None:
-    """Record geometry hits in one schema. Queue every $ref target it reaches.
+    """Record geometry hits in one schema. Queue every $ref it reaches.
 
-    `pointer` is the JSON pointer inside `component`. `occurrence` is the response
-    location where this walk entered the schema. Sibling keys of a $ref are
-    scanned too, so a property next to a $ref is never skipped.
+    `pointer` is the JSON pointer inside `component`, and `occurrence` is the
+    response location where this component was entered. The location of a $ref
+    use is `occurrence + pointer`, so a use at a new pointer inside a referenced
+    component is a new location, even when the component itself is reached the
+    same way. `ancestors` holds the ids of the ref targets on the current walk
+    path. `follow` is False when the walk closes a cycle: the component's own
+    hits are recorded at the new location, but its refs are not queued again.
+    Sibling keys of a $ref are scanned too, so a property next to a $ref is never
+    skipped.
     """
     if isinstance(node, dict):
+        if "patternProperties" in node:
+            raise OpenAPIResolutionError(
+                f"patternProperties at {occurrence}{pointer} is not supported: the name-based "
+                "guard cannot see a pattern key, so the schema must be reviewed by hand"
+            )
         ref = node.get("$ref")
         if isinstance(ref, str):
-            # A schema written in place is the INLINE component. Its refs enter at
-            # their own location. A ref target keeps the occurrence it entered by.
-            site = occurrence + pointer if component == INLINE else occurrence
-            pending.append((ref, site))
+            if follow:
+                pending.append((ref, occurrence + pointer, ancestors))
             node = {key: value for key, value in node.items() if key != "$ref"}
         for key, value in node.items():
             if key == "properties" and isinstance(value, dict):
@@ -161,6 +184,8 @@ def _scan_schema(
                         component,
                         f"{pointer}/properties/{_escape(name)}",
                         occurrence,
+                        ancestors,
+                        follow,
                         hits,
                         pending,
                     )
@@ -171,14 +196,71 @@ def _scan_schema(
                     component,
                     f"{pointer}/{_escape(key)}",
                     occurrence,
+                    ancestors,
+                    follow,
                     hits,
                     pending,
                 )
     elif isinstance(node, list):
         for index, value in enumerate(node):
             _scan_schema(
-                document, value, component, f"{pointer}/{index}", occurrence, hits, pending
+                document,
+                value,
+                component,
+                f"{pointer}/{index}",
+                occurrence,
+                ancestors,
+                follow,
+                hits,
+                pending,
             )
+
+
+def _drain_refs(
+    document: dict[str, Any],
+    pending: list[tuple[str, str, frozenset[int]]],
+    hits: set[tuple[str, str, str]],
+) -> None:
+    """Follow every queued $ref. A ref already on its own walk path closes a cycle."""
+    while pending:
+        ref, site, ancestors = pending.pop()
+        target = _resolve_ref(document, ref)
+        if id(target) in ancestors:
+            _scan_schema(document, target, ref, "", site, ancestors, False, hits, pending)
+        else:
+            _scan_schema(
+                document,
+                target,
+                ref,
+                "",
+                site,
+                ancestors | {id(target)},
+                True,
+                hits,
+                pending,
+            )
+
+
+def _operations(
+    document: dict[str, Any], raw_item: Any, depth: int = 0
+) -> list[tuple[str, dict[str, Any]]]:
+    """Return every (method, operation) of a path item, including a $ref'd item.
+
+    A path item that is a $ref can also carry local operations. Both are returned.
+    """
+    if not isinstance(raw_item, dict):
+        return []
+    if depth > MAX_REF_CHAIN:
+        raise OpenAPIResolutionError("path item $ref chain is too deep or cyclic")
+    operations = [
+        (method, operation)
+        for method, operation in raw_item.items()
+        if method in HTTP_METHODS and isinstance(operation, dict)
+    ]
+    if isinstance(raw_item.get("$ref"), str):
+        target = _resolve_ref(document, raw_item["$ref"])
+        operations.extend(_operations(document, target, depth + 1))
+    return operations
 
 
 def _declares_success_schema(operation: dict[str, Any]) -> bool:
@@ -196,32 +278,28 @@ def find_geometry_exposures(document: dict[str, Any]) -> set[Exposure]:
     """Return every (method, path, status, occurrence, component, pointer) with geometry."""
     exposures: set[Exposure] = set()
     for path, raw_item in (document.get("paths") or {}).items():
-        item = _deref(document, raw_item)
-        if not isinstance(item, dict):
-            continue
-        for method, operation in item.items():
-            if method not in HTTP_METHODS or not isinstance(operation, dict):
-                continue
+        for method, operation in _operations(document, raw_item):
             for status, raw_response in (operation.get("responses") or {}).items():
                 response = _deref(document, raw_response)
                 if not isinstance(response, dict):
                     continue
                 hits: set[tuple[str, str, str]] = set()
-                pending: list[tuple[str, str]] = []
+                pending: list[tuple[str, str, frozenset[int]]] = []
                 for media_type, media in (response.get("content") or {}).items():
                     if isinstance(media, dict) and "schema" in media:
                         root = f"/content/{_escape(media_type)}/schema"
-                        _scan_schema(document, media["schema"], INLINE, "", root, hits, pending)
-                seen: set[tuple[str, str]] = set()
-                while pending:
-                    item_ref = pending.pop()
-                    if item_ref in seen:
-                        continue
-                    seen.add(item_ref)
-                    ref, site = item_ref
-                    _scan_schema(
-                        document, _resolve_ref(document, ref), ref, "", site, hits, pending
-                    )
+                        _scan_schema(
+                            document,
+                            media["schema"],
+                            INLINE,
+                            "",
+                            root,
+                            frozenset(),
+                            True,
+                            hits,
+                            pending,
+                        )
+                _drain_refs(document, pending, hits)
                 for occurrence, component, pointer in hits:
                     exposures.add((method, path, status, occurrence, component, pointer))
     return exposures
@@ -254,8 +332,6 @@ def find_undocumented_public_routes(app: Any, document: dict[str, Any]) -> set[t
             continue
         for method in route.methods:
             method = method.lower()
-            if method in {"head", "options"}:
-                continue
             operation = (documented.get(path) or {}).get(method)
             if (
                 not route.include_in_schema
@@ -268,7 +344,11 @@ def find_undocumented_public_routes(app: Any, document: dict[str, Any]) -> set[t
 
 
 # Known exposures already served on main, one entry per (method, path, status,
-# component, pointer). None is approved for new use. BBA1-5274 does not remove them.
+# occurrence, component, pointer). None is approved for new use. BBA1-5274 does not
+# remove them. The occurrence is the true response location of the $ref use. Seven
+# entries were re-keyed from the response root to the list item (OCC_ITEM) or to
+# the matching_locations item under it. The same eight exposures are found; the old
+# root key came from the collapse that the BBA1-5274 review found (F1).
 KNOWN_GEOMETRY_EXPOSURES: frozenset[Exposure] = frozenset(
     {
         # Known exposure, not approved for new use. BBA1-5274 does not remove it.
@@ -276,7 +356,7 @@ KNOWN_GEOMETRY_EXPOSURES: frozenset[Exposure] = frozenset(
             "get",
             "/public/v1/projects/{project_slug}/locations/",
             "200",
-            "/content/application~1json/schema",
+            "/content/application~1json/schema/properties/items/items",
             "#/components/schemas/PublicLocationOut",
             "/properties/geometry_json",
         ),
@@ -285,7 +365,7 @@ KNOWN_GEOMETRY_EXPOSURES: frozenset[Exposure] = frozenset(
             "get",
             "/public/v1/projects/{project_slug}/locations/geo-search",
             "200",
-            "/content/application~1json/schema",
+            "/content/application~1json/schema/properties/items/items",
             "#/components/schemas/PublicLocationOut",
             "/properties/geometry_json",
         ),
@@ -294,7 +374,7 @@ KNOWN_GEOMETRY_EXPOSURES: frozenset[Exposure] = frozenset(
             "get",
             "/public/v1/projects/{project_slug}/locations/search",
             "200",
-            "/content/application~1json/schema",
+            "/content/application~1json/schema/properties/items/items",
             "#/components/schemas/PublicLocationOut",
             "/properties/geometry_json",
         ),
@@ -312,7 +392,7 @@ KNOWN_GEOMETRY_EXPOSURES: frozenset[Exposure] = frozenset(
             "get",
             "/public/v1/projects/{project_slug}/articles/{article_id}/locations",
             "200",
-            "/content/application~1json/schema",
+            "/content/application~1json/schema/properties/items/items",
             "#/components/schemas/PublicArticleLocationOut",
             "/properties/geometry_json",
         ),
@@ -321,7 +401,7 @@ KNOWN_GEOMETRY_EXPOSURES: frozenset[Exposure] = frozenset(
             "get",
             "/public/v1/projects/{project_slug}/articles/geo-search",
             "200",
-            "/content/application~1json/schema",
+            "/content/application~1json/schema/properties/items/items/properties/matching_locations/items",
             "#/components/schemas/PublicArticleLocationOut",
             "/properties/geometry_json",
         ),
@@ -330,7 +410,7 @@ KNOWN_GEOMETRY_EXPOSURES: frozenset[Exposure] = frozenset(
             "get",
             "/public/v1/projects/{project_slug}/articles/geo-cells/{h3_cell}",
             "200",
-            "/content/application~1json/schema",
+            "/content/application~1json/schema/properties/items/items/properties/matching_locations/items",
             "#/components/schemas/PublicArticleLocationOut",
             "/properties/geometry_json",
         ),
@@ -339,7 +419,7 @@ KNOWN_GEOMETRY_EXPOSURES: frozenset[Exposure] = frozenset(
             "post",
             "/public/v1/projects/{project_slug}/articles/geo-cells/query",
             "200",
-            "/content/application~1json/schema",
+            "/content/application~1json/schema/properties/items/items/properties/matching_locations/items",
             "#/components/schemas/PublicArticleLocationOut",
             "/properties/geometry_json",
         ),
@@ -661,7 +741,7 @@ def test_stale_known_exposure_is_reported() -> None:
             "get",
             "/public/v1/projects/{project_slug}/locations/search",
             "200",
-            OCC_ROOT,
+            OCC_ITEM,
             "#/components/schemas/PublicLocationOut",
             "/properties/geometry_json",
         )
@@ -758,13 +838,14 @@ def test_percent_encoded_ref_resolves() -> None:
     assert _hit_pairs(find_geometry_exposures(document)) == {(ref, "/properties/geometry")}
 
 
-def test_pattern_properties_geometry_is_a_known_limit() -> None:
-    """F5 (limit pin): a geometry name that appears only as a patternProperties key is not flagged.
+def test_pattern_properties_fails_loudly() -> None:
+    """F5: a patternProperties schema makes the guard fail, never pass silently.
 
-    Name-based recognition reads literal properties names. A pattern key is not
-    matched. The export does not use patternProperties today. If this limit is
-    closed, this test must change.
+    A name-based check cannot see a geometry name that appears only as a pattern
+    key. So the guard refuses the schema, and a reviewer must look at it by hand.
     """
+    import pytest
+
     document = _document(
         {
             "/public/v1/pattern": {
@@ -782,7 +863,51 @@ def test_pattern_properties_geometry_is_a_known_limit() -> None:
         },
     )
 
-    assert find_geometry_exposures(document) == set()
+    with pytest.raises(OpenAPIResolutionError, match="patternProperties"):
+        find_geometry_exposures(document)
+
+
+def _walk_keys(node: Any, key: str, where: str = "") -> list[str]:
+    """Return the JSON-ish location of every dict member named key."""
+    found: list[str] = []
+    if isinstance(node, dict):
+        if key in node:
+            found.append(where or "/")
+        for name, value in node.items():
+            found.extend(_walk_keys(value, key, f"{where}/{name}"))
+    elif isinstance(node, list):
+        for index, value in enumerate(node):
+            found.extend(_walk_keys(value, key, f"{where}/{index}"))
+    return found
+
+
+def test_export_has_no_pattern_properties() -> None:
+    """F5 pin on the real document: the export has no patternProperties anywhere.
+
+    The guard fails on patternProperties, so this test is the check that the real
+    export never needs that path. If the export adds one, this test fails and the
+    schema needs a manual review.
+    """
+    document = export_public_openapi.export_public_openapi()
+    assert _walk_keys(document, "patternProperties") == []
+
+
+def _links_or_callbacks_violations(document: dict[str, Any]) -> list[str]:
+    """List every operation callbacks or response links, after following $ref.
+
+    Path items and responses are dereferenced first, so a $ref'd path item or
+    response cannot hide its callbacks or links from this check.
+    """
+    violations: list[str] = []
+    for path, raw_item in (document.get("paths") or {}).items():
+        for method, operation in _operations(document, raw_item):
+            if "callbacks" in operation:
+                violations.append(f"{method} {path} has callbacks")
+            for status, raw_response in (operation.get("responses") or {}).items():
+                response = _deref(document, raw_response)
+                if isinstance(response, dict) and "links" in response:
+                    violations.append(f"{method} {path} {status} has links")
+    return violations
 
 
 def test_export_has_no_links_or_callbacks() -> None:
@@ -793,10 +918,279 @@ def test_export_has_no_links_or_callbacks() -> None:
     callbacks, the docstring claim no longer holds. Extend the guard, then change this test.
     """
     document = export_public_openapi.export_public_openapi()
-    for path, item in (document.get("paths") or {}).items():
-        for method, operation in item.items():
-            if method not in HTTP_METHODS:
-                continue
-            assert "callbacks" not in operation, f"{method} {path} has callbacks"
-            for status, response in (operation.get("responses") or {}).items():
-                assert "links" not in response, f"{method} {path} {status} has links"
+    assert _links_or_callbacks_violations(document) == []
+
+
+def test_links_and_callbacks_behind_refs_are_reported() -> None:
+    """The invariant sees links and callbacks behind a $ref'd path item or response."""
+    document = _document(
+        {
+            "/public/v1/by-ref-item": {"$ref": "#/paths/~1public~1v1~1target"},
+            "/public/v1/target": {
+                "get": {
+                    "callbacks": {"onEvent": {}},
+                    "responses": {"200": {"$ref": "#/components/responses/WithLinks"}},
+                }
+            },
+        },
+        responses={"WithLinks": {"description": "ok", "links": {"next": {}}}},
+    )
+
+    # The target is itself a path item, so it is reported as well as the $ref alias.
+    assert sorted(_links_or_callbacks_violations(document)) == sorted(
+        [
+            "get /public/v1/by-ref-item has callbacks",
+            "get /public/v1/by-ref-item 200 has links",
+            "get /public/v1/target has callbacks",
+            "get /public/v1/target 200 has links",
+        ]
+    )
+
+
+def test_second_use_inside_referenced_component_is_new_exposure() -> None:
+    """HIGH regression (review F1): a second use of an allowlisted geometry component
+    inside a referenced component is a new exposure, not an inherited occurrence.
+
+    PaginatedResponse is a referenced component on the locations route. Adding a
+    second reference to PublicLocationOut inside it, at a new pointer, must be
+    reported. The old walk gave every ref inside a referenced component the entry
+    occurrence, so this use collapsed into the known key and passed.
+    """
+    doc = export_public_openapi.export_public_openapi()
+    route = "/public/v1/projects/{project_slug}/locations/"
+    schemas = doc["components"]["schemas"]
+    wrapper = schemas["PaginatedResponse_PublicLocationOut_"]
+    wrapper["properties"]["extra"] = {"$ref": "#/components/schemas/PublicLocationOut"}
+
+    unexpected, stale = compare_exposures(doc)
+    assert stale == set()
+    assert (
+        "get",
+        route,
+        "200",
+        OCC_ROOT + "/properties/extra",
+        "#/components/schemas/PublicLocationOut",
+        "/properties/geometry_json",
+    ) in unexpected, sorted(unexpected)
+
+
+def test_second_use_in_synthetic_referenced_component_is_new_exposure() -> None:
+    """HIGH regression, synthetic form: two uses inside one referenced component.
+
+    Holder references Geo at /properties/a and /properties/b. Both are real uses.
+    The old walk keyed both at the root, so one exposure key covered two locations.
+    """
+    document = _document(
+        {
+            "/public/v1/two": {
+                "get": {
+                    "responses": {"200": _json_response({"$ref": "#/components/schemas/Holder"})}
+                }
+            }
+        },
+        {
+            "Holder": {
+                "type": "object",
+                "properties": {
+                    "a": {"$ref": "#/components/schemas/Geo"},
+                    "b": {"$ref": "#/components/schemas/Geo"},
+                },
+            },
+            "Geo": {"type": "object", "properties": {"geometry_json": {"type": "object"}}},
+        },
+    )
+
+    assert find_geometry_exposures(document) == {
+        (
+            "get",
+            "/public/v1/two",
+            "200",
+            OCC_ROOT + "/properties/a",
+            "#/components/schemas/Geo",
+            "/properties/geometry_json",
+        ),
+        (
+            "get",
+            "/public/v1/two",
+            "200",
+            OCC_ROOT + "/properties/b",
+            "#/components/schemas/Geo",
+            "/properties/geometry_json",
+        ),
+    }
+
+
+def test_self_reference_of_allowed_component_is_new_exposure() -> None:
+    """HIGH review example: PublicLocationOut gets an extra ref to itself.
+
+    The self-reference is a new use at /properties/extra, so it is reported. The
+    walk closes the cycle without looping forever.
+    """
+    doc = export_public_openapi.export_public_openapi()
+    route = "/public/v1/projects/{project_slug}/locations/"
+    doc["components"]["schemas"]["PublicLocationOut"]["properties"]["extra"] = {
+        "$ref": "#/components/schemas/PublicLocationOut"
+    }
+
+    unexpected, _ = compare_exposures(doc)
+    assert (
+        "get",
+        route,
+        "200",
+        OCC_ITEM + "/properties/extra",
+        "#/components/schemas/PublicLocationOut",
+        "/properties/geometry_json",
+    ) in unexpected, sorted(unexpected)
+
+
+def test_cycle_between_components_terminates_and_reports_each_use() -> None:
+    """Ancestry cycle detection: A -> B -> A closes, and A's hit is seen at both uses."""
+    document = _document(
+        {
+            "/public/v1/cycle": {
+                "get": {"responses": {"200": _json_response({"$ref": "#/components/schemas/A"})}}
+            }
+        },
+        {
+            "A": {
+                "type": "object",
+                "properties": {
+                    "geometry": {"type": "object"},
+                    "next": {"$ref": "#/components/schemas/B"},
+                },
+            },
+            "B": {
+                "type": "object",
+                "properties": {"back": {"$ref": "#/components/schemas/A"}},
+            },
+        },
+    )
+
+    found = find_geometry_exposures(document)
+    occurrences = {key[3] for key in found if key[4] == "#/components/schemas/A"}
+    assert occurrences == {OCC_ROOT, OCC_ROOT + "/properties/next/properties/back"}
+
+
+def test_path_item_ref_keeps_local_operations() -> None:
+    """MEDIUM: a path item with $ref and a local operation scans both."""
+    document = _document(
+        {
+            "/public/v1/mixed": {
+                "$ref": "#/paths/~1public~1v1~1mixed-target",
+                "post": {
+                    "responses": {
+                        "200": _json_response(
+                            {"type": "object", "properties": {"geometry": {"type": "object"}}}
+                        )
+                    }
+                },
+            },
+            "/public/v1/mixed-target": {
+                "get": {"responses": {"200": _json_response({"type": "object"})}}
+            },
+        },
+    )
+
+    assert find_geometry_exposures(document) == {
+        ("post", "/public/v1/mixed", "200", OCC_ROOT, INLINE, "/properties/geometry")
+    }
+
+
+def test_geojson_const_or_enum_next_to_ref_is_flagged() -> None:
+    """MEDIUM: a $ref'd type with a sibling const or enum is still a GeoJSON type."""
+    document = _document(
+        {
+            "/public/v1/c": {
+                "get": {
+                    "responses": {
+                        "200": _json_response(
+                            {
+                                "type": "object",
+                                "properties": {
+                                    "type": {"$ref": "#/components/schemas/Str", "const": "Polygon"}
+                                },
+                            }
+                        )
+                    }
+                }
+            },
+            "/public/v1/e": {
+                "get": {
+                    "responses": {
+                        "200": _json_response(
+                            {
+                                "type": "object",
+                                "properties": {
+                                    "type": {
+                                        "$ref": "#/components/schemas/Str",
+                                        "enum": ["MultiPoint"],
+                                    }
+                                },
+                            }
+                        )
+                    }
+                }
+            },
+        },
+        {"Str": {"type": "string"}},
+    )
+
+    found = find_geometry_exposures(document)
+    assert {(key[1], key[5]) for key in found} == {
+        ("/public/v1/c", "/properties/type"),
+        ("/public/v1/e", "/properties/type"),
+    }
+
+
+def test_options_route_with_geometry_is_scanned_and_checked() -> None:
+    """MEDIUM: an OPTIONS route that returns geometry is scanned and must be documented."""
+    from fastapi import FastAPI
+    from fastapi.responses import JSONResponse
+    from pydantic import BaseModel
+
+    class Shape(BaseModel):
+        geometry: dict[str, Any]
+
+    app = FastAPI()
+
+    @app.options("/public/v1/opt", response_model=Shape)
+    def opt() -> Shape:
+        return Shape(geometry={})
+
+    @app.api_route("/public/v1/opt-raw", methods=["OPTIONS"], response_class=JSONResponse)
+    def opt_raw():  # type: ignore[no-untyped-def]
+        return JSONResponse({"ok": True})
+
+    doc = app.openapi()
+    found = find_geometry_exposures(doc)
+    assert (
+        "options",
+        "/public/v1/opt",
+        "200",
+        OCC_ROOT,
+        "#/components/schemas/Shape",
+        "/properties/geometry",
+    ) in found
+    assert find_undocumented_public_routes(app, doc) == {("OPTIONS", "/public/v1/opt-raw")}
+
+
+def test_percent_encoded_slash_is_a_pointer_separator() -> None:
+    """LOW: RFC 6901 section 6 decodes the fragment first, so %2F separates tokens."""
+    ref = "#/components%2Fschemas%2FShape"
+    document = _document(
+        {"/public/v1/slash": {"get": {"responses": {"200": _json_response({"$ref": ref})}}}},
+        {"Shape": {"type": "object", "properties": {"geometry": {"type": "object"}}}},
+    )
+
+    assert _hit_pairs(find_geometry_exposures(document)) == {(ref, "/properties/geometry")}
+
+
+def test_percent_decoding_precedes_tilde_unescape() -> None:
+    """LOW: %7E1 decodes to ~1 first, then ~1 unescapes to /, so the key a/b resolves."""
+    ref = "#/components/schemas/a%7E1b"
+    document = _document(
+        {"/public/v1/tilde": {"get": {"responses": {"200": _json_response({"$ref": ref})}}}},
+        {"a/b": {"type": "object", "properties": {"geometry": {"type": "object"}}}},
+    )
+
+    assert _hit_pairs(find_geometry_exposures(document)) == {(ref, "/properties/geometry")}
