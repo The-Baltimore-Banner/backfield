@@ -134,6 +134,27 @@ def test_worker_keeps_the_label_the_agent_wrote() -> None:
     assert fields.geometry_kind == "llm_box"
 
 
+def test_worker_keeps_a_caller_box_label_on_a_non_llm_rectangle() -> None:
+    """A rectangle from a non-LLM geocoder would be labeled viewport_box from its shape alone.
+
+    The supplied label must win, so the test proves the worker reads the label. Without the
+    label the same rectangle is viewport_box.
+    """
+    labeled = _entry(
+        "nominatim",
+        {"id": "x", "geometry_kind": "caller_box"},
+        _LLM_POLYGON,
+    )
+    labeled_fields = _location_fields_for_entry(project_id=1, bucket="points", entry=labeled)
+    assert labeled_fields is not None
+    assert labeled_fields.geometry_kind == "caller_box"
+
+    unlabeled = _entry("nominatim", {"id": "x"}, _LLM_POLYGON)
+    unlabeled_fields = _location_fields_for_entry(project_id=1, bucket="points", entry=unlabeled)
+    assert unlabeled_fields is not None
+    assert unlabeled_fields.geometry_kind == "viewport_box"
+
+
 def test_worker_labels_an_unlabeled_llm_polygon_as_llm_box() -> None:
     """A result from before the agent change carries no label. It must still not be unlabeled."""
     entry = _entry("natural_llm_estimate", {"id": "x"}, _LLM_POLYGON)

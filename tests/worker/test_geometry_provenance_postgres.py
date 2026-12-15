@@ -69,25 +69,42 @@ def scratch(request: pytest.FixtureRequest) -> Iterator[tuple[Any, int, int]]:
     # lock_timeout turns an unexpected lock wait into an error, not a hang.
     engine = create_engine(_DATABASE_URL, connect_args={"options": "-c lock_timeout=10s"})
     suffix = uuid4().hex[:8]
-    with Session(engine) as session:
-        organization = BackfieldOrganization(
-            name=f"Provenance {suffix}", slug=f"provenance-{suffix}"
-        )
-        session.add(organization)
-        session.commit()
-        session.refresh(organization)
-        organization_id = int(organization.id)  # type: ignore[arg-type]
-        project = BackfieldProject(
-            **project_ownership_fields(session, organization_id),
-            organization_id=organization_id,
-            name=f"Provenance {suffix}",
-            slug=f"provenance-{suffix}",
-        )
-        session.add(project)
-        session.commit()
-        session.refresh(project)
-        project_id = int(project.id)  # type: ignore[arg-type]
-        stylebook_id = int(project.stylebook_id)  # type: ignore[arg-type]
+    organization_id: int | None = None
+    project_id: int | None = None
+    try:
+        with Session(engine) as session:
+            organization = BackfieldOrganization(
+                name=f"Provenance {suffix}", slug=f"provenance-{suffix}"
+            )
+            session.add(organization)
+            session.commit()
+            session.refresh(organization)
+            organization_id = int(organization.id)  # type: ignore[arg-type]
+            project = BackfieldProject(
+                **project_ownership_fields(session, organization_id),
+                organization_id=organization_id,
+                name=f"Provenance {suffix}",
+                slug=f"provenance-{suffix}",
+            )
+            session.add(project)
+            session.commit()
+            session.refresh(project)
+            project_id = int(project.id)  # type: ignore[arg-type]
+            stylebook_id = int(project.stylebook_id)  # type: ignore[arg-type]
+    except BaseException:
+        # Setup failed after a commit: remove the organization, or the project tree, so it
+        # does not leak. The teardown below runs only after a successful setup.
+        with Session(engine) as session:
+            if project_id is not None:
+                delete_test_project_tree(session, project_id)
+            elif organization_id is not None:
+                session.execute(
+                    BackfieldOrganization.__table__.delete().where(
+                        BackfieldOrganization.__table__.c.id == organization_id
+                    )
+                )
+                session.commit()
+        raise
     yield engine, project_id, stylebook_id
     with Session(engine) as session:
         delete_test_project_tree(session, project_id)
@@ -202,6 +219,7 @@ def test_f1_apply_changed_shape_takes_canonical_caller_box(scratch: Any) -> None
     with Session(engine) as session:
         place = session.get(SubstrateLocation, place_id)
         assert place is not None
+        assert place.geometry_json == _BOX_B
         assert place.geometry_kind == "caller_box"
 
 

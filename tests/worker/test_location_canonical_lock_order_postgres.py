@@ -69,82 +69,124 @@ def _blocked_by(engine: Any, pid: int, timeout: float = 10.0) -> bool:
     return False
 
 
-def _holds_transaction(engine: Any, pid: int, timeout: float) -> bool:
-    """True when session ``pid`` has written in its open transaction (it holds a transaction id)."""
+def _rebind_wait_state(
+    engine: Any, rebind_pid: int, worker_pid: int, timeout: float
+) -> dict[str, Any]:
+    """Poll the rebind session until it waits on a lock that the worker holds.
+
+    Returns the last state seen. ``holds_xid`` is True when the rebind already holds a
+    transaction id, which means it has written a row before it waited.
+    """
     statement = text(
-        "SELECT count(*) FROM pg_locks WHERE pid = :pid AND locktype = 'transactionid' AND granted"
+        "SELECT a.wait_event_type, a.wait_event, "
+        "COALESCE(CAST(:worker AS integer) = ANY(pg_blocking_pids(a.pid)), false) "
+        "AS blocked_by_worker, "
+        "EXISTS (SELECT 1 FROM pg_locks l WHERE l.pid = a.pid "
+        "AND l.locktype = 'transactionid' AND l.granted) AS holds_xid "
+        "FROM pg_stat_activity a WHERE a.pid = :rebind"
     )
+    state: dict[str, Any] = {}
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         with engine.connect() as connection:
-            if connection.execute(statement, {"pid": pid}).scalar_one() > 0:
-                return True
+            row = (
+                connection.execute(statement, {"rebind": rebind_pid, "worker": worker_pid})
+                .mappings()
+                .first()
+            )
+        if row is not None:
+            state = dict(row)
+            if state["wait_event_type"] == "Lock" and state["blocked_by_worker"]:
+                break
         time.sleep(0.05)
-    return False
+    return state
+
+
+def _discard_partial(engine: Any, organization_id: int | None, project_id: int | None) -> None:
+    """Remove whatever a failed seed committed: the project tree, or else the organization."""
+    if organization_id is None:
+        return
+    with Session(engine) as session:
+        if project_id is not None:
+            delete_test_project_tree(session, project_id)
+        else:
+            session.execute(
+                BackfieldOrganization.__table__.delete().where(
+                    BackfieldOrganization.__table__.c.id == organization_id
+                )
+            )
+            session.commit()
 
 
 def _seed(engine: Any, *, places: int = 1) -> dict[str, Any]:
     """One organization, project, and stylebook, with unlinked saved places and two canonicals."""
     suffix = uuid4().hex[:8]
-    with Session(engine) as session:
-        organization = BackfieldOrganization(name=f"Kind {suffix}", slug=f"lock-{suffix}")
-        session.add(organization)
-        session.commit()
-        session.refresh(organization)
-        organization_id = int(organization.id)  # type: ignore[arg-type]
-        project = BackfieldProject(
-            **project_ownership_fields(session, organization_id),
-            organization_id=organization_id,
-            name=f"Kind {suffix}",
-            slug=f"lock-{suffix}",
-        )
-        session.add(project)
-        session.commit()
-        session.refresh(project)
-        project_id = int(project.id)  # type: ignore[arg-type]
-        stylebook_id = int(project.stylebook_id)  # type: ignore[arg-type]
-        place_ids: list[int] = []
-        for index in range(places):
-            place = SubstrateLocation(
-                project_id=project_id,
-                name=f"Kind place {suffix} {index}",
-                normalized_name=f"kind place {suffix} {index}",
-                location_type="place",
-                geocode_type="natural_llm_estimate",
+    organization_id: int | None = None
+    project_id: int | None = None
+    try:
+        with Session(engine) as session:
+            organization = BackfieldOrganization(name=f"Kind {suffix}", slug=f"lock-{suffix}")
+            session.add(organization)
+            session.commit()
+            session.refresh(organization)
+            organization_id = int(organization.id)  # type: ignore[arg-type]
+            project = BackfieldProject(
+                **project_ownership_fields(session, organization_id),
+                organization_id=organization_id,
+                name=f"Kind {suffix}",
+                slug=f"lock-{suffix}",
+            )
+            session.add(project)
+            session.commit()
+            session.refresh(project)
+            project_id = int(project.id)  # type: ignore[arg-type]
+            stylebook_id = int(project.stylebook_id)  # type: ignore[arg-type]
+            place_ids: list[int] = []
+            for index in range(places):
+                place = SubstrateLocation(
+                    project_id=project_id,
+                    name=f"Kind place {suffix} {index}",
+                    normalized_name=f"kind place {suffix} {index}",
+                    location_type="place",
+                    geocode_type="natural_llm_estimate",
+                    geometry_json=_TILTED,
+                )
+                session.add(place)
+                session.commit()
+                session.refresh(place)
+                place_ids.append(int(place.id))  # type: ignore[arg-type]
+            canonical = StylebookLocationCanonical(
+                stylebook_id=stylebook_id,
+                label="Kind canon",
+                slug=f"kind-canon-{suffix}",
+                location_type="neighborhood",
+                status="active",
                 geometry_json=_TILTED,
             )
-            session.add(place)
+            target = StylebookLocationCanonical(
+                stylebook_id=stylebook_id,
+                label="Kind target",
+                slug=f"kind-target-{suffix}",
+                location_type="neighborhood",
+                status="active",
+            )
+            session.add(canonical)
+            session.add(target)
             session.commit()
-            session.refresh(place)
-            place_ids.append(int(place.id))  # type: ignore[arg-type]
-        canonical = StylebookLocationCanonical(
-            stylebook_id=stylebook_id,
-            label="Kind canon",
-            slug=f"kind-canon-{suffix}",
-            location_type="neighborhood",
-            status="active",
-            geometry_json=_TILTED,
-        )
-        target = StylebookLocationCanonical(
-            stylebook_id=stylebook_id,
-            label="Kind target",
-            slug=f"kind-target-{suffix}",
-            location_type="neighborhood",
-            status="active",
-        )
-        session.add(canonical)
-        session.add(target)
-        session.commit()
-        session.refresh(canonical)
-        session.refresh(target)
-        return {
-            "organization_id": organization_id,
-            "project_id": project_id,
-            "stylebook_id": stylebook_id,
-            "place_ids": place_ids,
-            "canonical_id": str(canonical.id),
-            "target_id": str(target.id),
-        }
+            session.refresh(canonical)
+            session.refresh(target)
+            return {
+                "organization_id": organization_id,
+                "project_id": project_id,
+                "stylebook_id": stylebook_id,
+                "place_ids": place_ids,
+                "canonical_id": str(canonical.id),
+                "target_id": str(target.id),
+            }
+    except BaseException:
+        # Setup failed after a commit: remove what it committed, so the organization does not leak.
+        _discard_partial(engine, organization_id, project_id)
+        raise
 
 
 def _cleanup(engine: Any, seeded: dict[str, Any]) -> None:
@@ -406,17 +448,18 @@ def test_a_place_linked_after_the_read_does_not_deadlock_the_canonical_merge(
 
 
 @requires_postgres
-def test_a_rebind_that_updates_a_canonical_first_does_not_deadlock_a_place_first_writer(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A, rebind: the rebind must not hold a canonical while it waits for a saved place.
+def test_a_rebind_that_updates_a_canonical_first_does_not_deadlock_a_place_first_writer() -> None:
+    """A, rebind: a rebind that writes a canonical must not hold it while it waits for a place.
 
-    Schedule. The rebind updates the canonical row (its PostGIS column is missing). A hook then
-    starts a worker. The worker updates the saved place (which the rebind updates later) and
-    then waits, up to a few seconds, until the rebind has written. It then updates the
-    canonical. Without the fix the rebind holds the canonical and waits on the place, so the
-    two deadlock. With the fix the rebind locks every candidate place before its first
-    canonical update, so the worker waits for the rebind to commit and both finish.
+    Schedule. A worker updates a saved place and keeps its transaction open. The main thread
+    waits until the worker holds the place. It then runs the rebind in its own session. The
+    test requires that the rebind waits on the worker's lock and holds no transaction id, so it
+    has not written any row yet. Only then does the worker update the canonical and commit.
+    Both transactions commit, and the rebind reports two rebound rows.
+
+    If the rebind wrote the canonical before it locked the place, it would hold the canonical
+    while it waits on the place. The observation would then fail, and the worker would wait on
+    the canonical after it was released.
     """
     engine = _engine()
     seeded = _seed(engine)
@@ -444,14 +487,18 @@ def test_a_rebind_that_updates_a_canonical_first_does_not_deadlock_a_place_first
         raise
 
     outcome: dict[str, Any] = {}
-    workers: list[threading.Thread] = []
     rebind_pid: dict[str, int] = {}
-    worker_has_place = threading.Event()
+    worker_holds_place = threading.Event()
+    release_worker = threading.Event()
+    rebind_ready = threading.Event()
 
     def worker() -> None:
         try:
             with engine.connect() as connection:
                 transaction = connection.begin()
+                outcome["worker_pid"] = int(
+                    connection.execute(text("SELECT pg_backend_pid()")).scalar_one()
+                )
                 connection.execute(
                     text(
                         "/* kind_rebind_worker */ UPDATE substrate_location "
@@ -459,9 +506,10 @@ def test_a_rebind_that_updates_a_canonical_first_does_not_deadlock_a_place_first
                     ),
                     {"p": place},
                 )
-                worker_has_place.set()
-                # Wait a bounded time for the rebind to write the canonical, then write it too.
-                _holds_transaction(engine, rebind_pid["pid"], timeout=3.0)
+                worker_holds_place.set()
+                # Keep the place locked until the main thread has seen the rebind wait on it.
+                if not release_worker.wait(timeout=20):
+                    raise TimeoutError("the worker was never released")
                 connection.execute(
                     text(
                         "/* kind_rebind_worker */ UPDATE stylebook_location_canonical "
@@ -474,48 +522,70 @@ def test_a_rebind_that_updates_a_canonical_first_does_not_deadlock_a_place_first
         except Exception as exc:
             outcome["worker"] = f"{type(exc).__name__}: {exc}"
 
-    real_assign = rebind_postgis.assign_geojson_geometry_exact_kind
+    def rebind() -> None:
+        try:
+            with Session(engine) as session:
+                try:
+                    rebind_pid["pid"] = int(
+                        session.execute(text("SELECT pg_backend_pid()")).scalar_one()
+                    )
+                    rebind_ready.set()
+                    report = rebind_postgis.rebind_missing_location_postgis_geometry(
+                        session,
+                        stylebook_id=seeded["stylebook_id"],
+                        project_id=seeded["project_id"],
+                        dry_run=False,
+                    )
+                    session.commit()
+                    outcome["rebind"] = "committed"
+                    outcome["rebound"] = report.rebound_count
+                    outcome["substrate_ids"] = report.substrate_ids
+                    outcome["canonical_ids"] = report.canonical_ids
+                    outcome["skipped"] = [(s.table, s.reason) for s in report.skipped]
+                except Exception as exc:
+                    session.rollback()
+                    outcome["rebind"] = f"{type(exc).__name__}: {exc}"
+        finally:
+            rebind_ready.set()
 
-    def assign_then_start_worker(session: Any, row: Any, geojson: Any, *, kind: Any) -> Any:
-        result = real_assign(session, row, geojson, kind=kind)
-        if isinstance(row, StylebookLocationCanonical) and not workers:
-            thread = threading.Thread(target=worker)
-            workers.append(thread)
-            thread.start()
-            outcome["worker_has_place"] = worker_has_place.wait(timeout=5)
-        return result
-
-    monkeypatch.setattr(
-        rebind_postgis, "assign_geojson_geometry_exact_kind", assign_then_start_worker
-    )
+    worker_thread = threading.Thread(target=worker)
+    rebind_thread = threading.Thread(target=rebind)
     try:
-        with Session(engine) as session:
-            try:
-                rebind_pid["pid"] = int(
-                    session.execute(text("SELECT pg_backend_pid()")).scalar_one()
+        worker_thread.start()
+        outcome["worker_holds_place"] = worker_holds_place.wait(timeout=10)
+        if outcome["worker_holds_place"]:
+            rebind_thread.start()
+            rebind_ready.wait(timeout=10)
+            if "pid" in rebind_pid:
+                outcome["rebind_wait"] = _rebind_wait_state(
+                    engine,
+                    rebind_pid["pid"],
+                    int(outcome.get("worker_pid", -1)),
+                    timeout=5.0,
                 )
-                report = rebind_postgis.rebind_missing_location_postgis_geometry(
-                    session,
-                    stylebook_id=seeded["stylebook_id"],
-                    project_id=seeded["project_id"],
-                    dry_run=False,
-                )
-                session.commit()
-                outcome["rebind"] = "committed"
-                outcome["rebound"] = report.rebound_count
-                outcome["substrate_ids"] = report.substrate_ids
-                outcome["canonical_ids"] = report.canonical_ids
-                outcome["skipped"] = [(s.table, s.reason) for s in report.skipped]
-            except Exception as exc:
-                session.rollback()
-                outcome["rebind"] = f"{type(exc).__name__}: {exc}"
-        for thread in workers:
-            thread.join(timeout=20)
-        assert outcome.get("rebind") == "committed", outcome
-        assert outcome.get("worker") == "committed", outcome
-        assert outcome.get("rebound") == 2, outcome
     finally:
-        _cleanup(engine, seeded)
+        release_worker.set()
+        worker_thread.join(timeout=20)
+        if rebind_thread.ident is not None:
+            rebind_thread.join(timeout=20)
+        try:
+            with Session(engine) as session:
+                outcome["canonical_label"] = session.execute(
+                    text("SELECT label FROM stylebook_location_canonical WHERE id = :c"),
+                    {"c": canonical},
+                ).scalar_one_or_none()
+        finally:
+            _cleanup(engine, seeded)
+
+    wait_state = outcome.get("rebind_wait") or {}
+    assert outcome.get("worker_holds_place") is True, outcome
+    assert wait_state.get("wait_event_type") == "Lock", outcome
+    assert wait_state.get("blocked_by_worker") is True, outcome
+    assert wait_state.get("holds_xid") is False, outcome
+    assert outcome.get("worker") == "committed", outcome
+    assert outcome.get("rebind") == "committed", outcome
+    assert outcome.get("rebound") == 2, outcome
+    assert outcome.get("canonical_label") == "Worker label", outcome
 
 
 def _seed_stylebook_target(engine: Any) -> dict[str, Any]:
@@ -526,61 +596,74 @@ def _seed_stylebook_target(engine: Any) -> dict[str, Any]:
     the canonical.
     """
     seeded = _seed(engine)
-    suffix = uuid4().hex[:8]
-    with Session(engine) as session:
-        target = create_stylebook(
-            session,
-            organization_id=seeded["organization_id"],
-            name=f"Kind target book {suffix}",
-            is_default=False,
-        )
-        session.commit()
-        session.refresh(target)
-        target_id = int(target.id)  # type: ignore[arg-type]
-        canonical = StylebookLocationCanonical(
-            stylebook_id=target_id,
-            label="Kind library canon",
-            slug=f"kind-library-canon-{suffix}",
-            location_type="neighborhood",
-            status="active",
-            geometry_json=_TILTED,
-        )
-        session.add(canonical)
-        session.commit()
-        session.refresh(canonical)
-        seeded["target_stylebook_id"] = target_id
-        seeded["target_canonical_id"] = str(canonical.id)
+    seeded["target_stylebook_id"] = None
+    seeded["target_canonical_id"] = None
+    try:
+        suffix = uuid4().hex[:8]
+        with Session(engine) as session:
+            target = create_stylebook(
+                session,
+                organization_id=seeded["organization_id"],
+                name=f"Kind target book {suffix}",
+                is_default=False,
+            )
+            session.commit()
+            session.refresh(target)
+            target_id = int(target.id)  # type: ignore[arg-type]
+            seeded["target_stylebook_id"] = target_id
+            canonical = StylebookLocationCanonical(
+                stylebook_id=target_id,
+                label="Kind library canon",
+                slug=f"kind-library-canon-{suffix}",
+                location_type="neighborhood",
+                status="active",
+                geometry_json=_TILTED,
+            )
+            session.add(canonical)
+            session.commit()
+            session.refresh(canonical)
+            seeded["target_canonical_id"] = str(canonical.id)
+    except BaseException:
+        # Setup failed after the seed committed: remove the target and the seeded tree.
+        _cleanup_stylebook_target(engine, seeded)
+        raise
     return seeded
 
 
 def _cleanup_stylebook_target(engine: Any, seeded: dict[str, Any]) -> None:
-    """Remove the target stylebook if a failed delete left it behind, then the shared tree.
+    """Remove the target stylebook if a failed delete or seed left it behind, then the shared tree.
 
     The places of the project keep no link to the target's canonical, so the canonical can go.
     ``delete_test_project_tree`` removes only the project's own stylebook, so this runs first.
+    Each step runs only when the seed recorded its id, so a seed that failed early is safe.
     """
-    target_id = seeded["target_stylebook_id"]
-    with Session(engine) as session:
-        session.execute(
-            StylebookActivity.__table__.delete().where(
-                StylebookActivity.__table__.c.stylebook_id == target_id
+    target_id = seeded.get("target_stylebook_id")
+    if target_id is not None:
+        with Session(engine) as session:
+            session.execute(
+                StylebookActivity.__table__.delete().where(
+                    StylebookActivity.__table__.c.stylebook_id == target_id
+                )
             )
-        )
-        session.execute(
-            SubstrateLocation.__table__.update()
-            .where(
-                SubstrateLocation.__table__.c.stylebook_location_canonical_id
-                == seeded["target_canonical_id"]
+            canonical_id = seeded.get("target_canonical_id")
+            if canonical_id is not None:
+                session.execute(
+                    SubstrateLocation.__table__.update()
+                    .where(
+                        SubstrateLocation.__table__.c.stylebook_location_canonical_id
+                        == canonical_id
+                    )
+                    .values(stylebook_location_canonical_id=None)
+                )
+            session.execute(
+                StylebookLocationCanonical.__table__.delete().where(
+                    StylebookLocationCanonical.__table__.c.stylebook_id == target_id
+                )
             )
-            .values(stylebook_location_canonical_id=None)
-        )
-        session.execute(
-            StylebookLocationCanonical.__table__.delete().where(
-                StylebookLocationCanonical.__table__.c.stylebook_id == target_id
+            session.execute(
+                Stylebook.__table__.delete().where(Stylebook.__table__.c.id == target_id)
             )
-        )
-        session.execute(Stylebook.__table__.delete().where(Stylebook.__table__.c.id == target_id))
-        session.commit()
+            session.commit()
     _cleanup(engine, seeded)
 
 

@@ -499,22 +499,28 @@ def test_a_merge_sees_a_row_another_session_committed_after_this_session_loaded_
             session_b.add(row)
             session_b.commit()
 
+        incoming = _entry(
+            canonical_id=cid, geocode_type="natural_llm_estimate", geometry=_OTHER_POLYGON
+        )
+        # An incoming-only change: the stored row still has the old geocode type, and the merge
+        # must write the new one. The type is not part of the row's identity, unlike the name.
+        incoming["geocode"]["geocode_type"] = "region_llm"
         result = _upsert_location(
             session_a,
             project_id=project_id,
             bucket="points",
-            entry=_entry(
-                canonical_id=cid, geocode_type="natural_llm_estimate", geometry=_OTHER_POLYGON
-            ),
+            entry=incoming,
             run_id="run-stale",
             graph_id="graph-stale",
         )
         assert result is not None
+        assert result.location.id == location_id
         session_a.commit()
     finally:
         session_a.close()
 
     stored = _reload(engine, location_id)
+    assert stored.geocode_type == "region_llm"
     assert stored.geometry_json == _OTHER_POLYGON
     assert stored.geometry_kind == "caller_box"
 
@@ -529,7 +535,7 @@ def test_a_cache_merge_sees_a_cache_row_another_session_committed(
     engine, project_id = scratch_project
     cid = f"stale-cache-{uuid4().hex[:8]}"
     entry = _entry(canonical_id=cid, geocode_type="natural_llm_estimate", geometry=_LLM_POLYGON)
-    _upsert(engine, project_id, entry)
+    location_id = _upsert(engine, project_id, entry)
     with Session(engine) as session:
         cache_id = int(
             session.exec(
@@ -555,16 +561,22 @@ def test_a_cache_merge_sees_a_cache_row_another_session_committed(
             session_b.add(row)
             session_b.commit()
 
-        _upsert_location(
+        incoming = _entry(
+            canonical_id=cid, geocode_type="natural_llm_estimate", geometry=_OTHER_POLYGON
+        )
+        # An incoming-only change: the stored row still has the old geocode type. The merge must
+        # write the new one. The type is not part of the row's identity, unlike the name.
+        incoming["geocode"]["geocode_type"] = "region_llm"
+        result = _upsert_location(
             session_a,
             project_id=project_id,
             bucket="points",
-            entry=_entry(
-                canonical_id=cid, geocode_type="natural_llm_estimate", geometry=_OTHER_POLYGON
-            ),
+            entry=incoming,
             run_id="run-stale-cache",
             graph_id="graph-stale-cache",
         )
+        assert result is not None
+        assert result.location.id == location_id
         session_a.commit()
     finally:
         session_a.close()
@@ -574,3 +586,4 @@ def test_a_cache_merge_sees_a_cache_row_another_session_committed(
         assert stored_cache is not None
         assert stored_cache.geometry_json == _OTHER_POLYGON
         assert stored_cache.geometry_kind == "caller_box"
+        assert stored_cache.geocode_type == "region_llm"

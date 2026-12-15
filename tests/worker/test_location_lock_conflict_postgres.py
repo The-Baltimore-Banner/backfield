@@ -54,33 +54,48 @@ def _location_id() -> int:
     """Create one project and one location row with unique identifiers; return the row id."""
     suffix = uuid4().hex[:10]
     engine = create_engine(_DATABASE_URL)
-    with Session(engine) as session:
-        organization = BackfieldOrganization(name=f"Lock {suffix}", slug=f"lock-{suffix}")
-        session.add(organization)
-        session.commit()
-        session.refresh(organization)
-        organization_id = int(organization.id)  # type: ignore[arg-type]
-        project = BackfieldProject(
-            **project_ownership_fields(session, organization_id),
-            organization_id=organization_id,
-            name=f"Lock {suffix}",
-            slug=f"lock-{suffix}",
-        )
-        session.add(project)
-        session.commit()
-        session.refresh(project)
-        project_id = int(project.id)  # type: ignore[arg-type]
-        _CREATED_PROJECTS.append(project_id)
-        location = SubstrateLocation(
-            project_id=project_id,
-            name=f"Lock place {suffix}",
-            normalized_name=f"lock place {suffix}",
-            location_type="place",
-        )
-        session.add(location)
-        session.commit()
-        session.refresh(location)
-        return int(location.id)  # type: ignore[arg-type]
+    organization_id: int | None = None
+    project_id: int | None = None
+    try:
+        with Session(engine) as session:
+            organization = BackfieldOrganization(name=f"Lock {suffix}", slug=f"lock-{suffix}")
+            session.add(organization)
+            session.commit()
+            session.refresh(organization)
+            organization_id = int(organization.id)  # type: ignore[arg-type]
+            project = BackfieldProject(
+                **project_ownership_fields(session, organization_id),
+                organization_id=organization_id,
+                name=f"Lock {suffix}",
+                slug=f"lock-{suffix}",
+            )
+            session.add(project)
+            session.commit()
+            session.refresh(project)
+            project_id = int(project.id)  # type: ignore[arg-type]
+            _CREATED_PROJECTS.append(project_id)
+            location = SubstrateLocation(
+                project_id=project_id,
+                name=f"Lock place {suffix}",
+                normalized_name=f"lock place {suffix}",
+                location_type="place",
+            )
+            session.add(location)
+            session.commit()
+            session.refresh(location)
+            return int(location.id)  # type: ignore[arg-type]
+    except BaseException:
+        # The organization is committed before its project. Without a project, the fixture
+        # cannot find it, so remove it here.
+        if project_id is None and organization_id is not None:
+            with Session(engine) as session:
+                session.execute(
+                    BackfieldOrganization.__table__.delete().where(
+                        BackfieldOrganization.__table__.c.id == organization_id
+                    )
+                )
+                session.commit()
+        raise
 
 
 def _try_lock(location_id: int, statement_lock: str) -> str:
