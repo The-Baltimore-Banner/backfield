@@ -422,21 +422,26 @@ def test_a_rebind_that_updates_a_canonical_first_does_not_deadlock_a_place_first
     seeded = _seed(engine)
     place = seeded["place_ids"][0]
     canonical = seeded["canonical_id"]
-    with Session(engine) as session:
-        # A stylebook-scoped rebind only visits saved places linked into that stylebook.
-        session.execute(
-            text(
-                "UPDATE substrate_location SET geometry = NULL, "
-                "stylebook_location_canonical_id = :c, canonical_link_status = 'linked' "
-                "WHERE id = :p"
-            ),
-            {"p": place, "c": canonical},
-        )
-        session.execute(
-            text("UPDATE stylebook_location_canonical SET geometry = NULL WHERE id = :c"),
-            {"c": canonical},
-        )
-        session.commit()
+    try:
+        with Session(engine) as session:
+            # A stylebook-scoped rebind only visits saved places linked into that stylebook.
+            session.execute(
+                text(
+                    "UPDATE substrate_location SET geometry = NULL, "
+                    "stylebook_location_canonical_id = :c, canonical_link_status = 'linked' "
+                    "WHERE id = :p"
+                ),
+                {"p": place, "c": canonical},
+            )
+            session.execute(
+                text("UPDATE stylebook_location_canonical SET geometry = NULL WHERE id = :c"),
+                {"c": canonical},
+            )
+            session.commit()
+    except BaseException:
+        # Setup failed after seeding: remove the seeded organization so it does not leak.
+        _cleanup(engine, seeded)
+        raise
 
     outcome: dict[str, Any] = {}
     workers: list[threading.Thread] = []
