@@ -13,7 +13,7 @@ from datetime import UTC, datetime
 from backfield_db import StylebookLocationCanonical, SubstrateLocation
 from backfield_entities.geo.geometry_bind import (
     GeometryBindError,
-    assign_geojson_geometry,
+    assign_geojson_geometry_exact_kind,
     geojson_to_wkt,
 )
 from sqlalchemy import ColumnElement
@@ -80,6 +80,37 @@ def rebind_missing_location_postgis_geometry(
     if remaining is not None:
         canon_stmt = canon_stmt.limit(remaining)
 
+    substrate_filters: list[ColumnElement[bool]] = [
+        col(SubstrateLocation.geometry_json).is_not(None),
+        col(SubstrateLocation.geometry).is_(None),
+    ]
+    if project_id is not None:
+        substrate_filters.append(SubstrateLocation.project_id == int(project_id))
+    if stylebook_id is not None:
+        # Limit to saved places linked into the given Stylebook catalog.
+        linked_ids = select(StylebookLocationCanonical.id).where(
+            StylebookLocationCanonical.stylebook_id == int(stylebook_id)
+        )
+        substrate_filters.append(
+            col(SubstrateLocation.stylebook_location_canonical_id).in_(linked_ids)
+        )
+
+    # Freeze the saved-place candidates once. The lock and the update use this same list, so a
+    # place that becomes eligible after the lock is not updated without its lock. The next run
+    # picks it up.
+    candidate_stmt = (
+        select(col(SubstrateLocation.id))
+        .where(*substrate_filters)
+        .order_by(col(SubstrateLocation.id))
+    )
+    if not dry_run:
+        # Lock order: lock every saved place this run may update (FOR NO KEY UPDATE, ascending
+        # id) before the first canonical update. A worker takes a place lock before a canonical.
+        candidate_stmt = candidate_stmt.with_for_update(key_share=True)
+    candidate_substrate_ids = [
+        int(sid) for sid in session.exec(candidate_stmt).all() if sid is not None
+    ]
+
     for canon in session.exec(canon_stmt).all():
         inspected += 1
         cid = str(canon.id)
@@ -94,10 +125,13 @@ def rebind_missing_location_postgis_geometry(
             continue
         if not dry_run:
             try:
-                assign_geojson_geometry(
+                # A rebind restores PostGIS from GeoJSON, so the shape does not change. The
+                # canonical keeps its kind, and a rebind never relabels it.
+                assign_geojson_geometry_exact_kind(
                     session,
                     canon,
                     dict(canon.geometry_json) if isinstance(canon.geometry_json, dict) else None,
+                    kind=canon.geometry_kind,
                 )
             except GeometryBindError as exc:
                 skipped.append(
@@ -122,26 +156,18 @@ def rebind_missing_location_postgis_geometry(
                     canonical_ids=tuple(canonical_ids),
                 )
 
-    substrate_filters: list[ColumnElement[bool]] = [
-        col(SubstrateLocation.geometry_json).is_not(None),
-        col(SubstrateLocation.geometry).is_(None),
-    ]
-    if project_id is not None:
-        substrate_filters.append(SubstrateLocation.project_id == int(project_id))
-    if stylebook_id is not None:
-        # Limit to saved places linked into the given Stylebook catalog.
-        linked_ids = select(StylebookLocationCanonical.id).where(
-            StylebookLocationCanonical.stylebook_id == int(stylebook_id)
+    substrate_rows: list[SubstrateLocation] = []
+    if candidate_substrate_ids:
+        substrate_stmt = (
+            select(SubstrateLocation)
+            .where(col(SubstrateLocation.id).in_(candidate_substrate_ids))
+            .order_by(col(SubstrateLocation.id))
         )
-        substrate_filters.append(
-            col(SubstrateLocation.stylebook_location_canonical_id).in_(linked_ids)
-        )
+        if remaining is not None:
+            substrate_stmt = substrate_stmt.limit(remaining)
+        substrate_rows = list(session.exec(substrate_stmt).all())
 
-    substrate_stmt = select(SubstrateLocation).where(*substrate_filters)
-    if remaining is not None:
-        substrate_stmt = substrate_stmt.limit(remaining)
-
-    for loc in session.exec(substrate_stmt).all():
+    for loc in substrate_rows:
         inspected += 1
         if loc.id is None:
             continue
@@ -157,10 +183,12 @@ def rebind_missing_location_postgis_geometry(
             continue
         if not dry_run:
             try:
-                assign_geojson_geometry(
+                # Same rule as the canonical rebind: the shape is unchanged, so the kind stays.
+                assign_geojson_geometry_exact_kind(
                     session,
                     loc,
                     dict(loc.geometry_json) if isinstance(loc.geometry_json, dict) else None,
+                    kind=loc.geometry_kind,
                 )
             except GeometryBindError as exc:
                 skipped.append(

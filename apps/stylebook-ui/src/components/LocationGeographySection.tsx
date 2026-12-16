@@ -141,6 +141,27 @@ export interface LocationGeographySectionProps {
   onGeometrySaved: () => void | Promise<void>
 }
 
+/** Compare two coordinate arrays by value. */
+function sameCoordinates(a: unknown, b: unknown): boolean {
+  if (a === b) return true
+  if (Array.isArray(a) && Array.isArray(b)) {
+    return a.length === b.length && a.every((item, i) => sameCoordinates(item, b[i]))
+  }
+  return false
+}
+
+/**
+ * True when two GeoJSON geometries have the same type and coordinates. Other members,
+ * such as a bbox, do not change the shape.
+ */
+function sameGeometry(
+  a: Record<string, unknown> | null,
+  b: Record<string, unknown> | null,
+): boolean {
+  if (!a || !b) return a === b
+  return a.type === b.type && sameCoordinates(a.coordinates, b.coordinates)
+}
+
 export default function LocationGeographySection({
   canonicalId,
   stylebookSlug,
@@ -202,7 +223,14 @@ export default function LocationGeographySection({
   const saveGeometry = async () => {
     setGeometrySaving(true)
     try {
-      await updateCanonicalLocationGeometry(canonicalId, stylebookSlug, geometryDraft)
+      // A shape changed by hand in the editor is a caller box. An unchanged shape keeps no new label.
+      const drawnInEditor = !sameGeometry(geometryDraft, geometry)
+      await updateCanonicalLocationGeometry(
+        canonicalId,
+        stylebookSlug,
+        geometryDraft,
+        drawnInEditor ? "caller_box" : undefined,
+      )
       setGeometryEditing(false)
       setGeometryAddMode(null)
       setRectanglePreview(null)
