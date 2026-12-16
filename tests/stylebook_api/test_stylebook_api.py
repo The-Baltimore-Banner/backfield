@@ -2566,10 +2566,11 @@ def test_a_caller_box_label_on_a_triangle_is_refused(
     """Finding 2 at the endpoint: caller_box needs a rectangle, so a triangle is a 400."""
     engine = stylebook_test_engine
     triangle: dict = {"type": "Polygon", "coordinates": [[[0, 0], [2, 0], [1, 2], [0, 0]]]}
+    original: dict = {"type": "Polygon", "coordinates": [[[0, 0], [1, 0], [1, 1], [0, 1], [0, 0]]]}
     cid, admin_id = _canonical_with_kind_and_admin(
         engine,
         slug=f"triangle-{uuid4().hex[:8]}",
-        geometry={"type": "Polygon", "coordinates": [[[0, 0], [1, 0], [1, 1], [0, 1], [0, 0]]]},
+        geometry=original,
         kind=None,
     )
 
@@ -2586,6 +2587,12 @@ def test_a_caller_box_label_on_a_triangle_is_refused(
             json={"geometry_json": triangle, "geometry_kind": "caller_box"},
         )
         assert r.status_code == 400
+        # A refused request must not write: the geometry and the NULL kind are unchanged.
+        with Session(engine) as s:
+            canon = s.get(StylebookLocationCanonical, cid)
+            assert canon is not None
+            assert canon.geometry_json == original
+            assert canon.geometry_kind is None
     finally:
         app.dependency_overrides.pop(get_auth_dep, None)
 
@@ -4423,3 +4430,37 @@ def test_stylebook_connection_update_keeps_newer_currentness_assertion(
     assert updated.status_code == 200
     assert updated.json()["currentness"] == "current"
     assert updated.json()["currentness_as_of"].startswith("2031-01-01")
+
+
+def test_an_unchanged_rectangle_keeps_a_null_kind_even_with_a_label(
+    client: TestClient, stylebook_test_engine: Engine
+) -> None:
+    """Saving the same shape must not label a legacy row. Only the backfill labels it."""
+    engine = stylebook_test_engine
+    rectangle: dict = {"type": "Polygon", "coordinates": [[[0, 0], [1, 0], [1, 1], [0, 1], [0, 0]]]}
+    cid, admin_id = _canonical_with_kind_and_admin(
+        engine,
+        slug=f"unchanged-null-{uuid4().hex[:8]}",
+        geometry=rectangle,
+        kind=None,
+    )
+
+    def _admin_auth() -> dict[str, Any]:
+        with Session(engine) as s:
+            u = s.get(BackfieldUser, admin_id)
+            assert u is not None
+            return _session_auth_for_user(u, org_id=1, org_role="org_admin")
+
+    app.dependency_overrides[get_auth_dep] = _admin_auth
+    try:
+        r = client.patch(
+            f"/v1/stylebooks/default/canonical-locations/{cid}/geometry",
+            json={"geometry_json": rectangle, "geometry_kind": "caller_box"},
+        )
+        assert r.status_code == 200, r.text
+        with Session(engine) as s:
+            canon = s.get(StylebookLocationCanonical, cid)
+            assert canon is not None
+            assert canon.geometry_kind is None
+    finally:
+        app.dependency_overrides.pop(get_auth_dep, None)

@@ -33,9 +33,15 @@ from backfield_entities.entities.location import merge as merge_module
 from backfield_entities.entities.location import persist as persist_module
 from backfield_entities.geo import rebind_postgis
 from sqlalchemy import text
-from sqlmodel import Session, create_engine
+from sqlalchemy.exc import OperationalError
+from sqlmodel import Session
 
-from tests.project_helpers import delete_test_project_tree, project_ownership_fields
+from tests.project_helpers import (
+    delete_test_project_tree,
+    dispose_test_engines,  # noqa: F401 (autouse fixture)
+    make_test_engine,
+    project_ownership_fields,
+)
 
 _DATABASE_URL = os.getenv("BACKFIELD_DATABASE_URL_DIRECT", "")
 
@@ -51,7 +57,7 @@ _TILTED = {
 
 
 def _engine() -> Any:
-    return create_engine(_DATABASE_URL, connect_args={"options": "-c lock_timeout=10s"})
+    return make_test_engine(_DATABASE_URL, connect_args={"options": "-c lock_timeout=10s"})
 
 
 def _blocked_by(engine: Any, pid: int, timeout: float = 10.0) -> bool:
@@ -69,20 +75,37 @@ def _blocked_by(engine: Any, pid: int, timeout: float = 10.0) -> bool:
     return False
 
 
+def _row_lock_state(engine: Any, canonical_id: str) -> str:
+    """'locked' when another transaction holds the canonical row, else 'free'. Never waits."""
+    with engine.connect() as connection:
+        transaction = connection.begin()
+        try:
+            connection.execute(
+                text("SELECT id FROM stylebook_location_canonical WHERE id = :c FOR UPDATE NOWAIT"),
+                {"c": canonical_id},
+            )
+            return "free"
+        except OperationalError as exc:
+            sqlstate = getattr(exc.orig, "sqlstate", None) or getattr(exc.orig, "pgcode", None)
+            if sqlstate == "55P03":
+                return "locked"
+            raise
+        finally:
+            transaction.rollback()
+
+
 def _rebind_wait_state(
     engine: Any, rebind_pid: int, worker_pid: int, timeout: float
 ) -> dict[str, Any]:
     """Poll the rebind session until it waits on a lock that the worker holds.
 
-    Returns the last state seen. ``holds_xid`` is True when the rebind already holds a
-    transaction id, which means it has written a row before it waited.
+    Returns the last state seen. The caller then probes the canonical row directly, because a
+    transaction id does not by itself show that the rebind wrote anything.
     """
     statement = text(
         "SELECT a.wait_event_type, a.wait_event, "
         "COALESCE(CAST(:worker AS integer) = ANY(pg_blocking_pids(a.pid)), false) "
-        "AS blocked_by_worker, "
-        "EXISTS (SELECT 1 FROM pg_locks l WHERE l.pid = a.pid "
-        "AND l.locktype = 'transactionid' AND l.granted) AS holds_xid "
+        "AS blocked_by_worker "
         "FROM pg_stat_activity a WHERE a.pid = :rebind"
     )
     state: dict[str, Any] = {}
@@ -102,20 +125,27 @@ def _rebind_wait_state(
     return state
 
 
-def _discard_partial(engine: Any, organization_id: int | None, project_id: int | None) -> None:
-    """Remove whatever a failed seed committed: the project tree, or else the organization."""
+def _discard_partial(
+    engine: Any, organization_id: int | None, project_id: int | None, *, project_committed: bool
+) -> None:
+    """Remove whatever a failed seed committed.
+
+    The project tree goes only when the project committed; a recorded id alone is not proof.
+    The organization is removed on every path, after the tree, since it was committed earlier.
+    """
+    if project_committed and project_id is not None:
+        with Session(engine) as session:
+            delete_test_project_tree(session, project_id)
+            session.commit()
     if organization_id is None:
         return
     with Session(engine) as session:
-        if project_id is not None:
-            delete_test_project_tree(session, project_id)
-        else:
-            session.execute(
-                BackfieldOrganization.__table__.delete().where(
-                    BackfieldOrganization.__table__.c.id == organization_id
-                )
+        session.execute(
+            BackfieldOrganization.__table__.delete().where(
+                BackfieldOrganization.__table__.c.id == organization_id
             )
-            session.commit()
+        )
+        session.commit()
 
 
 def _seed(engine: Any, *, places: int = 1) -> dict[str, Any]:
@@ -123,13 +153,15 @@ def _seed(engine: Any, *, places: int = 1) -> dict[str, Any]:
     suffix = uuid4().hex[:8]
     organization_id: int | None = None
     project_id: int | None = None
+    project_committed = False
     try:
         with Session(engine) as session:
             organization = BackfieldOrganization(name=f"Kind {suffix}", slug=f"lock-{suffix}")
             session.add(organization)
+            session.flush()
+            organization_id = int(organization.id)  # type: ignore[arg-type]
             session.commit()
             session.refresh(organization)
-            organization_id = int(organization.id)  # type: ignore[arg-type]
             project = BackfieldProject(
                 **project_ownership_fields(session, organization_id),
                 organization_id=organization_id,
@@ -137,10 +169,12 @@ def _seed(engine: Any, *, places: int = 1) -> dict[str, Any]:
                 slug=f"lock-{suffix}",
             )
             session.add(project)
-            session.commit()
-            session.refresh(project)
+            session.flush()
             project_id = int(project.id)  # type: ignore[arg-type]
             stylebook_id = int(project.stylebook_id)  # type: ignore[arg-type]
+            session.commit()
+            project_committed = True
+            session.refresh(project)
             place_ids: list[int] = []
             for index in range(places):
                 place = SubstrateLocation(
@@ -185,7 +219,7 @@ def _seed(engine: Any, *, places: int = 1) -> dict[str, Any]:
             }
     except BaseException:
         # Setup failed after a commit: remove what it committed, so the organization does not leak.
-        _discard_partial(engine, organization_id, project_id)
+        _discard_partial(engine, organization_id, project_id, project_committed=project_committed)
         raise
 
 
@@ -219,6 +253,11 @@ def _start_worker(
         try:
             with engine.connect() as connection:
                 transaction = connection.begin()
+                # Make the delete the session that detects a deadlock. The delete keeps the
+                # default 1s deadlock_timeout, so its check runs first and it is the victim.
+                # Setting deadlock_timeout needs a superuser role; CI and the dev URL use postgres.
+                # The pin is reliable only when the cycle forms before the delete's first check.
+                connection.execute(text("SET LOCAL deadlock_timeout = '30s'"))
                 pid = int(connection.execute(text("SELECT pg_backend_pid()")).scalar_one())
                 outcome["worker_pid"] = pid
                 connection.execute(
@@ -563,6 +602,9 @@ def test_a_rebind_that_updates_a_canonical_first_does_not_deadlock_a_place_first
                     int(outcome.get("worker_pid", -1)),
                     timeout=5.0,
                 )
+                # While the rebind waits on the place, the canonical must still be free. A
+                # canonical-first rebind would already hold its row lock here.
+                outcome["canonical_while_blocked"] = _row_lock_state(engine, canonical)
     finally:
         release_worker.set()
         worker_thread.join(timeout=20)
@@ -581,7 +623,7 @@ def test_a_rebind_that_updates_a_canonical_first_does_not_deadlock_a_place_first
     assert outcome.get("worker_holds_place") is True, outcome
     assert wait_state.get("wait_event_type") == "Lock", outcome
     assert wait_state.get("blocked_by_worker") is True, outcome
-    assert wait_state.get("holds_xid") is False, outcome
+    assert outcome.get("canonical_while_blocked") == "free", outcome
     assert outcome.get("worker") == "committed", outcome
     assert outcome.get("rebind") == "committed", outcome
     assert outcome.get("rebound") == 2, outcome
@@ -607,10 +649,11 @@ def _seed_stylebook_target(engine: Any) -> dict[str, Any]:
                 name=f"Kind target book {suffix}",
                 is_default=False,
             )
-            session.commit()
-            session.refresh(target)
+            session.flush()
             target_id = int(target.id)  # type: ignore[arg-type]
             seeded["target_stylebook_id"] = target_id
+            session.commit()
+            session.refresh(target)
             canonical = StylebookLocationCanonical(
                 stylebook_id=target_id,
                 label="Kind library canon",
@@ -620,9 +663,10 @@ def _seed_stylebook_target(engine: Any) -> dict[str, Any]:
                 geometry_json=_TILTED,
             )
             session.add(canonical)
+            session.flush()
+            seeded["target_canonical_id"] = str(canonical.id)
             session.commit()
             session.refresh(canonical)
-            seeded["target_canonical_id"] = str(canonical.id)
     except BaseException:
         # Setup failed after the seed committed: remove the target and the seeded tree.
         _cleanup_stylebook_target(engine, seeded)
@@ -792,5 +836,8 @@ def test_a_place_linked_after_the_place_lock_does_not_deadlock_the_stylebook_del
     retries the whole transaction, so the delete and the link both commit with no deadlock error.
     """
     outcome, _ = _run_library_delete_race(monkeypatch, place_lock_active=True, link_after_lock=True)
+    assert outcome.get("worker_waited") is True, outcome
     assert outcome.get("delete") == "committed", outcome
     assert outcome.get("worker") == "committed", outcome
+    # The first attempt is two place-lock calls. More means the delete attempted again.
+    assert outcome.get("lock_calls", 0) > 2, outcome

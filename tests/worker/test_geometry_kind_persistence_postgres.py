@@ -17,10 +17,15 @@ import pytest
 from backfield_db import BackfieldOrganization, BackfieldProject, SubstrateLocation
 from backfield_entities.entities.location.geometry_apply import mark_geometry_editorial_override
 from backfield_entities.geo.geometry_bind import assign_geojson_geometry
-from sqlmodel import Session, create_engine, select
+from sqlmodel import Session, select, text
 from worker.substrate.entities.location.upsert import _upsert_location
 
-from tests.project_helpers import delete_test_project_tree, project_ownership_fields
+from tests.project_helpers import (
+    delete_test_project_tree,
+    dispose_test_engines,  # noqa: F401 (autouse fixture)
+    make_test_engine,
+    project_ownership_fields,
+)
 
 _DATABASE_URL = os.getenv("BACKFIELD_DATABASE_URL_DIRECT", "")
 
@@ -45,28 +50,46 @@ _POINT = {"type": "Point", "coordinates": [-76.59, 39.28]}
 
 
 def _project(session: Session) -> int:
+    """One organization and one project. Any failure removes what already committed."""
     suffix = uuid4().hex[:8]
-    organization = BackfieldOrganization(name=f"Persist {suffix}", slug=f"persist-{suffix}")
-    session.add(organization)
-    session.commit()
-    session.refresh(organization)
-    organization_id = int(organization.id)  # type: ignore[arg-type]
-    project = BackfieldProject(
-        **project_ownership_fields(session, organization_id),
-        organization_id=organization_id,
-        name=f"Persist {suffix}",
-        slug=f"persist-{suffix}",
-    )
-    session.add(project)
-    session.commit()
-    session.refresh(project)
-    return int(project.id)  # type: ignore[arg-type]
+    organization_id: int | None = None
+    project_id: int | None = None
+    try:
+        organization = BackfieldOrganization(name=f"Persist {suffix}", slug=f"persist-{suffix}")
+        session.add(organization)
+        session.flush()
+        organization_id = int(organization.id)  # type: ignore[arg-type]
+        session.commit()
+        project = BackfieldProject(
+            **project_ownership_fields(session, organization_id),
+            organization_id=organization_id,
+            name=f"Persist {suffix}",
+            slug=f"persist-{suffix}",
+        )
+        session.add(project)
+        session.flush()
+        project_id = int(project.id)  # type: ignore[arg-type]
+        session.commit()
+        return project_id
+    except BaseException:
+        session.rollback()
+        if project_id is not None:
+            delete_test_project_tree(session, project_id)
+            session.commit()
+        if organization_id is not None:
+            session.execute(
+                BackfieldOrganization.__table__.delete().where(
+                    BackfieldOrganization.__table__.c.id == organization_id
+                )
+            )
+            session.commit()
+        raise
 
 
 @pytest.fixture
 def scratch_project() -> Any:
     """A project for one test. Its organization and every row under it are deleted afterward."""
-    engine = create_engine(_DATABASE_URL)
+    engine = make_test_engine(_DATABASE_URL)
     with Session(engine) as session:
         project_id = _project(session)
     yield engine, project_id
@@ -587,3 +610,40 @@ def test_a_cache_merge_sees_a_cache_row_another_session_committed(
         assert stored_cache.geometry_json == _OTHER_POLYGON
         assert stored_cache.geometry_kind == "caller_box"
         assert stored_cache.geocode_type == "region_llm"
+
+
+@requires_postgres
+def test_an_identical_polygon_keeps_a_null_kind_on_an_unlabeled_legacy_place(
+    scratch_project: Any,
+) -> None:
+    """Only the backfill labels a legacy row. A repeat upsert of the same shape must not."""
+    engine, project_id = scratch_project
+    cid = f"legacy-null-{uuid4().hex[:8]}"
+    location_id = _upsert(
+        engine,
+        project_id,
+        _entry(canonical_id=cid, geocode_type="natural_llm_estimate", geometry=_LLM_POLYGON),
+    )
+    # Simulate a legacy row: the shape is stored but the kind was never backfilled.
+    with Session(engine) as session:
+        session.execute(
+            text("UPDATE substrate_location SET geometry_kind = NULL WHERE id = :i"),
+            {"i": location_id},
+        )
+        session.commit()
+    assert _reload(engine, location_id).geometry_kind is None
+
+    same = _upsert(
+        engine,
+        project_id,
+        _entry(
+            canonical_id=cid,
+            geocode_type="nominatim_natural",
+            geometry=_LLM_POLYGON,
+            label="boundary",
+        ),
+    )
+    assert same == location_id
+    row = _reload(engine, same)
+    assert row.geometry_json == _LLM_POLYGON
+    assert row.geometry_kind is None

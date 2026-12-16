@@ -27,9 +27,14 @@ from backfield_entities.geo.geometry_kind_backfill import (
     backfill_geometry_kind,
 )
 from sqlalchemy import Text, cast, text
-from sqlmodel import Session, create_engine, select
+from sqlmodel import Session, select
 
-from tests.project_helpers import delete_test_project_tree, project_ownership_fields
+from tests.project_helpers import (
+    delete_test_project_tree,
+    dispose_test_engines,  # noqa: F401 (autouse fixture)
+    make_test_engine,
+    project_ownership_fields,
+)
 
 _DATABASE_URL = os.getenv("BACKFIELD_DATABASE_URL_DIRECT", "")
 
@@ -53,11 +58,12 @@ _POINT = {"type": "Point", "coordinates": [-76.6, 39.3]}
 def _project(session: Session, suffix: str) -> tuple[int, int]:
     organization = BackfieldOrganization(name=f"Kind {suffix}", slug=f"kind-{suffix}")
     session.add(organization)
+    session.flush()
+    organization_id = int(organization.id)  # type: ignore[arg-type]
+    # Register before the commit, so a failure in the commit or refresh still gets it removed.
+    _CREATED_ORGS.append(organization_id)
     session.commit()
     session.refresh(organization)
-    organization_id = int(organization.id)  # type: ignore[arg-type]
-    # Register the organization now. If the project below fails, the fixture still removes it.
-    _CREATED_ORGS.append(organization_id)
     project = BackfieldProject(
         **project_ownership_fields(session, organization_id),
         organization_id=organization_id,
@@ -65,10 +71,12 @@ def _project(session: Session, suffix: str) -> tuple[int, int]:
         slug=f"kind-{suffix}",
     )
     session.add(project)
-    session.commit()
-    session.refresh(project)
+    session.flush()
+    # Register before the commit and refresh, so a failure after the commit is still cleaned up.
     result = (int(project.id), int(project.stylebook_id))  # type: ignore[arg-type]
     _CREATED.append(result)
+    session.commit()
+    session.refresh(project)
     return result
 
 
@@ -142,7 +150,7 @@ def _delete_created_rows() -> Any:
     yield
     if not _CREATED and not _CREATED_ORGS:
         return
-    engine = create_engine(_DATABASE_URL)
+    engine = make_test_engine(_DATABASE_URL)
     with Session(engine) as session:
         for project_id, _stylebook_id in _CREATED:
             delete_test_project_tree(session, project_id)
@@ -168,7 +176,7 @@ def _kind(engine: Any, model: Any, row_id: Any) -> str | None:
 
 @requires_postgres
 def test_backfill_labels_each_row_and_a_second_run_changes_nothing() -> None:
-    engine = create_engine(_DATABASE_URL)
+    engine = make_test_engine(_DATABASE_URL)
     with Session(engine) as session:
         project_id, stylebook_id = _project(session, uuid4().hex[:8])
         loc_llm = _location(session, project_id, "Llm Park", _TILTED, "natural_llm_estimate")
@@ -203,7 +211,7 @@ def test_backfill_labels_each_row_and_a_second_run_changes_nothing() -> None:
 @requires_postgres
 def test_canonical_with_an_imported_boundary_is_not_labeled_from_an_llm_primary() -> None:
     """F4: the canonical's own shape decides. Its LLM primary does not."""
-    engine = create_engine(_DATABASE_URL)
+    engine = make_test_engine(_DATABASE_URL)
     with Session(engine) as session:
         project_id, stylebook_id = _project(session, uuid4().hex[:8])
         primary = _location(session, project_id, "Llm Primary", _TILTED, "natural_llm_estimate")
@@ -220,7 +228,7 @@ def test_canonical_with_an_imported_boundary_is_not_labeled_from_an_llm_primary(
 @requires_postgres
 def test_stale_point_type_does_not_hide_a_polygon() -> None:
     """F5: a geometry_type that says Point must not stop a polygon from being labeled."""
-    engine = create_engine(_DATABASE_URL)
+    engine = make_test_engine(_DATABASE_URL)
     with Session(engine) as session:
         project_id, _ = _project(session, uuid4().hex[:8])
         stale = _location(session, project_id, "Stale Type", _TILTED, "nominatim")
@@ -239,7 +247,7 @@ def test_stale_point_type_does_not_hide_a_polygon() -> None:
 @requires_postgres
 def test_json_null_geometry_stays_unlabeled_and_is_counted_as_no_kind() -> None:
     """F5: a JSON null is no geometry. It keeps NULL and is reported, not labeled."""
-    engine = create_engine(_DATABASE_URL)
+    engine = make_test_engine(_DATABASE_URL)
     with Session(engine) as session:
         project_id, _ = _project(session, uuid4().hex[:8])
         empty = _location(session, project_id, "Empty", _TILTED, "nominatim")
@@ -270,7 +278,7 @@ def test_json_null_geometry_stays_unlabeled_and_is_counted_as_no_kind() -> None:
 @requires_postgres
 def test_a_rerun_does_not_overwrite_an_existing_label() -> None:
     """F5 decision: a label that is already set is never changed by a rerun."""
-    engine = create_engine(_DATABASE_URL)
+    engine = make_test_engine(_DATABASE_URL)
     with Session(engine) as session:
         project_id, _ = _project(session, uuid4().hex[:8])
         labeled = _location(session, project_id, "Labeled", _TILTED, "nominatim")
@@ -291,7 +299,7 @@ def test_guarded_update_loses_to_a_concurrent_label() -> None:
     """F6: the backfill must not overwrite a label a writer set after it read the row."""
     from backfield_entities.geo.geometry_kind_backfill import _guarded_update
 
-    engine = create_engine(_DATABASE_URL)
+    engine = make_test_engine(_DATABASE_URL)
     with Session(engine) as session:
         project_id, _ = _project(session, uuid4().hex[:8])
         target = _location(session, project_id, "Raced", _TILTED, "nominatim")
@@ -322,7 +330,7 @@ def test_guarded_update_loses_to_a_concurrent_label() -> None:
 @requires_postgres
 def test_a_project_only_run_leaves_other_stylebooks_and_orphan_canonicals_unlabeled() -> None:
     """A project-only run touches only canonicals whose primary place is in that project."""
-    engine = create_engine(_DATABASE_URL)
+    engine = make_test_engine(_DATABASE_URL)
     with Session(engine) as session:
         project_id, stylebook_id = _project(session, uuid4().hex[:8])
         in_project = _location(session, project_id, "In Project", _TILTED, "nominatim")
@@ -344,7 +352,7 @@ def test_a_project_only_run_leaves_other_stylebooks_and_orphan_canonicals_unlabe
 def test_a_sql_null_geometry_json_is_counted_as_no_kind_and_stays_unlabeled() -> None:
     from sqlalchemy import null
 
-    engine = create_engine(_DATABASE_URL)
+    engine = make_test_engine(_DATABASE_URL)
     with Session(engine) as session:
         project_id, _ = _project(session, uuid4().hex[:8])
         target = _location(session, project_id, "Sql Null", _TILTED, "nominatim")
@@ -366,7 +374,7 @@ def test_pagination_labels_every_row_across_small_batches(monkeypatch: pytest.Mo
     from backfield_entities.geo import geometry_kind_backfill as backfill_module
 
     monkeypatch.setattr(backfill_module, "BACKFILL_BATCH_SIZE", 2)
-    engine = create_engine(_DATABASE_URL)
+    engine = make_test_engine(_DATABASE_URL)
     with Session(engine) as session:
         project_id, _ = _project(session, uuid4().hex[:8])
         ids = [_location(session, project_id, f"Batch {n}", _TILTED, "nominatim") for n in range(5)]
@@ -382,7 +390,7 @@ def test_guarded_update_loses_to_a_concurrent_geometry_change() -> None:
     from backfield_entities.geo.geometry_kind_backfill import _guarded_update
     from sqlalchemy import Text, cast
 
-    engine = create_engine(_DATABASE_URL)
+    engine = make_test_engine(_DATABASE_URL)
     with Session(engine) as session:
         project_id, _ = _project(session, uuid4().hex[:8])
         target = _location(session, project_id, "Geometry Race", _TILTED, "nominatim")
@@ -415,7 +423,7 @@ def test_guarded_update_loses_to_a_concurrent_geometry_change() -> None:
 @requires_postgres
 def test_a_stylebook_only_run_leaves_other_stylebooks_saved_places_and_cache_unlabeled() -> None:
     """Finding 1: a stylebook scope reaches only that stylebook's projects and canonicals."""
-    engine = create_engine(_DATABASE_URL)
+    engine = make_test_engine(_DATABASE_URL)
     with Session(engine) as session:
         project_a, stylebook_a = _project(session, uuid4().hex[:8])
         project_b, stylebook_b = _project(session, uuid4().hex[:8])
@@ -465,7 +473,7 @@ def test_a_primary_change_between_read_and_update_blocks_the_copied_label(mutate
     the read must stop the update, so a stale kind is never copied."""
     from backfield_entities.geo.geometry_kind_backfill import _canonical_guard, _guarded_update
 
-    engine = create_engine(_DATABASE_URL)
+    engine = make_test_engine(_DATABASE_URL)
     with Session(engine) as session:
         project_id, stylebook_id = _project(session, uuid4().hex[:8])
         primary = _location(session, project_id, "Race Primary", _TILTED, "natural_llm_estimate")
@@ -499,7 +507,7 @@ def test_the_primary_guard_allows_an_update_when_the_primary_is_unchanged() -> N
     """The guard must not block a legitimate update."""
     from backfield_entities.geo.geometry_kind_backfill import _canonical_guard, _guarded_update
 
-    engine = create_engine(_DATABASE_URL)
+    engine = make_test_engine(_DATABASE_URL)
     with Session(engine) as session:
         project_id, stylebook_id = _project(session, uuid4().hex[:8])
         primary = _location(session, project_id, "Steady Primary", _TILTED, "natural_llm_estimate")
@@ -521,36 +529,41 @@ def test_the_primary_guard_allows_an_update_when_the_primary_is_unchanged() -> N
 
 
 @requires_postgres
-def test_a_saved_place_geocoder_change_between_read_and_update_blocks_the_label() -> None:
-    """The saved place's own geocoder is a label input too. A change after the read blocks it."""
-    from backfield_entities.geo.geometry_kind_backfill import _guarded_update
-    from sqlalchemy import Text, cast
+def test_a_saved_place_geocoder_change_between_read_and_update_blocks_the_label(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The production backfill guards a saved place on its geocoder it read.
 
-    engine = create_engine(_DATABASE_URL)
-    table = SubstrateLocation.__table__
+    The hook changes the place's geocoder in another session after the backfill reads the row
+    and before it writes the label. The production guard must then refuse the label. The test
+    does not supply the guard itself, so removing the guard from the backfill fails it.
+    """
+    from backfield_entities.geo import geometry_kind_backfill as backfill_module
+
+    engine = make_test_engine(_DATABASE_URL)
     with Session(engine) as session:
         project_id, _ = _project(session, uuid4().hex[:8])
         target = _location(session, project_id, "Geocoder Race", _TILTED, "natural_llm_estimate")
-        text = session.execute(
-            select(cast(table.c.geometry_json, Text)).where(table.c.id == target)
-        ).scalar_one()
+
+    real_resolve = backfill_module.resolve_stored_kind
+    changed: list[bool] = []
+
+    def change_geocoder_after_the_read(geocode_type: Any, geometry: Any) -> Any:
+        if not changed:
+            changed.append(True)
+            with Session(engine) as other:
+                row = other.get(SubstrateLocation, target)
+                assert row is not None
+                row.geocode_type = "nominatim"
+                other.add(row)
+                other.commit()
+        return real_resolve(geocode_type, geometry)
+
+    monkeypatch.setattr(backfill_module, "resolve_stored_kind", change_geocoder_after_the_read)
     with Session(engine) as session:
-        row = session.get(SubstrateLocation, target)
-        assert row is not None
-        row.geocode_type = "nominatim"
-        session.add(row)
-        session.commit()
-    with Session(engine) as session:
-        rowcount = _guarded_update(
-            session,
-            table,
-            target,
-            text,
-            "llm_box",
-            table.c.geocode_type.is_not_distinct_from("natural_llm_estimate"),
-        )
-        session.commit()
-    assert rowcount == 0
+        backfill_geometry_kind(session, BackfillScope(project_id=project_id))
+
+    assert changed == [True], "the hook never ran, so no change happened between read and write"
     assert _kind(engine, SubstrateLocation, target) is None
 
 
@@ -573,7 +586,7 @@ def test_a_canonical_with_a_bbox_added_to_its_llm_primary_copies_llm_box() -> No
     Before the fix the whole geometry dict was compared, the bbox made the shapes differ, and
     the canonical was labeled viewport_box from its rectangle.
     """
-    engine = create_engine(_DATABASE_URL)
+    engine = make_test_engine(_DATABASE_URL)
     with Session(engine) as session:
         project_id, stylebook_id = _project(session, uuid4().hex[:8])
         primary = _location(session, project_id, "Bbox Primary", _RECTANGLE, "natural_llm_estimate")
@@ -619,7 +632,7 @@ def test_a_primary_change_that_commits_during_the_canonical_update_is_raced(
 
     from backfield_entities.geo import geometry_kind_backfill as backfill_module
 
-    engine = create_engine(_DATABASE_URL)
+    engine = make_test_engine(_DATABASE_URL)
     with Session(engine) as session:
         project_id, stylebook_id = _project(session, uuid4().hex[:8])
         primary = _location(session, project_id, "Race Guard", _TILTED, "natural_llm_estimate")
@@ -666,9 +679,14 @@ def test_a_primary_change_that_commits_during_the_canonical_update_is_raced(
         return loaded
 
     monkeypatch.setattr(backfill_module, "_load_primaries", load_then_let_writer_change_the_primary)
-    with Session(engine) as session:
-        report = backfill_geometry_kind(session, BackfillScope(project_id=project_id))
-    writers[0].join(timeout=15)
+    try:
+        with Session(engine) as session:
+            report = backfill_geometry_kind(session, BackfillScope(project_id=project_id))
+    finally:
+        # Join on every path, so a backfill failure cannot leave writer C holding its lock.
+        for writer in writers:
+            writer.join(timeout=15)
+    assert not any(writer.is_alive() for writer in writers), "writer C did not finish"
 
     assert not errors, errors
     assert waited == [True], "the backfill never waited on writer C for the canonical row"
@@ -701,7 +719,7 @@ def test_a_place_first_writer_does_not_deadlock_the_backfill(
 
     from backfield_entities.geo import geometry_kind_backfill as backfill_module
 
-    engine = create_engine(_DATABASE_URL, connect_args={"options": "-c lock_timeout=10s"})
+    engine = make_test_engine(_DATABASE_URL, connect_args={"options": "-c lock_timeout=10s"})
     with Session(engine) as session:
         project_id, stylebook_id = _project(session, uuid4().hex[:8])
         primary = _location(session, project_id, "Deadlock Guard", _TILTED, "natural_llm_estimate")
@@ -792,7 +810,7 @@ def test_a_writer_that_locks_two_places_between_canonical_rows_does_not_deadlock
 
     from backfield_entities.geo import geometry_kind_backfill as backfill_module
 
-    engine = create_engine(_DATABASE_URL, connect_args={"options": "-c lock_timeout=10s"})
+    engine = make_test_engine(_DATABASE_URL, connect_args={"options": "-c lock_timeout=10s"})
     with Session(engine) as session:
         project_id, stylebook_id = _project(session, uuid4().hex[:8])
         place_1 = _location(session, project_id, "Span Place One", _TILTED, "natural_llm_estimate")
@@ -891,7 +909,7 @@ def test_canonical_counts_for_labeled_raced_and_skipped_rows_across_batches(
     from backfield_entities.geo import geometry_kind_backfill as backfill_module
 
     monkeypatch.setattr(backfill_module, "BACKFILL_BATCH_SIZE", 2)
-    engine = create_engine(_DATABASE_URL)
+    engine = make_test_engine(_DATABASE_URL)
     with Session(engine) as session:
         project_id, stylebook_id = _project(session, uuid4().hex[:8])
         place_ok = _location(session, project_id, "Count Ok", _TILTED, "natural_llm_estimate")

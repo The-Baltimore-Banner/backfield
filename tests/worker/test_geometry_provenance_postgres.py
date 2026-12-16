@@ -30,9 +30,15 @@ from backfield_entities.entities.location.geometry_apply import (
 )
 from backfield_entities.geo import rebind_postgis as rebind_module
 from backfield_entities.geo.rebind_postgis import rebind_missing_location_postgis_geometry
-from sqlmodel import Session, create_engine, text
+from sqlalchemy.exc import OperationalError
+from sqlmodel import Session, text
 
-from tests.project_helpers import delete_test_project_tree, project_ownership_fields
+from tests.project_helpers import (
+    delete_test_project_tree,
+    dispose_test_engines,  # noqa: F401 (autouse fixture)
+    make_test_engine,
+    project_ownership_fields,
+)
 
 _DATABASE_URL = os.getenv("BACKFIELD_DATABASE_URL_DIRECT", "")
 
@@ -67,7 +73,7 @@ pytestmark = requires_postgres
 def scratch(request: pytest.FixtureRequest) -> Iterator[tuple[Any, int, int]]:
     """Yield (engine, project_id, stylebook_id). The organization and rows are deleted afterward."""
     # lock_timeout turns an unexpected lock wait into an error, not a hang.
-    engine = create_engine(_DATABASE_URL, connect_args={"options": "-c lock_timeout=10s"})
+    engine = make_test_engine(_DATABASE_URL, connect_args={"options": "-c lock_timeout=10s"})
     suffix = uuid4().hex[:8]
     organization_id: int | None = None
     project_id: int | None = None
@@ -77,9 +83,11 @@ def scratch(request: pytest.FixtureRequest) -> Iterator[tuple[Any, int, int]]:
                 name=f"Provenance {suffix}", slug=f"provenance-{suffix}"
             )
             session.add(organization)
-            session.commit()
-            session.refresh(organization)
+            # Record each generated id after flush and before commit, so a failed commit or
+            # refresh still leaves the id that the cleanup branch needs.
+            session.flush()
             organization_id = int(organization.id)  # type: ignore[arg-type]
+            session.commit()
             project = BackfieldProject(
                 **project_ownership_fields(session, organization_id),
                 organization_id=organization_id,
@@ -87,17 +95,21 @@ def scratch(request: pytest.FixtureRequest) -> Iterator[tuple[Any, int, int]]:
                 slug=f"provenance-{suffix}",
             )
             session.add(project)
-            session.commit()
-            session.refresh(project)
+            session.flush()
             project_id = int(project.id)  # type: ignore[arg-type]
             stylebook_id = int(project.stylebook_id)  # type: ignore[arg-type]
+            session.commit()
     except BaseException:
         # Setup failed after a commit: remove the organization, or the project tree, so it
         # does not leak. The teardown below runs only after a successful setup.
+        # The project tree goes first; it returns at once when the project never committed.
+        # The organization is then removed by its recorded id on every path.
         with Session(engine) as session:
             if project_id is not None:
                 delete_test_project_tree(session, project_id)
-            elif organization_id is not None:
+                session.commit()
+        if organization_id is not None:
+            with Session(engine) as session:
                 session.execute(
                     BackfieldOrganization.__table__.delete().where(
                         BackfieldOrganization.__table__.c.id == organization_id
@@ -357,3 +369,82 @@ def test_f3_rebind_skips_place_that_becomes_eligible_after_lock(
         eligible = session.get(SubstrateLocation, eligible_id)
         assert eligible is not None
         assert eligible.geometry is not None
+
+
+# The rebind lock set is bounded by the limit: the excluded place is never locked.
+
+
+def _lock_state(engine: Any, location_id: int, mode: str = "FOR UPDATE NOWAIT") -> str:
+    """Return 'locked' when another transaction blocks ``mode`` on the row, else 'free'.
+
+    ``mode`` is the probe's own lock clause. Use it to test lock strength, not only presence.
+    """
+    with engine.connect() as connection:
+        transaction = connection.begin()
+        try:
+            connection.execute(
+                text(f"SELECT id FROM substrate_location WHERE id = :id {mode}"),
+                {"id": location_id},
+            )
+            return "free"
+        except OperationalError as exc:
+            # psycopg 3 exposes the SQLSTATE as ``sqlstate``; psycopg 2 as ``pgcode``.
+            sqlstate = getattr(exc.orig, "sqlstate", None) or getattr(exc.orig, "pgcode", None)
+            if sqlstate == "55P03":
+                return "locked"
+            raise
+        finally:
+            transaction.rollback()
+
+
+def test_rebind_with_limit_one_locks_only_the_place_it_updates(
+    scratch: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    engine, project_id, _stylebook_id = scratch
+    with Session(engine) as session:
+        first_id = _place(
+            session, project_id, geometry_json=_BOX_A, geometry_kind="boundary", canonical_id=None
+        )
+        second_id = _place(
+            session, project_id, geometry_json=_BOX_B, geometry_kind="boundary", canonical_id=None
+        )
+        for place_id in (first_id, second_id):
+            session.execute(
+                text("UPDATE substrate_location SET geometry = NULL WHERE id = :id"),
+                {"id": place_id},
+            )
+        session.commit()
+
+    real_geojson_to_wkt = rebind_module.geojson_to_wkt
+    states: dict[str, str] = {}
+
+    def probe_locks_while_rebind_is_open(geometry_json: Any) -> Any:
+        # Runs inside the rebind transaction, after its candidate lock is taken.
+        if "first" not in states:
+            states["first"] = _lock_state(engine, first_id)
+            states["second"] = _lock_state(engine, second_id)
+        return real_geojson_to_wkt(geometry_json)
+
+    # Strength: the rebind holds FOR NO KEY UPDATE, which lets a FOR KEY SHARE probe through. A
+    # regression to FOR UPDATE would block it, and the check below would report "locked".
+    states_key_share: dict[str, str] = {}
+    real_probe = probe_locks_while_rebind_is_open
+
+    def probe_with_key_share(geometry_json: Any) -> Any:
+        if "key_share" not in states_key_share:
+            states_key_share["key_share"] = _lock_state(engine, first_id, "FOR KEY SHARE NOWAIT")
+        return real_probe(geometry_json)
+
+    monkeypatch.setattr(rebind_module, "geojson_to_wkt", probe_with_key_share)
+    with Session(engine) as session:
+        result = rebind_missing_location_postgis_geometry(
+            session, project_id=project_id, dry_run=False, limit=1
+        )
+        # Probe again before the commit: the rebind must not have locked the excluded place
+        # at any point in its transaction, not only at the first hook call.
+        states["after_rebind"] = _lock_state(engine, second_id)
+        session.commit()
+    # The updated place is locked while the rebind is open; the excluded place stays free.
+    assert states == {"first": "locked", "second": "free", "after_rebind": "free"}, states
+    assert states_key_share == {"key_share": "free"}, states_key_share
+    assert result.substrate_ids == (first_id,), result

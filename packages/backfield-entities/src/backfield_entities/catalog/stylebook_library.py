@@ -456,9 +456,13 @@ def delete_stylebook(
             )
             return
         except Exception as exc:
-            if attempt == _DELETE_STYLEBOOK_ATTEMPTS or not is_postgres_deadlock(exc):
+            if not is_postgres_deadlock(exc):
                 raise
+            # Roll back on every deadlock, the last attempt included, so the caller's session
+            # is usable again. Only then decide whether to retry or to re-raise.
             session.rollback()
+            if attempt == _DELETE_STYLEBOOK_ATTEMPTS:
+                raise
 
 
 def _delete_stylebook_once(

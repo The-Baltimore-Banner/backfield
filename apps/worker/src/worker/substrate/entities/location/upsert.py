@@ -247,11 +247,10 @@ def _merge_location_cache_row(
     row.geometry_type = candidate.geometry_type or row.geometry_type
     previous_geometry_json = row.geometry_json
     row.geometry_json = candidate.geometry_json or row.geometry_json
-    # The kind follows the geometry. An identical shape keeps its stored kind, whatever a bbox
-    # or other member adds to the GeoJSON.
-    if candidate.geometry_json and (
-        not same_geometry_shape(candidate.geometry_json, previous_geometry_json)
-        or row.geometry_kind is None
+    # The kind follows the geometry. An identical shape keeps its stored kind, NULL included:
+    # only the backfill labels a legacy row. A bbox or other member does not change the shape.
+    if candidate.geometry_json and not same_geometry_shape(
+        candidate.geometry_json, previous_geometry_json
     ):
         row.geometry_kind = candidate.geometry_kind
     row.h3_cell = candidate.h3_cell or row.h3_cell
@@ -732,12 +731,10 @@ def _apply_substrate_location_merge(
             loc.geometry = geometry_value or loc.geometry
             loc.geometry_type = geometry_type_str or loc.geometry_type
             loc.geometry_json = geometry_json or loc.geometry_json
-            # The kind follows the geometry. An identical shape keeps its stored kind, whatever
-            # a bbox adds. A changed shape takes the incoming kind, and a point's kind is None.
-            if geometry_json and (
-                not same_geometry_shape(geometry_json, previous_geometry_json)
-                or loc.geometry_kind is None
-            ):
+            # The kind follows the geometry. An identical shape keeps its stored kind, NULL
+            # included: only the backfill labels a legacy row. A changed shape takes the
+            # incoming kind, and a point's kind is None.
+            if geometry_json and not same_geometry_shape(geometry_json, previous_geometry_json):
                 loc.geometry_kind = geometry_kind
     if geometry_json is not None and not clear_geocode_identity and not keep_editorial_geometry:
         loc.h3_cell = h3_cell

@@ -103,6 +103,10 @@ def rebind_missing_location_postgis_geometry(
         .where(*substrate_filters)
         .order_by(col(SubstrateLocation.id))
     )
+    if remaining is not None:
+        # Bound the lock set by the limit. Canonicals use the same budget, so this is an upper
+        # bound. The lowest ids are locked first, and the update below takes the same prefix.
+        candidate_stmt = candidate_stmt.limit(remaining)
     if not dry_run:
         # Lock order: lock every saved place this run may update (FOR NO KEY UPDATE, ascending
         # id) before the first canonical update. A worker takes a place lock before a canonical.
