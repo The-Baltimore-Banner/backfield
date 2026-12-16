@@ -43,6 +43,8 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import unquote
 
+import pytest
+
 _SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "export_public_openapi.py"
 _SPEC = importlib.util.spec_from_file_location("export_public_openapi", _SCRIPT)
 assert _SPEC is not None and _SPEC.loader is not None
@@ -155,6 +157,11 @@ def _is_geojson_type(document: dict[str, Any], node: Any, depth: int = 0) -> boo
     return False
 
 
+def _is_geojson_object(value: Any) -> bool:
+    """True for an object that is itself a GeoJSON geometry, such as a const or enum payload."""
+    return isinstance(value, dict) and value.get("type") in GEOJSON_TYPES
+
+
 def _scan_schema(
     document: dict[str, Any],
     node: Any,
@@ -179,6 +186,14 @@ def _scan_schema(
     skipped.
     """
     if isinstance(node, dict):
+        # An object-valued const or enum can carry a whole GeoJSON geometry. The name checks
+        # below read only properties, so check these payloads directly.
+        if _is_geojson_object(node.get("const")):
+            hits.add((occurrence, component, f"{pointer}/const"))
+        if isinstance(node.get("enum"), list):
+            for index, value in enumerate(node["enum"]):
+                if _is_geojson_object(value):
+                    hits.add((occurrence, component, f"{pointer}/enum/{index}"))
         if "patternProperties" in node:
             raise OpenAPIResolutionError(
                 f"patternProperties at {occurrence}{pointer} is not supported: the name-based "
@@ -395,6 +410,33 @@ def compare_exposures(document: dict[str, Any]) -> tuple[set[Exposure], set[Expo
     return found - KNOWN_GEOMETRY_EXPOSURES, KNOWN_GEOMETRY_EXPOSURES - found
 
 
+def _overlaps_public_prefix(path: str) -> bool:
+    """True when a mount at ``path`` could contain a route under ``PUBLIC_PREFIX``.
+
+    Conservative on purpose. The root, a first segment named ``public``, and a first segment
+    that is a path parameter such as ``{version}`` can all match ``/public/v1/...``, so each
+    counts as overlapping. A literal comparison would miss a parameterized mount.
+    """
+    segments = [segment for segment in path.split("/") if segment]
+    if not segments:
+        return True
+    first = segments[0]
+    return first == PUBLIC_PREFIX.strip("/").split("/")[0] or "{" in first
+
+
+def _route_may_serve_public(path: str) -> bool:
+    """True when a route at ``path`` could match a request under ``PUBLIC_PREFIX``.
+
+    Only a route whose first segment is a path parameter or the literal ``public`` can match
+    there. A root route ``/`` or a plain ``/v1`` route cannot, so it is not flagged.
+    """
+    segments = [segment for segment in path.split("/") if segment]
+    if not segments:
+        return False
+    first = segments[0]
+    return first == PUBLIC_PREFIX.strip("/").split("/")[0] or "{" in first
+
+
 def enumerate_public_routes(app: Any) -> list[tuple[str, str, Any]]:
     """Return (method, path, route) for every route under /public/v1 in the app.
 
@@ -404,14 +446,34 @@ def enumerate_public_routes(app: Any) -> list[tuple[str, str, Any]]:
     from fastapi.routing import APIRoute
 
     routes: list[tuple[str, str, Any]] = []
+    seen: set[tuple[str, str]] = set()
     for route in app.routes:
         path = getattr(route, "path", "")
+        if not isinstance(route, APIRoute) and _overlaps_public_prefix(path):
+            # A mounted sub-application keeps its routes out of this list, so a mount that
+            # covers /public/v1 could hide a geometry-returning route. Fail closed.
+            raise OpenAPIResolutionError(
+                f"mount at {path!r} overlaps {PUBLIC_PREFIX!r}; its routes cannot be enumerated"
+            )
         if not path.startswith(PUBLIC_PREFIX):
+            if _route_may_serve_public(path):
+                # A route whose literal path is outside /public/v1 can still answer there, for
+                # example /{version}/v1/boundaries. Its schema cannot be checked, so fail closed.
+                raise OpenAPIResolutionError(
+                    f"route {path!r} may serve {PUBLIC_PREFIX!r}; its path is not literal"
+                )
             continue
         if not isinstance(route, APIRoute):
             routes.append(("<non-APIRoute>", path, None))
             continue
-        routes.extend((method.upper(), path, route) for method in route.methods)
+        for method in route.methods:
+            key = (method.upper(), path)
+            if key in seen:
+                # FastAPI dispatches to the first registration, but the export describes the
+                # last. Two registrations of one operation can hide a geometry-returning one.
+                raise OpenAPIResolutionError(f"duplicate public registration {key!r}")
+            seen.add(key)
+            routes.append((key[0], path, route))
     return routes
 
 
@@ -1449,3 +1511,121 @@ def test_response_ref_with_sibling_content_fails_loudly() -> None:
         responses={"Boundary": boundary},
     )
     assert find_geometry_exposures(allowed) == set()
+
+
+def test_mount_that_covers_the_public_prefix_fails_closed() -> None:
+    """A sub-application mounted at /public could hold /public/v1 routes the list does not show."""
+    from fastapi import FastAPI
+
+    app = FastAPI()
+    sub = FastAPI()
+
+    @sub.get("/v1/boundaries")
+    def boundaries() -> dict[str, Any]:
+        return {"geometry_json": {}}
+
+    app.mount("/public", sub)
+    with pytest.raises(OpenAPIResolutionError, match="overlaps"):
+        enumerate_public_routes(app)
+
+
+def test_mount_outside_the_public_prefix_is_not_an_error() -> None:
+    from fastapi import FastAPI
+
+    app = FastAPI()
+    app.mount("/static", FastAPI())
+    assert enumerate_public_routes(app) == []
+
+
+def test_parameterized_mount_over_the_public_prefix_fails_closed() -> None:
+    """A mount at /public/{version} serves /public/v1/... but a literal check does not see it."""
+    from fastapi import FastAPI
+
+    app = FastAPI()
+    sub = FastAPI()
+
+    @sub.get("/boundaries")
+    def boundaries() -> dict[str, Any]:
+        return {"geometry_json": {}}
+
+    app.mount("/public/{version}", sub)
+    with pytest.raises(OpenAPIResolutionError, match="overlaps"):
+        enumerate_public_routes(app)
+
+
+def test_root_mount_fails_closed() -> None:
+    from fastapi import FastAPI
+
+    app = FastAPI()
+    app.mount("", FastAPI())
+    with pytest.raises(OpenAPIResolutionError, match="overlaps"):
+        enumerate_public_routes(app)
+
+
+def test_parameterized_api_route_over_the_public_prefix_fails_closed() -> None:
+    """A route at /{version}/v1/boundaries answers /public/v1/boundaries when version=public."""
+    from fastapi import FastAPI
+
+    app = FastAPI()
+
+    @app.get("/{version}/v1/boundaries", include_in_schema=False)
+    def boundaries(version: str) -> dict[str, Any]:
+        return {"geometry_json": {}}
+
+    with pytest.raises(OpenAPIResolutionError, match="may serve"):
+        enumerate_public_routes(app)
+
+
+def test_ordinary_root_and_v1_routes_are_not_flagged() -> None:
+    from fastapi import FastAPI
+
+    app = FastAPI()
+
+    @app.get("/")
+    def root() -> dict[str, Any]:
+        return {}
+
+    @app.get("/v1/health")
+    def health() -> dict[str, Any]:
+        return {}
+
+    assert enumerate_public_routes(app) == []
+
+
+def test_duplicate_public_registration_fails_closed() -> None:
+    """The first registration answers requests, but the export describes the last one."""
+    from fastapi import FastAPI
+
+    app = FastAPI()
+
+    @app.get("/public/v1/example")
+    def first() -> dict[str, Any]:
+        return {"geometry_json": {}}
+
+    @app.get("/public/v1/example")
+    def second() -> dict[str, Any]:
+        return {}
+
+    with pytest.raises(OpenAPIResolutionError, match="duplicate"):
+        enumerate_public_routes(app)
+
+
+def test_object_valued_const_and_enum_geometry_is_reported() -> None:
+    """Known-bad case: a GeoJSON geometry as an object const or enum entry is not a property."""
+    polygon = {"type": "Polygon", "coordinates": [[[0, 0], [1, 0], [1, 1], [0, 0]]]}
+    document = _document(
+        {
+            "/public/v1/const": {
+                "get": {"responses": {"200": _json_response({"$ref": "#/components/schemas/C"})}}
+            },
+            "/public/v1/enum": {
+                "get": {"responses": {"200": _json_response({"$ref": "#/components/schemas/E"})}}
+            },
+        },
+        {
+            "C": {"type": "object", "properties": {"shape": {"const": polygon}}},
+            "E": {"type": "object", "properties": {"shape": {"enum": [polygon]}}},
+        },
+    )
+    found = find_geometry_exposures(document)
+    assert {key[1] for key in found} == {"/public/v1/const", "/public/v1/enum"}
