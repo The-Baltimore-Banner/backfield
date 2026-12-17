@@ -166,9 +166,18 @@ directory), not from the repo root, and the override leaves the variables unset 
 The project name stays `infra`, so `backfield down`, `backfield logs`, and `make down` still work on
 the stack.
 
-The containers cannot refresh the SSO token, because the mount is read-only. When less than 15
-minutes of the token remain, a new process in a container fails to get credentials. Run
-`aws sso login` on the host again before that time. The containers read the new token at once.
+The containers cannot refresh the SSO token, because the mount is read-only. An SSO access token
+usually lasts one hour. In its last 15 minutes, a new process in a container fails to get
+credentials, and each worker task starts a new process. A host AWS command that runs in that window
+refreshes the token in `~/.aws/sso/cache`, and the containers read the new token at once. To keep
+the stack working, do one of these on the host:
+
+- Run an AWS command at least every 10 minutes, for example
+  `aws sts get-caller-identity --profile my-sso-profile > /dev/null`.
+- Run `aws sso login --profile my-sso-profile` again when the token is near its end.
+
+Do not make the mount writable. Root in the container would then write root-owned token files
+into your `~/.aws`, and your host user could no longer read them.
 
 S3 Input and S3 Output use the credential chain only when you opt in. Set
 `BACKFIELD_S3_USE_CREDENTIAL_CHAIN=1` in the root `.env`; `env_file` already forwards it to these
