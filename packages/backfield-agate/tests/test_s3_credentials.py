@@ -6,12 +6,7 @@ from datetime import UTC, datetime
 from unittest.mock import MagicMock, patch
 
 import pytest
-from agate_runtime.s3_credentials import (
-    ROLE_SESSION_NAME,
-    _credential_chain_session,
-    env_overlay,
-    s3_client_from_env,
-)
+from agate_runtime.s3_credentials import ROLE_SESSION_NAME, env_overlay, s3_client_from_env
 from botocore.exceptions import (
     NoCredentialsError,
     ProfileNotFound,
@@ -145,7 +140,7 @@ def test_chain_opt_in_without_keys_uses_credential_chain(
     session = _chain_session(credentials=_resolved_credentials())
 
     with (
-        patch(_CHAIN_SESSION, return_value=session) as chain_session,
+        patch(_CHAIN_SESSION, create=True, return_value=session) as chain_session,
         patch("agate_runtime.s3_credentials.boto3.client") as static_client,
     ):
         result = s3_client_from_env(missing_credentials_message=_MISSING)
@@ -165,7 +160,7 @@ def test_chain_not_opted_in_keeps_missing_keys_error(
     if flag:
         monkeypatch.setenv("BACKFIELD_S3_USE_CREDENTIAL_CHAIN", flag)
 
-    with patch(_CHAIN_SESSION) as chain_session:
+    with patch(_CHAIN_SESSION, create=True) as chain_session:
         with pytest.raises(ValueError) as excinfo:
             s3_client_from_env(missing_credentials_message=_MISSING)
 
@@ -184,7 +179,7 @@ def test_chain_opt_in_keeps_saved_keys_first(monkeypatch: pytest.MonkeyPatch) ->
     fake_s3 = MagicMock()
     with (
         patch("agate_runtime.s3_credentials.boto3.client", return_value=fake_s3) as client,
-        patch(_CHAIN_SESSION) as chain_session,
+        patch(_CHAIN_SESSION, create=True) as chain_session,
     ):
         result = s3_client_from_env(missing_credentials_message=_MISSING)
 
@@ -226,7 +221,7 @@ def test_chain_opt_in_keeps_role_arn_with_saved_keys(monkeypatch: pytest.MonkeyP
     with (
         patch("agate_runtime.s3_credentials.boto3.client", side_effect=client_side),
         patch("agate_runtime.s3_credentials.boto3.Session"),
-        patch(_CHAIN_SESSION) as chain_session,
+        patch(_CHAIN_SESSION, create=True) as chain_session,
     ):
         s3_client_from_env(missing_credentials_message=_MISSING)
 
@@ -255,7 +250,7 @@ def test_chain_opt_in_with_role_arn_assumes_from_chain(monkeypatch: pytest.Monke
     wrapper = MagicMock(name="assumed_role_session")
 
     with (
-        patch(_CHAIN_SESSION, return_value=chain),
+        patch(_CHAIN_SESSION, create=True, return_value=chain),
         patch("agate_runtime.s3_credentials.boto3.Session", return_value=wrapper) as cls,
         patch("agate_runtime.s3_credentials.boto3.client") as static_client,
     ):
@@ -281,7 +276,7 @@ def test_chain_opt_in_with_no_chain_credentials_raises_clear_error(
     monkeypatch.setenv("BACKFIELD_S3_USE_CREDENTIAL_CHAIN", "1")
     session = _chain_session(credentials=None)
 
-    with patch(_CHAIN_SESSION, return_value=session):
+    with patch(_CHAIN_SESSION, create=True, return_value=session):
         with pytest.raises(ValueError) as excinfo:
             s3_client_from_env(missing_credentials_message="keys required for S3Input")
 
@@ -305,7 +300,7 @@ def test_chain_opt_in_turns_credential_load_errors_into_value_errors(
     credentials.get_frozen_credentials.side_effect = error
     session = _chain_session(credentials=credentials)
 
-    with patch(_CHAIN_SESSION, return_value=session):
+    with patch(_CHAIN_SESSION, create=True, return_value=session):
         with pytest.raises(ValueError, match="could not load credentials") as excinfo:
             s3_client_from_env(missing_credentials_message=_MISSING)
 
@@ -321,7 +316,7 @@ def test_chain_opt_in_with_partial_keys_keeps_missing_keys_error(
     monkeypatch.setenv("BACKFIELD_S3_USE_CREDENTIAL_CHAIN", "1")
     monkeypatch.setenv(present, "only-half")
 
-    with patch(_CHAIN_SESSION) as chain_session:
+    with patch(_CHAIN_SESSION, create=True) as chain_session:
         with pytest.raises(ValueError) as excinfo:
             s3_client_from_env(missing_credentials_message=_MISSING)
 
@@ -335,7 +330,7 @@ def test_chain_opt_in_with_unknown_profile_raises_clear_error(
     _clear_s3_env(monkeypatch)
     monkeypatch.setenv("BACKFIELD_S3_USE_CREDENTIAL_CHAIN", "1")
 
-    with patch(_CHAIN_SESSION, side_effect=ProfileNotFound(profile="missing-profile")):
+    with patch(_CHAIN_SESSION, create=True, side_effect=ProfileNotFound(profile="missing-profile")):
         with pytest.raises(ValueError, match="could not load credentials") as excinfo:
             s3_client_from_env(missing_credentials_message=_MISSING)
 
@@ -345,6 +340,9 @@ def test_chain_opt_in_with_unknown_profile_raises_clear_error(
 
 def test_chain_session_has_no_environment_keys_step(monkeypatch: pytest.MonkeyPatch) -> None:
     """The chain path never reads AWS_ACCESS_KEY_ID: those belong to the key path or an overlay."""
+    # Local import: a private helper of the chain path.
+    from agate_runtime.s3_credentials import _credential_chain_session
+
     _clear_s3_env(monkeypatch)
     monkeypatch.setenv("AWS_ACCESS_KEY_ID", "overlay-ak")
     monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "overlay-sk")
@@ -361,7 +359,7 @@ def test_saved_secret_cannot_turn_chain_on(monkeypatch: pytest.MonkeyPatch) -> N
     """A project secret named like the opt-in is not the operator's opt-in."""
     _clear_s3_env(monkeypatch)
 
-    with patch(_CHAIN_SESSION) as chain_session:
+    with patch(_CHAIN_SESSION, create=True) as chain_session:
         with env_overlay({"BACKFIELD_S3_USE_CREDENTIAL_CHAIN": "1"}):
             with pytest.raises(ValueError) as excinfo:
                 s3_client_from_env(missing_credentials_message=_MISSING)
@@ -375,7 +373,7 @@ def test_saved_secret_cannot_turn_chain_off(monkeypatch: pytest.MonkeyPatch) -> 
     monkeypatch.setenv("BACKFIELD_S3_USE_CREDENTIAL_CHAIN", "1")
     session = _chain_session(credentials=_resolved_credentials())
 
-    with patch(_CHAIN_SESSION, return_value=session):
+    with patch(_CHAIN_SESSION, create=True, return_value=session):
         with env_overlay({"BACKFIELD_S3_USE_CREDENTIAL_CHAIN": "0"}):
             result = s3_client_from_env(missing_credentials_message=_MISSING)
 
@@ -390,7 +388,7 @@ def test_saved_secret_cannot_steer_chain(monkeypatch: pytest.MonkeyPatch, settin
     _clear_s3_env(monkeypatch)
     monkeypatch.setenv("BACKFIELD_S3_USE_CREDENTIAL_CHAIN", "1")
 
-    with patch(_CHAIN_SESSION) as chain_session:
+    with patch(_CHAIN_SESSION, create=True) as chain_session:
         with env_overlay({setting: "tenant-value"}):
             with pytest.raises(ValueError) as excinfo:
                 s3_client_from_env(missing_credentials_message=_MISSING)
@@ -409,7 +407,7 @@ def test_overlay_with_operator_value_does_not_count_as_steering(
     monkeypatch.setenv("AWS_PROFILE", "operator-profile")
     session = _chain_session(credentials=_resolved_credentials())
 
-    with patch(_CHAIN_SESSION, return_value=session):
+    with patch(_CHAIN_SESSION, create=True, return_value=session):
         with env_overlay({"AWS_PROFILE": "operator-profile"}):
             result = s3_client_from_env(missing_credentials_message=_MISSING)
 
