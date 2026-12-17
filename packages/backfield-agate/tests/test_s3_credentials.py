@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from datetime import UTC, datetime
 from unittest.mock import MagicMock, patch
 
@@ -425,3 +426,23 @@ def test_env_overlay_restores_operator_view(monkeypatch: pytest.MonkeyPatch) -> 
         assert s3_credential_chain_enabled() is False
     monkeypatch.setenv("BACKFIELD_S3_USE_CREDENTIAL_CHAIN", "1")
     assert s3_credential_chain_enabled() is True
+
+
+def test_interleaved_overlays_never_leave_the_opt_in_on(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Two overlapping requests (A in, B in, A out, B out) with a saved opt-in secret."""
+    from agate_runtime.s3_credentials import s3_credential_chain_enabled
+
+    _clear_s3_env(monkeypatch)
+    secret = {"BACKFIELD_S3_USE_CREDENTIAL_CHAIN": "1"}
+    overlay_a = env_overlay(secret)
+    overlay_b = env_overlay(secret)
+    try:
+        overlay_a.__enter__()
+        overlay_b.__enter__()
+        assert s3_credential_chain_enabled() is False
+        overlay_a.__exit__(None, None, None)
+        overlay_b.__exit__(None, None, None)
+        assert "BACKFIELD_S3_USE_CREDENTIAL_CHAIN" not in os.environ
+        assert s3_credential_chain_enabled() is False
+    finally:
+        monkeypatch.delenv("BACKFIELD_S3_USE_CREDENTIAL_CHAIN", raising=False)

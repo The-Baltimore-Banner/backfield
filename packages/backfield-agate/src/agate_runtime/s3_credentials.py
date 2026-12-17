@@ -42,16 +42,24 @@ _CHAIN_STEERING_ENV = frozenset(
     }
 )
 
+# Set by the operator only. env_overlay drops these keys from project and organization secrets.
+_OPERATOR_ONLY_ENV = frozenset({S3_USE_CREDENTIAL_CHAIN_ENV})
+
 # Process values of keys that an active env_overlay replaced: the operator's own environment.
 _values_before_overlay: dict[str, str | None] = {}
 
 
 @contextmanager
 def env_overlay(updates: dict[str, str]) -> Iterator[None]:
-    """Temporarily set process env keys from ``updates``, then restore prior values."""
+    """Temporarily set process env keys from ``updates``, then restore prior values.
+
+    Operator-only keys (the credential-chain opt-in) are never written: overlay values come from
+    project and organization secrets, and the opt-in must stay the process value.
+    """
+    updates = {k: v for k, v in updates.items() if k not in _OPERATOR_ONLY_ENV}
     keys = list(updates.keys())
     previous: dict[str, str | None] = {k: os.environ.get(k) for k in keys}
-    # Record the outermost process value, so operator-only settings can ignore the overlay.
+    # Record the outermost process value, so the chain path can see what an overlay changed.
     recorded = [k for k in keys if k not in _values_before_overlay]
     for key in recorded:
         _values_before_overlay[key] = previous[key]
@@ -73,14 +81,10 @@ def env_overlay(updates: dict[str, str]) -> Iterator[None]:
 def s3_credential_chain_enabled() -> bool:
     """True when the operator opted in to the AWS credential chain for flow S3.
 
-    Read from the process environment as it was before any env_overlay, so a project or
-    organization secret with this name can neither turn the chain on nor turn it off.
+    env_overlay never writes this key, so a project or organization secret with this name can
+    neither turn the chain on nor turn it off.
     """
-    if S3_USE_CREDENTIAL_CHAIN_ENV in _values_before_overlay:
-        value = _values_before_overlay[S3_USE_CREDENTIAL_CHAIN_ENV] or ""
-    else:
-        value = os.environ.get(S3_USE_CREDENTIAL_CHAIN_ENV) or ""
-    return value.strip().lower() in _TRUTHY
+    return _env(S3_USE_CREDENTIAL_CHAIN_ENV).lower() in _TRUTHY
 
 
 def s3_client_from_env(*, missing_credentials_message: str) -> Any:
