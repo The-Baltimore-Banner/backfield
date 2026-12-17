@@ -58,7 +58,10 @@ conflict. Person identity uses normalized name and affiliation; title is not par
 of the substrate identity fingerprint. Organization policy uses its own name and
 organization signals. Projects may use rules-only or AI-assisted canonical
 adjudication; model-assisted links must still satisfy the shared confidence
-threshold.
+threshold. Candidates come from the shared matcher (`backfield_entities.matching`),
+which each type exposes as a `*_match_shortlist` helper; a new type adds its own
+shortlist and keeps its identity rules in policy. See
+[`canonicalization.md`](../../architecture/canonicalization.md#shared-matcher).
 
 PlaceExtract and GeocodeAgent preserve one terminal row for every extracted
 location. Explicit country, subdivision, postal, and address components constrain
@@ -79,10 +82,29 @@ co-located addresses and named places as distinct extraction identities.
 Before auto-ingest commits a `LINK_EXISTING` plan, a deterministic sync gate
 (`backfield_entities.canonical.link_commit_gate`) vetoes obviously wrong pairs
 using the same high-precision mismatch helpers as Stylebook cleanup, plus
-location type/content sanity. A veto coerces the plan to `MATERIALIZE_NEW` when
-policy allows, otherwise `DEFER`, and records
-`sync_link_commit_veto` in `canonical_review_reasons_json`. Manual Stylebook UI
-accepts and links are not gated—editors remain the escape hatch.
+location type/content sanity. A structural veto (type pair, jurisdiction, district, missing or
+inactive canonical, obvious person/organization name mismatch) coerces the plan to
+`MATERIALIZE_NEW` when policy allows, otherwise `DEFER`. A location name or content veto
+(`content_unconfirmed` when the names agree but a street number or postal code is missing from
+the canonical label, `content_sanity_blocked` when the names differ) always defers, and the queue
+suggests linking to the refused canonical for an editor to confirm: string checks can block an
+automatic link but cannot prove a translation or spelling variant is a different place.
+Model adjudication splits the same way (`content_unconfirmed_coerced` and
+`content_sanity_coerced`). Vetoes record `sync_link_commit_veto` in
+`canonical_review_reasons_json`. Manual Stylebook UI accepts and links are not gated—editors
+remain the escape hatch. Name heads keep a comma before a generational suffix, so
+`Edward Hines, Jr. VA Hospital` and `Edward Hines Jr. VA Hospital` compare as one name.
+
+Ingest also re-checks rows that are already linked. A broken link (missing or inactive
+canonical) is cleared and re-planned. For a link whose substrate name and canonical label
+are the same identity, a veto is recorded as `link_gate_veto_retained` in
+`canonical_review_reasons_json` and the link is kept; clearing it would mint a replacement
+canonical and orphan the old one. A link whose names differ is treated as corrupted and
+re-planned. The re-check of a location link does not require the article's street number to
+appear on a venue canonical whose address came from the geocoder; new links still do.
+Persist functions never overwrite an existing link: `apply_canonical_persist_plan` and
+`apply_canonical_persist_plan_review_only` skip a row that another worker or an earlier entry
+already linked while the model call ran.
 
 Person mismatch helpers treat dotted initials as equal (`CJ` / `C.J.`), allow a
 small nickname map where prefix checks fail (`Tom` / `Thomas`), and rescue links
@@ -90,6 +112,39 @@ when the substrate name matches a trusted (non-`substrate_ingest`) alias on the
 target canonical. Same-given / different-family pairs (for example Adam Fantilli
 vs Adam Henrique) are vetoed before generic name-overlap rescue; generational
 suffixes and surname particles do not create false conflicts.
+
+Location mismatch helpers compare names after folding accents, apostrophes, and
+spelling variants (`Theatre` / `Theater`, `Saint` / `St.`), and rescue a link when
+the substrate name matches a trusted alias on the target canonical. Trusted
+aliases are catalog-editorial ones plus those written by a cleanup merge
+(`stylebook_cleanup_merge`, including accepted review recommendations) or by the
+retired AI review (`stylebook_cleanup_ai_review`, still trusted on existing rows); aliases written
+by `substrate_ingest` are not trusted. A trusted exact alias can satisfy the named
+place-head check during cache resolution, adjudication, and sync commit; it does
+not bypass canonical self-consistency, type, or jurisdiction checks. Routine
+ingest refreshes never downgrade a trusted alias back to `substrate_ingest`, and
+merging locations moves every source alias and the removed canonical label to the
+survivor as trusted aliases (aliases the survivor already holds are left as they were),
+and moves source metadata (a conflicting value for the same metadata type refuses the
+merge). If the survivor has no geometry, the merge also carries over the source's
+geometry and missing address/jurisdiction fields; if both have geometry, the survivor
+keeps its own unless the caller chooses the source's, and the merge result reports the
+source geometry it did not use. Connections move to the survivor before relinking, so
+pruning the source cannot close them. A location merge never depends on the recorded
+place kind: kinds are often wrong, and the person or agent reviewing the pair decides. The
+one refusal is two labels that name different kinds of political district (a judicial
+subcircuit and a congressional district), which are different jurisdictions that share a
+number. Before an alias exists,
+an exact street address or point can corroborate
+an expanded name only when its shorter named-place head is the same trailing
+three-or-more-word identity (for example, an added person's full name);
+co-located child venues and places with unrelated names remain distinct. This trust also
+applies to the "Potential mismatched places" list and
+does not change which canonicals are protected from pruning. The list additionally
+hides plain variants of the same name (words run together, or one name holding
+every meaningful word of the other for comparable place types); the sync gate
+does not use that looser rule, because `Lincoln Park` is a word subset of
+`Lincoln Park Zoo`.
 
 AI-assisted adjudication returns a strict structured payload (`decision`,
 `canonical_id`, finite numeric `confidence`, `same_identity`,
@@ -103,8 +158,11 @@ commits from prose alone.
 Exact-alias lookups used for tier-1 / exact-identity autolink ignore
 `substrate_ingest` aliases (`trusted_alias_only=True`). Editorial provenances
 such as `stylebook_ui_accept`, `stylebook_ui_link`, and `stylebook_ui_import_csv`
-still count. Person name keys strip a multi-token ``Name, Title`` suffix so
-title-glued CSV labels still exact-match bare names. Ingest aliases may still
+still count. Organization aliases explicitly approved by the two-reader
+maintenance process use `stylebook_agent_organization_maintenance` and also
+count; generated acronyms and unreviewed ingest aliases do not. Person name
+keys strip a multi-token ``Name, Title`` suffix so title-glued CSV labels still
+exact-match bare names. Ingest aliases may still
 appear in fuzzy recall for LLM adjudication; autolink-tier fuzzy scores and the
 sync commit gate must not treat machine aliases as identity evidence alone.
 Affiliation- or title-only bonuses cannot alone clear person recall.
@@ -115,12 +173,27 @@ defer. Organization acronyms generated from a long name use
 `generated_acronym` provenance and are recall-only evidence. Literal canonical
 acronym labels and editor-accepted aliases remain trusted.
 
+The `duplicate-locations` v2 finder also creates review edges when one active
+canonical's label is a trusted alias of another active canonical. This detects a
+record that was recreated after an earlier merge or reviewed link even when its
+label differs too much for ordinary duplicate-name similarity. The edge is a
+review signal, not an automatic merge: branches, campuses, rooms, child venues,
+and institution/building pairs can share addresses or historical aliases and
+still require identity adjudication.
+
 Neighborhood and other admin proper-name rows also require a compatible leading
 placename head so distinct named areas cannot share identity. Stylebook-derived
 substrate `external_id` values for fine-grained and admin location types include
 a normalized name suffix so a poisoned candidate UUID cannot collapse distinct
 places onto one substrate row. Already-linked ingest paths re-validate before
-alias refresh and clear/re-plan on mismatch.
+alias refresh; see the sync link commit gate above for when a failing link is kept or re-planned.
+
+Organization duplicate review compares active canonicals only. Its bounded
+label variants include a compact punctuation-and-spacing form for labels of at
+least eight characters, so `350 Chicago` and `350Chicago` reach review; that
+variant is candidate evidence, not an unattended merge rule. The organization
+catalog list likewise defaults to active canonicals. API callers may request
+`status=inactive` or `status=all` when auditing retained history.
 
 ## Evidence and editorial scope
 
@@ -137,10 +210,7 @@ Location catalog geography can be copied onto selected linked saved places from 
 That override stays on the saved-place row (including PostGIS and H3) so article geo-search
 follows the catalog shape. The next ingest of the same geocode finds the existing row by
 identity fingerprint and keeps the editorial geometry unless an authoritative geocode
-rejection clears it. Rows left with GeoJSON/H3 but null PostGIS (historical MultiPolygon
-bind bug) can be repaired with
-`uv run python scripts/rebind_location_postgis_geometry.py` (dry-run by default; `--apply`
-to commit). That script is intentionally not a `backfield` CLI subcommand.
+rejection clears it.
 
 Every stored geometry has a `geometry_kind` on its row: `boundary`, `viewport_box`, `llm_box`,
 `caller_box`, or `line`. A point has no kind (NULL). An LLM estimate is always `llm_box`. A
@@ -173,7 +243,7 @@ person–location, person–person, and organization–organization. Open-edge i
 is Stylebook-scoped (endpoints + nature). Merging a canonical rewires open
 connections to the survivor; deleting a canonical soft-closes open connections
 that reference it. Existing orphans can be repaired with
-`backfield repair-orphan-connections` (see
+`backfield repair orphan-connections` (see
 [`knowledge-graph.md`](../../architecture/knowledge-graph.md)).
 
 ## Creating and transferring canonicals

@@ -2,17 +2,14 @@
 
 from __future__ import annotations
 
-from collections import defaultdict
-
 from backfield_db import StylebookLocationAlias, StylebookLocationCanonical
-from sqlalchemy import or_, text
+from sqlalchemy import false, or_
 from sqlmodel import Session, col, select
 
 from backfield_entities.canonical.link_matrix import types_are_comparable
+from backfield_entities.matching.fuzzy import fuzzy_canonical_ids
 from backfield_entities.text.match_normalize import match_fold_key, normalize_match_text
 
-# Low threshold: precision is handled in :mod:`canonical_match_score`.
-_PG_SIMILARITY_THRESHOLD: float = 0.12
 _DEFAULT_TOP_K: int = 24
 
 
@@ -41,45 +38,6 @@ def _sqlite_token_conditions(normalized_query: str) -> list:
     return conds
 
 
-def _postgres_recall_chunk(
-    session: Session,
-    *,
-    stylebook_id: int,
-    query_lower: str,
-    limit: int,
-) -> list[tuple[str, float]]:
-    stmt = text(
-        """
-        SELECT slc.id,
-               MAX(similarity(sla.normalized_alias, :q)) AS best_sim
-        FROM stylebook_location_alias AS sla
-        INNER JOIN stylebook_location_canonical AS slc
-          ON sla.location_canonical_id = slc.id
-        WHERE slc.stylebook_id = :sid
-          AND sla.suppressed IS FALSE
-        GROUP BY slc.id
-        HAVING MAX(similarity(sla.normalized_alias, :q)) > :th
-        ORDER BY best_sim DESC
-        LIMIT :lim
-        """
-    )
-    rows = session.execute(
-        stmt,
-        {
-            "q": query_lower,
-            "sid": stylebook_id,
-            "th": _PG_SIMILARITY_THRESHOLD,
-            "lim": limit,
-        },
-    ).all()
-    out: list[tuple[str, float]] = []
-    for row in rows:
-        cid = str(row[0])
-        sim = float(row[1]) if row[1] is not None else 0.0
-        out.append((cid, sim))
-    return out
-
-
 def _sqlite_recall_chunk(
     session: Session,
     *,
@@ -96,7 +54,7 @@ def _sqlite_recall_chunk(
         )
         .where(
             StylebookLocationCanonical.stylebook_id == stylebook_id,
-            StylebookLocationAlias.suppressed == False,  # noqa: E712
+            StylebookLocationAlias.suppressed == false(),
             or_(*conds),
         )
         .distinct()
@@ -136,15 +94,14 @@ def retrieve_candidate_canonical_ids(
     per = max(8, min(limit, 32) // len(variants))
 
     if bind.dialect.name == "postgresql":
-        best_sim: dict[str, float] = defaultdict(float)
-        for v in variants:
-            for cid, sim in _postgres_recall_chunk(
-                session, stylebook_id=stylebook_id, query_lower=v, limit=per
-            ):
-                if sim > best_sim[cid]:
-                    best_sim[cid] = sim
-        ranked = sorted(best_sim.items(), key=lambda it: -it[1])[:limit]
-        raw = [(cid, float(s)) for cid, s in ranked]
+        raw = fuzzy_canonical_ids(
+            session,
+            entity_type="location",
+            stylebook_id=stylebook_id,
+            queries=variants,
+            word_queries=[v.split(",", 1)[0] for v in variants if "," in v],
+            limit=max(limit, per * len(variants)),
+        )[:limit]
         return _filter_recall_by_substrate_type(session, raw, substrate_location_type, limit)
 
     seen: set[str] = set()
@@ -213,7 +170,7 @@ def load_canonical_match_features(
             by_id[str(c.id)] = c
     alias_filters = [
         col(StylebookLocationAlias.location_canonical_id).in_(canonical_ids),
-        StylebookLocationAlias.suppressed == False,  # noqa: E712
+        StylebookLocationAlias.suppressed == false(),
     ]
     if trusted_alias_only:
         alias_filters.append(StylebookLocationAlias.provenance != "substrate_ingest")

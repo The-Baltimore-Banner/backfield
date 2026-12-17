@@ -1,7 +1,7 @@
 """Phase A KG cutover: open-edge uniqueness; drop connection description/evidence_json.
 
-Prereq: run ``backfield migrate-connection-kg --apply`` so duplicates are merged and
-evidence children exist. This migration still collapses any remaining open duplicates
+Retained databases ran a one-time Phase A data remap first (since removed) so duplicates
+were merged and evidence children existed. This migration still collapses any remaining open duplicates
 and materializes leftover ``evidence_json`` / description into evidence rows before
 dropping columns.
 """

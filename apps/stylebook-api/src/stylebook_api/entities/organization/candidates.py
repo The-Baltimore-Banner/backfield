@@ -23,21 +23,26 @@ from backfield_entities.canonical.link import (
     CANONICAL_LINK_PENDING,
     CANONICAL_LINK_WAIVED,
 )
-from backfield_entities.entities.organization.persist import (
-    link_substrate_to_canonical_atomic,
-    materialize_new_canonical_and_link,
-    rank_canonical_suggestions_for_substrate,
-    refresh_aliases_for_linked_organization,
+from backfield_entities.cleanup.decision_ops import (
+    CandidateDecisionError,
+    create_candidate_canonical,
+    link_candidate,
 )
+from backfield_entities.cleanup.decision_ops import defer_candidate as defer_candidate_decision
+from backfield_entities.cleanup.entity_models import cleanup_entity_models
+from backfield_entities.entities.linking.shortlist import substrate_match_shortlist
+from backfield_entities.entities.organization.recall import organization_other_names
 from backfield_entities.entities.organization.review import BORDERLINE_ORGANIZATION_BOUNDARY_CODE
 from fastapi import APIRouter, Body, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
-from sqlalchemy import exists, or_
+from sqlalchemy import exists, false, or_, true
 from sqlmodel import Session, col, func, select
 
 from stylebook_api.catalog_scope import StylebookSlugQuery
 from stylebook_api.deps import get_auth, get_session
+from stylebook_api.helpers.candidate_decision_errors import candidate_decision_http_error
 from stylebook_api.helpers.candidate_review_display import (
+    attach_candidate_reviews,
     first_candidate_review_line,
     format_candidate_review_lines,
 )
@@ -110,8 +115,8 @@ def open_candidate_filters(
         filters.append(
             exists().where(
                 SubstrateOrganizationMention.organization_id == SubstrateOrganization.id,
-                SubstrateOrganizationMention.deleted == False,  # noqa: E712
-                SubstrateOrganizationMention.needs_review == True,  # noqa: E712
+                SubstrateOrganizationMention.deleted == false(),
+                SubstrateOrganizationMention.needs_review == true(),
             )
         )
     return filters
@@ -222,6 +227,7 @@ def serialize_candidate(organization: SubstrateOrganization) -> dict[str, Any]:
         "project_id": int(organization.project_id),
         "suggested_name": str(organization.name),
         "suggested_type": organization.organization_type or "",
+        "other_names": organization_other_names(organization),
         "created_at": (
             organization.created_at.isoformat()
             if isinstance(organization.created_at, datetime)
@@ -280,7 +286,14 @@ def _list_open_candidates(
     project = session.get(BackfieldProject, project_id)
     if project is None:
         raise HTTPException(status_code=404, detail="Project not found")
-    candidates = [_candidate_dict_with_project(r, project) for r in rows]
+    candidates = attach_candidate_reviews(
+        session,
+        stylebook_id=project.stylebook_id,
+        entity_type="organization",
+        project_ids=[project_id],
+        rows=rows,
+        candidates=[_candidate_dict_with_project(r, project) for r in rows],
+    )
     return PaginatedCandidatesResponse(
         candidates=candidates,
         total=total,
@@ -312,7 +325,14 @@ def _list_deferred_candidates(
     project = session.get(BackfieldProject, project_id)
     if project is None:
         raise HTTPException(status_code=404, detail="Project not found")
-    candidates = [_candidate_dict_with_project(r, project) for r in rows]
+    candidates = attach_candidate_reviews(
+        session,
+        stylebook_id=project.stylebook_id,
+        entity_type="organization",
+        project_ids=[project_id],
+        rows=rows,
+        candidates=[_candidate_dict_with_project(r, project) for r in rows],
+    )
     return PaginatedCandidatesResponse(
         candidates=candidates,
         total=total,
@@ -400,7 +420,7 @@ def _first_occurrence_text_by_mention_id(
         select(SubstrateOrganizationMentionOccurrence)
         .where(
             col(SubstrateOrganizationMentionOccurrence.organization_mention_id).in_(mention_ids),
-            SubstrateOrganizationMentionOccurrence.suppressed == False,  # noqa: E712
+            SubstrateOrganizationMentionOccurrence.suppressed == false(),
         )
         .order_by(
             col(SubstrateOrganizationMentionOccurrence.organization_mention_id),
@@ -453,9 +473,9 @@ def candidate_context(
             .join(SubstrateArticle, SubstrateArticle.id == SubstrateOrganizationMention.article_id)
             .where(
                 SubstrateOrganizationMention.organization_id == int(substrate_organization_id),
-                SubstrateOrganizationMention.deleted == False,  # noqa: E712
+                SubstrateOrganizationMention.deleted == false(),
                 SubstrateArticle.project_id == int(proj.id),
-                SubstrateArticle.deleted == False,  # noqa: E712
+                SubstrateArticle.deleted == false(),
             )
             .order_by(col(SubstrateOrganizationMention.updated_at).desc())
             .limit(limit)
@@ -540,6 +560,9 @@ def candidate_update_note(
 class SuggestedCanonicalItem(BaseModel):
     canonical_id: str
     label: str
+    strong: bool = False
+    # Found through another name the article gives, not the organization's own name.
+    matched_other_name: bool = False
     organization_type: str | None = None
 
 
@@ -580,10 +603,10 @@ def candidates_suggested_canonicals(
         and organization.stylebook_organization_canonical_id is not None
     ):
         raise HTTPException(status_code=409, detail="Invalid pending state: canonical FK is set")
-    ranked = rank_canonical_suggestions_for_substrate(
-        session, stylebook_id=stylebook_id, organization=organization, limit=limit
-    )
-    ids = [str(cid) for cid, _ in ranked]
+    ranked = substrate_match_shortlist(
+        session, stylebook_id=stylebook_id, row=organization, limit=limit
+    ).entries
+    ids = [entry.canonical_id for entry in ranked]
     canon_by_id: dict[str, StylebookOrganizationCanonical] = {}
     if ids:
         canon_rows = list(
@@ -597,13 +620,16 @@ def candidates_suggested_canonicals(
             if row.id is not None:
                 canon_by_id[str(row.id)] = row
     suggestions: list[SuggestedCanonicalItem] = []
-    for cid, lab in ranked:
-        c = canon_by_id.get(str(cid))
+    for entry in ranked:
+        cid, lab = entry.canonical_id, entry.label
+        c = canon_by_id.get(cid)
         ot = (str(c.organization_type).strip() if c and c.organization_type else "") or None
         suggestions.append(
             SuggestedCanonicalItem(
                 canonical_id=str(cid),
                 label=lab,
+                strong=entry.strong,
+                matched_other_name="article_alias" in entry.channels,
                 organization_type=ot,
             )
         )
@@ -645,19 +671,15 @@ def defer_candidate(
         stylebook_slug=stylebook_slug,
         require_edit=True,
     )
-    if organization.stylebook_organization_canonical_id is not None:
-        raise HTTPException(status_code=409, detail="Organization is already linked to a canonical")
-    if organization.canonical_link_status != CANONICAL_LINK_PENDING:
-        raise HTTPException(
-            status_code=409,
-            detail="Organization is not in the review queue (status must be pending)",
+    try:
+        defer_candidate_decision(
+            session,
+            cleanup_entity_models("organizations"),
+            organization,
+            provenance="stylebook_ui_defer",
         )
-
-    organization.canonical_link_status = CANONICAL_LINK_WAIVED
-    organization.canonical_review_reasons_json = [
-        {"code": "deferred_manual", "provenance": "stylebook_ui_defer"}
-    ]
-    session.add(organization)
+    except CandidateDecisionError as exc:
+        raise candidate_decision_http_error(exc, not_in_queue_status=409) from exc
     session.commit()
     return {"message": "deferred"}
 
@@ -718,72 +740,37 @@ def accept_candidate(
         require_edit=True,
     )
     stylebook_id = int(guarded_stylebook.id)
-    if organization.stylebook_organization_canonical_id is not None:
-        raise HTTPException(status_code=409, detail="Organization already linked to a canonical")
-    if organization.canonical_link_status not in (CANONICAL_LINK_PENDING, CANONICAL_LINK_WAIVED):
-        raise HTTPException(
-            status_code=400,
-            detail=(
-                "Organization is not in the canonical review queue "
-                "(status must be pending or deferred)"
-            ),
-        )
-
-    if body.create_new:
-        label = (body.name or organization.name or "").strip()
-        if not label:
-            raise HTTPException(status_code=400, detail="name is required when create_new is true")
-        if body.organization_type is not None:
-            ot = (body.organization_type or "").strip() or None
-            organization.organization_type = ot
-            session.add(organization)
-            session.flush()
-        materialize_new_canonical_and_link(
-            session,
-            stylebook_id=stylebook_id,
-            organization=organization,
-            label=label,
-            provenance="stylebook_ui_accept",
-        )
-        cid = str(organization.stylebook_organization_canonical_id or "")
-        if not cid:
-            raise HTTPException(status_code=500, detail="Canonical could not be created")
-        organization.canonical_review_reasons_json = [
-            {"code": "linked_manual_accept_create_new", "canonical_id": cid}
-        ]
-        session.add(organization)
-        if body.organization_type is not None:
-            canon = session.get(StylebookOrganizationCanonical, cid)
-            if canon is not None:
-                canon.organization_type = organization.organization_type
-                session.add(canon)
-    else:
-        if body.stylebook_organization_canonical_id is None:
-            raise HTTPException(
-                status_code=400,
-                detail="stylebook_organization_canonical_id is required when create_new is false",
+    models = cleanup_entity_models("organizations")
+    try:
+        if body.create_new:
+            cid = create_candidate_canonical(
+                session,
+                models,
+                organization,
+                stylebook_id=stylebook_id,
+                name=body.name,
+                kind=body.organization_type,
+                geometry_json=None,
+                provenance="stylebook_ui_accept",
             )
-        link_substrate_to_canonical_atomic(
-            session,
-            stylebook_id=stylebook_id,
-            organization=organization,
-            target_canonical_id=str(body.stylebook_organization_canonical_id),
-            provenance="stylebook_ui_accept",
-        )
-        refresh_aliases_for_linked_organization(
-            session,
-            stylebook_id=stylebook_id,
-            organization=organization,
-            provenance="stylebook_ui_accept",
-        )
-        organization.canonical_review_reasons_json = [
-            {
-                "code": "linked_manual_accept_existing",
-                "canonical_id": str(body.stylebook_organization_canonical_id),
-            }
-        ]
-        session.add(organization)
-        cid = str(body.stylebook_organization_canonical_id)
+        else:
+            if body.stylebook_organization_canonical_id is None:
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        "stylebook_organization_canonical_id is required when create_new is false"
+                    ),
+                )
+            cid = link_candidate(
+                session,
+                models,
+                organization,
+                stylebook_id=stylebook_id,
+                canonical_id=str(body.stylebook_organization_canonical_id),
+                provenance="stylebook_ui_accept",
+            )
+    except CandidateDecisionError as exc:
+        raise candidate_decision_http_error(exc, not_in_queue_status=400) from exc
 
     session.commit()
     return AcceptCandidateResponse(

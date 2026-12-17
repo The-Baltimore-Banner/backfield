@@ -17,7 +17,6 @@ from backfield_entities.quality.finders._duplicate_labels import (
     DEFAULT_FULL_SIMILARITY_THRESHOLD,
     cluster_display_label,
     dedupe_pairs,
-    filter_duplicate_label_clusters_by_query,
     load_canonical_labels,
     sort_duplicate_label_clusters,
 )
@@ -44,10 +43,12 @@ def _load_person_profiles(
             StylebookPersonCanonical.label,
             StylebookPersonCanonical.person_type,
             StylebookPersonCanonical.status,
+            StylebookPersonCanonical.affiliation,
+            StylebookPersonCanonical.title,
         ).where(StylebookPersonCanonical.stylebook_id == stylebook_id)
     ).all()
     profiles: list[PersonDuplicateProfile] = []
-    for row_id, label, person_type, status in rows:
+    for row_id, label, person_type, status, affiliation, title in rows:
         if row_id is None or not label:
             continue
         if (status or "active").strip().lower() != "active":
@@ -60,6 +61,8 @@ def _load_person_profiles(
                 canonical_id=str(row_id),
                 label=clean,
                 person_type=person_type,
+                affiliation=affiliation,
+                title=title,
             )
         )
     return profiles
@@ -155,28 +158,6 @@ def count_duplicate_person_clusters(
             max_block_size=max_block_size,
         )
     )
-
-
-def paginate_duplicate_person_clusters(
-    session: Session,
-    *,
-    stylebook_id: int,
-    limit: int,
-    offset: int,
-    full_threshold: float = DEFAULT_FULL_SIMILARITY_THRESHOLD,
-    query: str | None = None,
-    max_block_size: int = DEFAULT_PERSON_MAX_BLOCK_SIZE,
-) -> tuple[list[list[str]], int]:
-    clusters, labels_by_id = _prepare_duplicate_person_clusters(
-        session,
-        stylebook_id=stylebook_id,
-        full_threshold=full_threshold,
-        max_block_size=max_block_size,
-    )
-    clusters = filter_duplicate_label_clusters_by_query(clusters, labels_by_id, query)
-    total = len(clusters)
-    page = clusters[offset : offset + limit]
-    return page, total
 
 
 def person_cluster_display_label(labels: list[str]) -> str:

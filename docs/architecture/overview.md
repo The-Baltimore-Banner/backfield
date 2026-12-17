@@ -27,7 +27,8 @@ Redis and Celery.
 - `apps/agate-ui` owns the flow builder and run-review experience.
 - `apps/stylebook-ui` owns Stylebook catalog, candidate, cleanup, and activity interfaces.
 - `apps/api-playground` owns the developer-only schema explorer for `/public/v1`. It derives
-  organization API origins at runtime and keeps project API keys only in browser memory.
+  organization API origins at runtime and keeps project API keys only in the browser tab (memory
+  plus `sessionStorage`), so they survive a reload and are discarded when the tab closes.
 
 ## Shared packages
 
@@ -50,7 +51,7 @@ Redis and Celery.
   trusted service tokens; the separate public dependency accepts project keys only on Core API's
   `/public/v1` surface.
 - `packages/backfield-observability` owns runtime identity, CloudWatch EMF metric emission, and
-  shared lifecycle/external metric helpers. See [`../OBSERVABILITY.md`](../OBSERVABILITY.md).
+  shared lifecycle/external metric helpers. See [`../operations/observability.md`](../operations/observability.md).
 - `packages/backfield-cli` owns operator commands for stack lifecycle, migration, seeding, and
   data maintenance.
 - `packages/backfield-ui` owns shared React components and the output-key helpers used by Agate

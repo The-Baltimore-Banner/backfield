@@ -8,6 +8,8 @@ from typing import Any
 from agate_utils.geocoding.geocoding_types import GeocodingResult
 from agate_utils.geocoding.geocodio import (
     geocode_search as geocodio_search,
+)
+from agate_utils.geocoding.geocodio import (
     is_acceptable_geocodio_accuracy,
 )
 from agate_utils.geocoding.pelias import (
@@ -19,10 +21,10 @@ from agate_utils.geocoding.pelias import (
 from agate_utils.geocoding.pelias import (
     geocode_structured as pelias_structured,
 )
+from agate_utils.geocoding.provider_health import record_geocoder_skipped_no_credential
 from agate_utils.llm import call_llm
 
 from .point import Point
-from agate_utils.geocoding.provider_health import record_geocoder_skipped_no_credential
 
 logger = logging.getLogger(__name__)
 
@@ -91,7 +93,7 @@ class Address(Point):
         raw = getattr(self, "_geographic_reasoning_llm_model", None)
         if isinstance(raw, str) and raw.strip():
             return raw.strip()
-        return "gpt-5-nano"
+        return ""
 
     def _geographic_reasoning_model_config_id(self) -> str | None:
         raw = getattr(self, "_geographic_reasoning_ai_model_config_id", None)

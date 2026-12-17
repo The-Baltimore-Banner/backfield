@@ -18,7 +18,6 @@ from backfield_db import (
 )
 from sqlmodel import Session, col, delete, select
 
-from backfield_entities.quality.checks import cleanup_check_by_id
 from backfield_entities.quality.dismissals import (
     all_pairs_for_members,
     canonical_dismissal_key,
@@ -58,28 +57,24 @@ from backfield_entities.quality.finders.questionable_organizations import (
 from backfield_entities.quality.finders.questionable_people import (
     build_questionable_person_check_items,
 )
-from backfield_entities.quality.llm_questionable_organizations import (
-    DEFAULT_QUESTIONABLE_ORG_LLM_MODEL,
-)
 from backfield_entities.quality.types import (
     CleanupLocationGeographyIssueRow,
     CleanupNameMismatchIssueRow,
 )
 
 CleanupItemKind = Literal["cluster", "list"]
-_ACTIVE_RUN_STATUSES: frozenset[str] = frozenset({"queued", "running"})
 _LIST_BATCH_SIZE = 500
 
 _ALGORITHM_VERSIONS: dict[str, str] = {
-    "duplicate-locations": "duplicate-locations:v1",
-    "duplicate-people": "duplicate-people:v2",
-    "duplicate-organizations": "duplicate-organizations:v1",
-    "missing-geometry-locations": "missing-geometry-locations:v1",
-    "mismatched-locations": "mismatched-locations:v1",
-    "mismatched-people": "mismatched-people:v1",
-    "mismatched-organizations": "mismatched-organizations:v1",
-    "questionable-person-canonicals": "questionable-person-canonicals:v1",
-    "questionable-organization-canonicals": "questionable-organization-canonicals:v4",
+    "duplicate-locations": "duplicate-locations:v3",
+    "duplicate-people": "duplicate-people:v3",
+    "duplicate-organizations": "duplicate-organizations:v3",
+    "missing-geometry-locations": "missing-geometry-locations:v2",
+    "mismatched-locations": "mismatched-locations:v2",
+    "mismatched-people": "mismatched-people:v2",
+    "mismatched-organizations": "mismatched-organizations:v3",
+    "questionable-person-canonicals": "questionable-person-canonicals:v2",
+    "questionable-organization-canonicals": "questionable-organization-canonicals:v5",
 }
 
 
@@ -365,11 +360,16 @@ def build_cleanup_check_items(
     if check_id == "questionable-organization-canonicals":
         if call_llm is None:
             raise ValueError("questionable-organization-canonicals requires call_llm")
+        if not (questionable_org_model or "").strip():
+            raise ValueError(
+                "questionable-organization-canonicals requires a model "
+                "(resolve the project generative default before calling)"
+            )
         return build_questionable_organization_check_items(
             session,
             scope=scope,
             call_llm=call_llm,
-            model=questionable_org_model or DEFAULT_QUESTIONABLE_ORG_LLM_MODEL,
+            model=str(questionable_org_model).strip(),
             model_config_id=questionable_org_model_config_id,
             max_workers=questionable_org_max_workers,
         )
@@ -382,12 +382,15 @@ def persist_cleanup_check_results(
     *,
     run: StylebookCleanupCheckRun,
     items: list[CleanupCheckItem],
+    recommendations: dict[str, dict[str, Any]] | None = None,
 ) -> int:
+    """Replace the run's cached rows; ``recommendations`` is keyed by item key (review runs)."""
     session.exec(
         delete(StylebookCleanupCheckResult).where(
             StylebookCleanupCheckResult.run_id == run.id
         )
     )
+    recommendations = recommendations or {}
     for ordinal, item in enumerate(items):
         session.add(
             StylebookCleanupCheckResult(
@@ -402,6 +405,7 @@ def persist_cleanup_check_results(
                 pair_keys_json=list(item.pair_keys),
                 payload_json=item.payload,
                 searchable_text=item.searchable_text,
+                recommendation_json=recommendations.get(item.item_key),
             )
         )
     run.candidate_count = len(items)
@@ -423,25 +427,7 @@ def get_latest_cleanup_check_run(
             StylebookCleanupCheckRun.stylebook_id == stylebook_id,
             StylebookCleanupCheckRun.check_id == check_id,
             StylebookCleanupCheckRun.scope_hash == scope_hash,
-        )
-        .order_by(col(StylebookCleanupCheckRun.created_at).desc())
-    ).first()
-
-
-def get_active_cleanup_check_run(
-    session: Session,
-    *,
-    stylebook_id: int,
-    check_id: str,
-    scope_hash: str,
-) -> StylebookCleanupCheckRun | None:
-    return session.exec(
-        select(StylebookCleanupCheckRun)
-        .where(
-            StylebookCleanupCheckRun.stylebook_id == stylebook_id,
-            StylebookCleanupCheckRun.check_id == check_id,
-            StylebookCleanupCheckRun.scope_hash == scope_hash,
-            col(StylebookCleanupCheckRun.status).in_(_ACTIVE_RUN_STATUSES),
+            StylebookCleanupCheckRun.algorithm_version == cleanup_algorithm_version(check_id),
         )
         .order_by(col(StylebookCleanupCheckRun.created_at).desc())
     ).first()
@@ -460,6 +446,7 @@ def get_latest_succeeded_cleanup_check_run(
             StylebookCleanupCheckRun.stylebook_id == stylebook_id,
             StylebookCleanupCheckRun.check_id == check_id,
             StylebookCleanupCheckRun.scope_hash == scope_hash,
+            StylebookCleanupCheckRun.algorithm_version == cleanup_algorithm_version(check_id),
             StylebookCleanupCheckRun.status == "succeeded",
         )
         .order_by(col(StylebookCleanupCheckRun.completed_at).desc())
@@ -570,16 +557,15 @@ def filter_visible_cached_results(
     return visible
 
 
-def query_cached_check_results(
+def list_visible_cached_results(
     session: Session,
     *,
     run_id: str,
     stylebook_id: int,
     check_id: str,
-    limit: int,
-    offset: int,
     query: str | None = None,
-) -> tuple[list[StylebookCleanupCheckResult], int]:
+) -> list[StylebookCleanupCheckResult]:
+    """Every cached result of a run that is still open: not dismissed, canonicals still present."""
     dismissed_keys = load_dismissed_keys(
         session,
         stylebook_id=stylebook_id,
@@ -600,51 +586,32 @@ def query_cached_check_results(
         check_id=check_id,
         results=rows,
     )
-    visible = filter_visible_cached_results(
+    return filter_visible_cached_results(
         rows,
         dismissed_keys=dismissed_keys,
         existing_canonical_ids=existing_canonical_ids,
+    )
+
+
+def query_cached_check_results(
+    session: Session,
+    *,
+    run_id: str,
+    stylebook_id: int,
+    check_id: str,
+    limit: int,
+    offset: int,
+    query: str | None = None,
+) -> tuple[list[StylebookCleanupCheckResult], int]:
+    visible = list_visible_cached_results(
+        session,
+        run_id=run_id,
+        stylebook_id=stylebook_id,
+        check_id=check_id,
+        query=query,
     )
     total = len(visible)
     page = visible[offset : offset + limit]
     return page, total
 
 
-def count_visible_cached_results(
-    session: Session,
-    *,
-    run_id: str,
-    stylebook_id: int,
-    check_id: str,
-) -> int:
-    dismissed_keys = load_dismissed_keys(
-        session,
-        stylebook_id=stylebook_id,
-        check_id=check_id,
-    )
-    rows = list(
-        session.exec(
-            select(StylebookCleanupCheckResult)
-            .where(StylebookCleanupCheckResult.run_id == run_id)
-            .order_by(StylebookCleanupCheckResult.ordinal)
-        ).all()
-    )
-    existing_canonical_ids = _existing_canonical_ids_for_results(
-        session,
-        stylebook_id=stylebook_id,
-        check_id=check_id,
-        results=rows,
-    )
-    visible = filter_visible_cached_results(
-        rows,
-        dismissed_keys=dismissed_keys,
-        existing_canonical_ids=existing_canonical_ids,
-    )
-    return len(visible)
-
-
-def validate_cleanup_check_id(check_id: str) -> str:
-    normalized = check_id.strip()
-    if cleanup_check_by_id(normalized) is None:
-        raise ValueError(f"Unknown cleanup check: {normalized}")
-    return normalized

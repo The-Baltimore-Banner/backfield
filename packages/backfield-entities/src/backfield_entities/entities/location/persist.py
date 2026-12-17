@@ -23,6 +23,7 @@ from backfield_entities.activity import (
     EVENT_SUBSTRATE_LINKED,
     log_stylebook_activity_safe,
 )
+from backfield_entities.canonical.candidate_review import merge_review_recommendation_reasons
 from backfield_entities.canonical.jurisdiction import (
     place_extract_components_from_entry,
     stylebook_district_fields_from_components,
@@ -33,13 +34,19 @@ from backfield_entities.canonical.link import (
     CANONICAL_LINK_PENDING,
     CANONICAL_LINK_WAIVED,
 )
-from backfield_entities.canonical.plan_types import CanonicalPersistDecision, CanonicalPersistPlan
+from backfield_entities.canonical.link_commit_gate import log_plan_skipped_for_linked_row
+from backfield_entities.canonical.plan_types import (
+    CanonicalPersistDecision,
+    CanonicalPersistPlan,
+    unconfirmed_link_canonical_id,
+)
 from backfield_entities.canonical.slug import (
     allocate_unique_canonical_slug,
     flush_new_canonical_with_slug_retry,
 )
 from backfield_entities.connections.lifecycle import close_open_connections_for_canonical
 from backfield_entities.entities.location.catalog_provenance import (
+    is_location_alias_trusted_for_link_checks,
     is_location_catalog_editorial_provenance,
 )
 from backfield_entities.entities.location.linked_locks import lock_places_linked_to_canonicals
@@ -137,9 +144,21 @@ def upsert_alias_for_canonical_text(
         )
     else:
         existing.alias_text = str(alias_text)
-        existing.provenance = provenance
+        existing_rank = _location_alias_provenance_rank(str(existing.provenance))
+        incoming_rank = _location_alias_provenance_rank(provenance)
+        if incoming_rank > existing_rank:
+            existing.provenance = provenance
         existing.suppressed = False
         session.add(existing)
+
+
+def _location_alias_provenance_rank(provenance: str | None) -> int:
+    """Keep routine ingest refreshes from erasing a reviewed alias decision."""
+    if is_location_catalog_editorial_provenance(provenance):
+        return 3
+    if is_location_alias_trusted_for_link_checks(provenance):
+        return 2
+    return 1
 
 
 def _upsert_alias_for_canonical(
@@ -431,10 +450,19 @@ def _canonical_suggestion_from_adjudication(
 
 def _canonical_suggestion_from_rules_plan(plan: CanonicalPersistPlan) -> dict[str, Any] | None:
     """Structured hint for Stylebook review UI when auto-apply is off."""
+    unconfirmed_id = unconfirmed_link_canonical_id(plan)
+    if unconfirmed_id is not None:
+        return {
+            "code": "canonical_suggestion",
+            "source": "rules_plan",
+            "suggested_action": "link_existing",
+            "stylebook_location_canonical_id": unconfirmed_id,
+        }
     adj = _adjudication_item_from_plan(plan)
     if adj is not None:
         from_adj = _canonical_suggestion_from_adjudication(adj)
-        if from_adj is not None:
+        # The model's answer only becomes the suggestion when the final plan followed it.
+        if from_adj is not None and from_adj["suggested_action"] == str(plan.decision):
             return from_adj
     if plan.decision == CanonicalPersistDecision.DEFER and (
         plan_has_ambiguous_canonical_match(plan) and adj is None
@@ -474,6 +502,13 @@ def apply_canonical_persist_plan_review_only(
     places_bucket: str,
 ) -> None:
     """Queue for review: pending, no Stylebook FK, with reasons and optional suggestion."""
+    existing_canonical_id = location.stylebook_location_canonical_id
+    if existing_canonical_id is not None:
+        # Another worker or an earlier entry already linked this row; never overwrite it.
+        log_plan_skipped_for_linked_row(
+            entity_type="location", row_id=location.id, canonical_id=str(existing_canonical_id)
+        )
+        return
     _ = places_bucket
     _ = stylebook_id
     reasons: list[dict[str, Any]] = [dict(r) for r in plan.resolution_reasons]
@@ -486,49 +521,41 @@ def apply_canonical_persist_plan_review_only(
     session.add(location)
 
 
-CANDIDATE_AI_REVIEW_SOURCE = "candidate_ai_review"
+CANDIDATE_REVIEW_SOURCE = "review_run"
 
 
-def apply_candidate_ai_review_recommendation(
+def apply_candidate_review_recommendation(
     session: Session,
     *,
     location: SubstrateLocation,
     plan: CanonicalPersistPlan,
+    recommendation_fields: dict[str, Any] | None = None,
 ) -> bool:
+    """Write link/create/defer recommendation onto a pending queue row without linking.
+
+    ``recommendation_fields`` (tier, fingerprint, review run) are added to the suggestion.
+    """
     if str(location.canonical_link_status) != CANONICAL_LINK_PENDING:
         return False
     if location.stylebook_location_canonical_id is not None:
         return False
-    raw = location.canonical_review_reasons_json
-    reasons: list[dict[str, Any]] = []
-    if isinstance(raw, list):
-        reasons = [dict(r) for r in raw if isinstance(r, dict)]
-    elif isinstance(raw, dict):
-        reasons = [dict(raw)]
-    reasons = [
-        r
-        for r in reasons
-        if str(r.get("code") or "")
-        not in (
-            "canonical_suggestion",
-            "canonical_adjudication",
-            "deferred_policy",
-            "geocode_quality_warning",
-        )
-    ]
-    for r in plan.resolution_reasons:
-        if isinstance(r, dict):
-            reasons.append(dict(r))
     extra = _canonical_suggestion_from_rules_plan(plan)
-    has_suggestion = False
+    suggestion: dict[str, Any] | None = None
     if extra is not None:
-        suggestion = dict(extra)
-        suggestion["source"] = CANDIDATE_AI_REVIEW_SOURCE
-        reasons.append(suggestion)
-        has_suggestion = True
-    location.canonical_review_reasons_json = reasons
+        suggestion = {**dict(extra), "source": CANDIDATE_REVIEW_SOURCE}
+        if recommendation_fields:
+            suggestion.update(recommendation_fields)
+    location.canonical_review_reasons_json = merge_review_recommendation_reasons(
+        location.canonical_review_reasons_json,
+        plan_reasons=plan.resolution_reasons,
+        suggestion=suggestion,
+        also_replace_codes=frozenset({"deferred_policy", "geocode_quality_warning"}),
+    )
     session.add(location)
-    return has_suggestion
+    return suggestion is not None or any(
+        isinstance(r, dict) and str(r.get("code") or "") == "canonical_suggestion"
+        for r in plan.resolution_reasons
+    )
 
 
 def materialization_requires_editorial_review(
@@ -557,6 +584,13 @@ def apply_canonical_persist_plan(
     auto_apply_canonicalization: bool = False,
 ) -> None:
     """Apply policy outcome: defer (pending, no Stylebook rows), link, or materialize."""
+    existing_canonical_id = location.stylebook_location_canonical_id
+    if existing_canonical_id is not None:
+        # Another worker or an earlier entry already linked this row; never overwrite it.
+        log_plan_skipped_for_linked_row(
+            entity_type="location", row_id=location.id, canonical_id=str(existing_canonical_id)
+        )
+        return
     reasons = [dict(r) for r in plan.resolution_reasons]
     has_suggestion = any(
         isinstance(r, dict) and str(r.get("code") or "") == "canonical_suggestion" for r in reasons

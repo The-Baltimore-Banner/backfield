@@ -7,7 +7,6 @@ import json
 import logging
 import os
 import threading
-import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -42,7 +41,6 @@ _DEFAULT_OVERPASS_MIRRORS: tuple[str, ...] = (
     "https://lz4.overpass-api.de/api/interpreter",
     "https://overpass.kumi.systems/api/interpreter",
 )
-_RETRYABLE_HTTP_STATUSES: frozenset[int] = frozenset({429, 502, 503, 504})
 _DEFAULT_RETRY_DELAY_S = 4.0
 _DEFAULT_LOOKUP_BUDGET_S = 45.0
 _DEFAULT_REQUEST_TIMEOUT_S = 30.0
@@ -72,7 +70,7 @@ def _overpass_endpoint_urls() -> list[str]:
 
 
 def _overpass_max_concurrent() -> int:
-    raw = os.environ.get("OVERPASS_MAX_CONCURRENT", "1").strip()
+    raw = os.environ.get("OVERPASS_MAX_CONCURRENT", "4").strip()
     try:
         return max(1, int(raw))
     except ValueError:
@@ -80,7 +78,7 @@ def _overpass_max_concurrent() -> int:
 
 
 def _overpass_query_stagger_s() -> float:
-    raw = os.environ.get("OVERPASS_QUERY_STAGGER_S", "1.0").strip()
+    raw = os.environ.get("OVERPASS_QUERY_STAGGER_S", "0.5").strip()
     try:
         return max(0.0, float(raw))
     except ValueError:
@@ -145,10 +143,6 @@ def _looks_like_overpass_json(body: bytes) -> bool:
     return stripped.startswith(b"{") or stripped.startswith(b"[")
 
 
-def _is_retryable_http_status(status_code: int) -> bool:
-    return status_code in _RETRYABLE_HTTP_STATUSES
-
-
 def _response_error_summary(response: httpx.Response) -> str:
     body_preview = response.text[:300] if response.text else "(empty body)"
     return f"HTTP {response.status_code}: {body_preview!r}"
@@ -163,13 +157,21 @@ def _parse_overpass_response(content: bytes) -> overpy.Result:
 
 ########## INTERSECTION PARSING ##########
 
-def parse_intersection_description(text: str, openai_api_key: str) -> dict[str, Any] | None:
+def parse_intersection_description(
+    text: str,
+    openai_api_key: str,
+    *,
+    model: str,
+    model_config_id: str | None = None,
+) -> dict[str, Any] | None:
     """
     Parse a natural language intersection description into structured fields.
     
     Args:
         text: Natural language intersection description
         openai_api_key: OpenAI API key for LLM calls
+        model: LiteLLM / provider model id from GeocodeAgent geographicEstimation
+        model_config_id: Optional Backfield AI catalog row id
         
     Returns:
         Optional[Dict[str, Any]]: Parsed intersection data or None if parsing fails
@@ -197,9 +199,10 @@ def parse_intersection_description(text: str, openai_api_key: str) -> dict[str, 
         
         response = call_llm(
             prompt=prompt,
-            model="gpt-5-mini",
+            model=model,
             openai_api_key=openai_api_key,
-            force_json=True
+            force_json=True,
+            model_config_id=model_config_id,
         )
         
         return json.loads(response.strip())
@@ -216,7 +219,10 @@ def generate_single_road_query_with_llm(
     lon: float, 
     api_key: str,
     radius: int = 50000, 
-    alternates: list[str] | None = None
+    alternates: list[str] | None = None,
+    *,
+    model: str,
+    model_config_id: str | None = None,
 ) -> str:
     """
     Generate an OverpassQL query for a single road using LLM.
@@ -228,6 +234,8 @@ def generate_single_road_query_with_llm(
         api_key: OpenAI API key for LLM calls
         radius: Search radius in meters
         alternates: Alternate names for the road
+        model: LiteLLM / provider model id from GeocodeAgent geographicEstimation
+        model_config_id: Optional Backfield AI catalog row id
         
     Returns:
         str: Valid OverpassQL query
@@ -249,9 +257,10 @@ def generate_single_road_query_with_llm(
         
         response = call_llm(
             prompt=prompt,
-            model="gpt-5-mini",
+            model=model,
             openai_api_key=api_key,
-            force_json=False
+            force_json=False,
+            model_config_id=model_config_id,
         )
         
         return clean_overpass_query(response.strip())
@@ -305,13 +314,14 @@ def run_query_with_overpy(
     Env:
         OVERPASS_API_URL: primary interpreter (default: overpy public endpoint)
         OVERPASS_MIRROR_URLS: comma-separated fallback interpreters
-        OVERPASS_MAX_CONCURRENT: max in-flight requests per worker process
+        OVERPASS_MAX_CONCURRENT: max in-flight requests per worker process (default 4)
         GEOCODE_OVERPASS_MAX_CONCURRENT: max in-flight requests across all workers
         OVERPASS_LOOKUP_BUDGET_S: total seconds per lookup (all queries, retries, waits)
         OVERPASS_REQUEST_TIMEOUT_S: per-request cap (also limited by the remaining budget)
         OVERPASS_ATTEMPTS_PER_ENDPOINT: tries per endpoint for transient errors
         OVERPASS_COOLDOWN_S: fleet-wide pause after the servers look overloaded (0 = off)
         OVERPASS_USER_AGENT: HTTP User-Agent header
+        OVERPASS_QUERY_STAGGER_S: delay between related queries (default 0.5)
 
     Args:
         query: OverpassQL query to execute
@@ -494,7 +504,11 @@ def find_geometric_intersections(result1: overpy.Result, result2: overpy.Result)
 ########## LLM FUNCTIONS ##########
 
 async def estimate_overpass_parameters(
-    address_text: str, openai_api_key: str
+    address_text: str,
+    openai_api_key: str,
+    *,
+    model: str,
+    model_config_id: str | None = None,
 ) -> tuple[float, float, int] | None:
     """
     Estimate plausible latitude, longitude, and search radius for an address.
@@ -503,6 +517,8 @@ async def estimate_overpass_parameters(
     Args:
         address_text: Address string like "Hiawatha Ave. Minneapolis MN"
         openai_api_key: OpenAI API key for LLM calls
+        model: LiteLLM / provider model id from GeocodeAgent geographicEstimation
+        model_config_id: Optional Backfield AI catalog row id
         
     Returns:
         (latitude, longitude, radius_meters) if successful, None otherwise
@@ -519,9 +535,10 @@ async def estimate_overpass_parameters(
         response = await asyncio.to_thread(
             call_llm,
             prompt=prompt,
-            model="gpt-5-mini",
+            model=model,
             openai_api_key=openai_api_key,
             force_json=True,
+            model_config_id=model_config_id,
         )
         
         result = json.loads(response)
@@ -562,7 +579,10 @@ def choose_most_plausible_intersection(
     input_string: str,
     candidates: list[Point],
     openai_api_key: str,
-    max_candidates: int = 10
+    max_candidates: int = 10,
+    *,
+    model: str,
+    model_config_id: str | None = None,
 ) -> Point | None:
     """
     Use LLM to select the most plausible intersection from candidates.
@@ -572,6 +592,8 @@ def choose_most_plausible_intersection(
         candidates: List of candidate intersection points
         openai_api_key: OpenAI API key for LLM calls
         max_candidates: Maximum number of candidates to consider
+        model: LiteLLM / provider model id from GeocodeAgent geographicEstimation
+        model_config_id: Optional Backfield AI catalog row id
         
     Returns:
         Optional[Point]: Most plausible intersection point or None
@@ -601,9 +623,10 @@ def choose_most_plausible_intersection(
         
         response = call_llm(
             prompt=prompt,
-            model="gpt-5-mini",
+            model=model,
             openai_api_key=openai_api_key,
-            force_json=False
+            force_json=False,
+            model_config_id=model_config_id,
         )
         
         # Clean up the response to handle decimal points
@@ -627,7 +650,10 @@ async def find_intersection_coordinates(
     openai_api_key: str,
     radius: int | None = None,
     alt_map: dict[str, list[str]] | None = None,
-    orig_text: str | None = None
+    orig_text: str | None = None,
+    *,
+    model: str,
+    model_config_id: str | None = None,
 ) -> tuple[list[dict[str, Any]], list[str]]:
     """
     Find intersection coordinates for two roads.
@@ -641,6 +667,8 @@ async def find_intersection_coordinates(
         radius: Search radius in meters (if None, will be estimated)
         alt_map: Map of road names to alternate names
         orig_text: Original user input for context
+        model: LiteLLM / provider model id from GeocodeAgent geographicEstimation
+        model_config_id: Optional Backfield AI catalog row id
         
     Returns:
         List[Dict[str, Any]]: List of intersection results with coordinates
@@ -650,7 +678,12 @@ async def find_intersection_coordinates(
     
     # Estimate radius if not provided
     if radius is None and orig_text:
-        estimated_params = await estimate_overpass_parameters(orig_text, openai_api_key)
+        estimated_params = await estimate_overpass_parameters(
+            orig_text,
+            openai_api_key,
+            model=model,
+            model_config_id=model_config_id,
+        )
         if estimated_params:
             _, _, radius = estimated_params
             logger.info(f"Estimated radius for intersection search: {radius}m")
@@ -668,11 +701,15 @@ async def find_intersection_coordinates(
             generate_single_road_query_with_llm,
             road_1, lat, lon, openai_api_key, radius,
             alternates=alt_map.get(road_1, []),
+            model=model,
+            model_config_id=model_config_id,
         ),
         asyncio.to_thread(
             generate_single_road_query_with_llm,
             road_2, lat, lon, openai_api_key, radius,
             alternates=alt_map.get(road_2, []),
+            model=model,
+            model_config_id=model_config_id,
         ),
     )
 
@@ -715,7 +752,12 @@ async def find_intersection_coordinates(
     # Select most plausible intersection if original text provided
     if orig_text:
         best = await asyncio.to_thread(
-            choose_most_plausible_intersection, orig_text, intersections, openai_api_key
+            choose_most_plausible_intersection,
+            orig_text,
+            intersections,
+            openai_api_key,
+            model=model,
+            model_config_id=model_config_id,
         )
         if best:
             logger.info(f"Most plausible intersection: lat={best.y}, lon={best.x}")
@@ -737,7 +779,10 @@ async def find_intersection_coordinates(
 async def find_intersection_coordinates_from_text(
     intersection_text: str, 
     openai_api_key: str,
-    radius: int | None = None
+    radius: int | None = None,
+    *,
+    model: str,
+    model_config_id: str | None = None,
 ) -> tuple[list[dict[str, Any]], list[str]]:
     """
     Find intersection coordinates from natural language description.
@@ -746,6 +791,8 @@ async def find_intersection_coordinates_from_text(
         intersection_text: Natural language intersection description
         openai_api_key: OpenAI API key for LLM calls
         radius: Search radius in meters (if None, will be estimated)
+        model: LiteLLM / provider model id from GeocodeAgent geographicEstimation
+        model_config_id: Optional Backfield AI catalog row id
         
     Returns:
         List[Dict[str, Any]]: List of intersection results with coordinates
@@ -755,7 +802,11 @@ async def find_intersection_coordinates_from_text(
     
     # Parse the intersection description
     parsed = await asyncio.to_thread(
-        parse_intersection_description, intersection_text, openai_api_key
+        parse_intersection_description,
+        intersection_text,
+        openai_api_key,
+        model=model,
+        model_config_id=model_config_id,
     )
     if not parsed:
         logger.error("Failed to parse intersection description")
@@ -778,8 +829,16 @@ async def find_intersection_coordinates_from_text(
     logger.info(f"Alternate names: {alt_map}")
 
     results, queries = await find_intersection_coordinates(
-        road_1, road_2, lat, lon, openai_api_key, radius, 
-        alt_map=alt_map, orig_text=intersection_text
+        road_1,
+        road_2,
+        lat,
+        lon,
+        openai_api_key,
+        radius,
+        alt_map=alt_map,
+        orig_text=intersection_text,
+        model=model,
+        model_config_id=model_config_id,
     )
     return results, queries
 

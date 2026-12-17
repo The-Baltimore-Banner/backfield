@@ -8,9 +8,7 @@ from dataclasses import dataclass, field
 from agate_nodes.place_extract.location_utils import (
     US_STATE_ABBR_BY_NAME,
     US_STATES,
-    location_has_state_suffix,
     parse_city_state_pairs,
-    split_location_parts,
     title_location,
 )
 
@@ -24,9 +22,10 @@ class ArticleContext:
     city_state_pairs: dict[str, str] = field(default_factory=dict)
 
     def state_for_city(self, city: str) -> str:
+        """State the article pairs with ``city``; unpaired cities may be anywhere in the world."""
         if not city:
             return self.anchor_state_abbr
-        return self.city_state_pairs.get(city.lower(), self.anchor_state_abbr)
+        return self.city_state_pairs.get(city.lower(), "")
 
 
 def _city_matches_in_text(text: str) -> list[str]:
@@ -115,17 +114,4 @@ def extract_article_context(text: str) -> ArticleContext:
         city_state_pairs=city_state_pairs,
     )
 
-
-def state_components(location: str, context: ArticleContext) -> dict[str, str]:
-    """Resolve state name/abbr from a location string or article context."""
-    parts = split_location_parts(location)
-    if location_has_state_suffix(parts):
-        abbr = parts[-1].upper()
-        return {"name": US_STATES.get(abbr, ""), "abbr": abbr}
-    if context.anchor_state_abbr:
-        return {
-            "name": context.anchor_state_name,
-            "abbr": context.anchor_state_abbr,
-        }
-    return {"name": "", "abbr": ""}
 

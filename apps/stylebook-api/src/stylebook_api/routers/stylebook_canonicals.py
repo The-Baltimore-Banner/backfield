@@ -12,7 +12,6 @@ from backfield_db import (
     SubstrateArticle,
     SubstrateLocation,
     SubstrateLocationMention,
-    SubstrateLocationMentionOccurrence,
 )
 from backfield_entities.activity import (
     EVENT_CANONICAL_CREATED,
@@ -20,6 +19,8 @@ from backfield_entities.activity import (
     log_stylebook_activity_safe,
 )
 from backfield_entities.catalog.search import catalog_label_alias_ilike_filter
+from backfield_entities.cleanup.edit_ops import UI_RENAME_ALIAS_PROVENANCE, apply_field_edits
+from backfield_entities.cleanup.entity_models import cleanup_entity_models
 from backfield_entities.entities.location.geometry_apply import (
     apply_canonical_geometry_to_substrates,
     suggest_substrate_for_geometry_apply,
@@ -33,8 +34,8 @@ from backfield_entities.geo.geometry_bind import (
 from backfield_entities.geo.geometry_kind import same_geometry_shape
 from backfield_events import record_canonical_updated
 from fastapi import APIRouter, Depends, HTTPException, Query
-from pydantic import BaseModel, Field
-from sqlalchemy import case, literal
+from pydantic import BaseModel, ConfigDict, Field
+from sqlalchemy import case, false, literal
 from sqlalchemy.sql.elements import ColumnElement
 from sqlmodel import Session, col, func, select
 
@@ -46,6 +47,7 @@ from stylebook_api.helpers.canonical_evidence_counts import (
 from stylebook_api.helpers.canonical_evidence_counts import (
     mention_counts_by_location_canonical as _mention_counts_by_canonical,
 )
+from stylebook_api.helpers.location_mention_text import first_occurrence_mention_text_by_mention_id
 from stylebook_api.mention_serialization import article_fields_for_linked_mention
 from stylebook_api.stylebook_permissions import require_stylebook_edit_access
 from stylebook_api.stylebook_scope import (
@@ -117,10 +119,13 @@ class CreateCanonicalLocationBody(BaseModel):
 
 
 class PatchCanonicalLocationBody(BaseModel):
+    # Retiring a location is not an edit; it goes through the same retirement as people and
+    # organizations, so a `status` here is refused instead of silently ignored.
+    model_config = ConfigDict(extra="forbid")
+
     label: str | None = None
     location_type: str | None = None
     formatted_address: str | None = None
-    status: str | None = None
 
 
 class PatchCanonicalGeometryBody(BaseModel):
@@ -146,9 +151,15 @@ class ApplyCanonicalGeometryResponse(BaseModel):
 
 
 def _canonical_filters(
-    *, stylebook_id: int, q: str | None, type_filter: str | None
+    *,
+    stylebook_id: int,
+    status: Literal["active", "inactive", "all"],
+    q: str | None,
+    type_filter: str | None,
 ) -> list[ColumnElement[bool]]:
     filters: list[ColumnElement[bool]] = [StylebookLocationCanonical.stylebook_id == stylebook_id]
+    if status != "all":
+        filters.append(StylebookLocationCanonical.status == status)
     q_text = (q or "").strip()
     if q_text:
         filters.append(
@@ -177,7 +188,7 @@ def _min_mentions_subquery(*, project_ids: list[int], min_mentions: int) -> Any:
         .where(
             col(SubstrateLocation.project_id).in_(project_ids),
             col(SubstrateLocation.stylebook_location_canonical_id).is_not(None),
-            SubstrateLocationMention.deleted == False,  # noqa: E712
+            SubstrateLocationMention.deleted == false(),
         )
         .group_by(SubstrateLocation.stylebook_location_canonical_id)
         .having(func.count(col(SubstrateLocationMention.id)) >= min_mentions)
@@ -255,35 +266,6 @@ class LocationMentionsResponse(BaseModel):
     offset: int
 
 
-def _first_occurrence_mention_text_by_mention_id(
-    session: Session, mention_ids: list[int]
-) -> dict[int, str]:
-    """First non-suppressed occurrence text per location mention (matches ``locations`` router)."""
-    if not mention_ids:
-        return {}
-    rows = session.exec(
-        select(SubstrateLocationMentionOccurrence)
-        .where(
-            col(SubstrateLocationMentionOccurrence.location_mention_id).in_(mention_ids),
-            SubstrateLocationMentionOccurrence.suppressed == False,  # noqa: E712
-        )
-        .order_by(
-            col(SubstrateLocationMentionOccurrence.location_mention_id),
-            col(SubstrateLocationMentionOccurrence.occurrence_order).asc().nulls_last(),
-            col(SubstrateLocationMentionOccurrence.id),
-        )
-    ).all()
-    out: dict[int, str] = {}
-    for occ in rows:
-        mid = int(occ.location_mention_id)
-        if mid in out:
-            continue
-        txt = (occ.mention_text or "").strip()
-        if txt:
-            out[mid] = txt
-    return out
-
-
 @router.get(
     "/{stylebook_slug}/canonical-locations",
     response_model=PaginatedCanonicalLocationResponse,
@@ -297,6 +279,10 @@ def list_canonical_locations(
         ),
     ),
     q: str | None = None,
+    status: Literal["active", "inactive", "all"] = Query(
+        "active",
+        description="Canonical status to list. Active records are shown by default.",
+    ),
     type_filter: str | None = Query(None),
     min_mentions: int = Query(
         0,
@@ -327,7 +313,9 @@ def list_canonical_locations(
         organization_id=int(sb.organization_id),
     )
 
-    filters = list(_canonical_filters(stylebook_id=int(sb.id), q=q, type_filter=type_filter))
+    filters = list(
+        _canonical_filters(stylebook_id=int(sb.id), status=status, q=q, type_filter=type_filter)
+    )
     if min_mentions > 0:
         filters.append(
             col(StylebookLocationCanonical.id).in_(
@@ -540,24 +528,16 @@ def patch_canonical_location(
         raise HTTPException(status_code=404, detail="Canonical location not found")
 
     updates = body.model_dump(exclude_unset=True)
-    if "label" in updates and updates["label"] is not None:
-        canon.label = str(updates["label"]).strip()
-    if "location_type" in updates:
-        v = updates["location_type"]
-        if v is None:
-            canon.location_type = None
-        else:
-            s = str(v).strip().lower()
-            canon.location_type = s if s else None
-    if "formatted_address" in updates:
-        v = updates["formatted_address"]
-        if v is None:
-            canon.formatted_address = None
-        else:
-            s = str(v).strip()
-            canon.formatted_address = s if s else None
-    if "status" in updates and updates["status"] is not None:
-        canon.status = str(updates["status"]).strip().lower()
+    try:
+        apply_field_edits(
+            session,
+            cleanup_entity_models("locations"),
+            canon,
+            updates,
+            old_label_alias_provenance=UI_RENAME_ALIAS_PROVENANCE,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     log_stylebook_activity_safe(
         session,
@@ -823,9 +803,9 @@ def list_canonical_linked_substrates(
                 .join(SubstrateArticle, SubstrateArticle.id == SubstrateLocationMention.article_id)
                 .where(
                     col(SubstrateLocationMention.location_id).in_(location_ids),
-                    SubstrateLocationMention.deleted == False,  # noqa: E712
+                    SubstrateLocationMention.deleted == false(),
                     col(SubstrateArticle.project_id).in_(project_ids),
-                    SubstrateArticle.deleted == False,  # noqa: E712
+                    SubstrateArticle.deleted == false(),
                 )
                 .group_by(col(SubstrateLocationMention.location_id))
             ).all()
@@ -893,9 +873,9 @@ def list_canonical_location_mentions(
     base_where: list[ColumnElement[bool]] = [
         SubstrateLocation.stylebook_location_canonical_id == str(canon.id),
         col(SubstrateLocation.project_id).in_(project_ids),
-        SubstrateLocationMention.deleted == False,  # noqa: E712
+        SubstrateLocationMention.deleted == false(),
         col(SubstrateArticle.project_id).in_(project_ids),
-        SubstrateArticle.deleted == False,  # noqa: E712
+        SubstrateArticle.deleted == false(),
     ]
     if substrate_location_id is not None:
         base_where.append(col(SubstrateLocation.id) == int(substrate_location_id))
@@ -931,7 +911,7 @@ def list_canonical_location_mentions(
         ).all()
     )
     mention_ids = [int(m.id) for m, _, _ in triples if m.id is not None]  # type: ignore[union-attr]
-    texts = _first_occurrence_mention_text_by_mention_id(session, mention_ids)
+    texts = first_occurrence_mention_text_by_mention_id(session, mention_ids)
 
     mentions_out: list[LinkedMention] = []
     for mention, article, loc in triples:

@@ -38,9 +38,9 @@ s3_output         text_input
 | Runtime re-export | `packages/backfield-agate/src/agate_runtime/nodes/<snake_case>.py` |
 | Runner registry | `packages/backfield-agate/src/agate_runtime/nodes/__init__.py` |
 | Async runner registry | `packages/backfield-agate/src/agate_runtime/runners.py` |
-| Worker execution | `apps/worker/src/worker/tasks.py` |
-| Synced UI copy | `apps/agate-ui/src/nodes/<snake_case>/` |
-| Generated UI registry | `apps/agate-ui/src/nodes/registry.ts` |
+| Worker execution | `apps/worker/src/worker/jobs/runs.py` |
+| Synced UI copy (generated, gitignored) | `apps/agate-ui/src/nodes/<snake_case>/` |
+| Generated UI registry (gitignored) | `apps/agate-ui/src/nodes/registry.ts` |
 | Panel shell | `apps/agate-ui/src/components/NodePanel.tsx` |
 | Panel tabs | `apps/agate-ui/src/lib/nodePanelTabs.ts` |
 | Compatibility | `apps/agate-ui/src/lib/nodeCompatibility.ts` |
@@ -95,8 +95,7 @@ for `apps/agate-ui` before TypeScript check or tests. `scripts/sync-nodes.js`:
 - injects `nodeMetadata` into copied components when necessary;
 - regenerates `src/nodes/registry.ts`.
 
-A node change includes both the package source and generated app copy in the same
-reviewable change.
+The generated `src/nodes/` directory is gitignored; commit only the package source.
 
 ## Runtime contract
 
@@ -114,6 +113,17 @@ Decide explicitly whether output is:
 
 Use Pydantic models for structured boundaries and test output shape and failures.
 LLM work must flow through the existing call and usage tracking paths.
+
+### Other names (Person and Organization Extract)
+
+Person Extract and Organization Extract keep `name` as the name the article mainly uses and list
+any other names the article itself gives for the same entity in `also_known_as`: a legal name
+behind a stage name or a nickname the story introduces for people, an acronym beside its full name
+or a former name for organizations. In the compact format the list rides in the extras object as
+`aka`. Names never come from general knowledge. When Organization Extract stitches an acronym to
+its full name across chunks, it keeps the other form in `also_known_as`. Ingest stores up to three
+on the row's `source_details_json`, combined across articles, and matching uses them as described
+in [canonicalization](../architecture/canonicalization.md).
 
 ### Person Enrich
 
@@ -184,8 +194,14 @@ Dispatch trusts extract **type**: `place` always attempts POI geocoding (parks,
 zoos, plazas, conservatories included); `natural` is reserved for true geographic
 features (rivers, lakes, mountains). Deterministic component building must not
 reinterpret `type: place` as natural from name tokens like park or river.
-When extract co-mentions a named venue with its street (comma or parenthetical),
-PlaceExtract emits one `place` row and attaches the street on
+Component building reads everyday country names (`Vatican City`, `Gaza`, `Burma`,
+`The Netherlands`) as countries. It fills in a missing US state only from the article: the state
+the article pairs with that city, the state at the start of a political district name, or the
+article's anchor state for rows with no city. A city the article never pairs with a state gets no
+guessed state, so `Jerusalem` is never filed under the newsroom's state.
+When extract co-mentions a named venue with its street (comma or parenthetical), or
+a listing item gives a venue name immediately followed by its address (never paired
+across items), PlaceExtract emits one `place` row and attaches the street on
 `components.address`; compact expansion peels house-number parentheticals out of
 the place name. Independently extracted address and place rows still remain
 separate in GeocodeAgent reconciliation even when they share coordinates.
@@ -213,15 +229,18 @@ This exception does **not** loosen Stylebook/cache linking sanity.
 Place geocoding passes extracted `components.address` into Pelias structured
 queries (venue name remains in free-text search). Before the web-search
 waterfall, Place runs a Pelias `layers=venue` name probe and accepts only a
-uniquely decisive venue under the same POI evidence rules. Router
-`no_web_search` skips *upfront* address discovery when a street line is already
-present; Place may still run the same discovery waterfall as a **fallback**
-after inconclusive Pelias. The waterfall tries Brave Web Search first, then
-Brave Place Search, then DuckDuckGo. A provider stops the waterfall only when
-its evidence yields a complete physical address. For US addressable buildings,
-a street corridor without a house number is incomplete and advances to the next
-provider. Resolved and review rows retain a sanitized audit of provider, result
-count, outcome, and selected source; raw snippets and URLs are not persisted.
+uniquely decisive venue under the same POI evidence rules. After a Stylebook
+cache miss, `route_strategy` picks a closed strategy with a **fixed rule** (no
+LLM): only `place` rows without a street line in `components.address` use
+`web_search`; every other type uses `no_web_search`. `no_web_search` skips
+*upfront* address discovery when a street line is already present; Place may
+still run the same discovery waterfall as a **fallback** after inconclusive
+Pelias. The waterfall tries Brave Web Search first, then Brave Place Search,
+then DuckDuckGo. A provider stops the waterfall only when its evidence yields a
+complete physical address. For US addressable buildings, a street corridor
+without a house number is incomplete and advances to the next provider.
+Resolved and review rows retain a sanitized audit of provider, result count,
+outcome, and selected source; raw snippets and URLs are not persisted.
 
 `street_road` geocoding tries Pelias `layers=street` first, unions accepted
 segment bboxes from Pelias metadata (city/state and street-name head gates),
@@ -239,6 +258,13 @@ text. End `prompts/extract.md` with:
 ```
 
 This keeps the reusable prompt prefix stable while the article text varies.
+
+School-name expansion in `PlaceExtract` and `OrganizationExtract` is conservative.
+Prep context may add generic institutional words (`Richards` → `Richards High School`).
+A longer official identity is allowed only when article context identifies one school
+unambiguously; extraction must not invent names, initials, directional qualifiers,
+campuses, or numbers. Cross-chunk place stitching preserves the first supported name
+instead of treating a longer variant as better evidence.
 
 `PlaceExtract` **`geocode_hints`** must carry geographic disambiguators (street,
 neighborhood, nearby landmark, which branch)—not story synopsis—so
@@ -342,6 +368,34 @@ context window (8,000-token fallback when metadata is unknown) and fail with gui
 to add Document Chunker. Article Metadata and Embed Text keep whole-document outputs
 but truncate prompt/embedding body input safely.
 
+Person and Organization Extract do not ask the model to copy
+article sentences. The article is cut into numbered units (`agate_utils.text_units`): a blank
+line, or a line break after a finished sentence, starts a new unit, and everything else is split
+at sentence ends (a quotation that spans several sentences stays in one unit, so a mention of the
+speaker covers the whole quote), with a size cap for text that has no punctuation. The prompt shows
+`[12] Some sentence.`, and each mention in the model's reply is a unit number (or a
+`[first, last]` range, for example a quote split by attribution) plus a quote flag. Backfield
+turns those into the exact article text with `start_char` and `end_char`, so the model never
+writes article text back, which keeps a provider's copyright filter from blocking the reply, and
+mentions always match the article. Numbering happens once per article, so chunks share unit
+numbers; a chunk owns the units that start inside its own range, and a person or organization
+is kept by the chunk where its first mention starts. Output is always the compact array format;
+there is no output-mode setting, and a saved `output_mode` in an older flow is ignored.
+
+The prompt the model receives has two parts. The editable part (`prompts/extract.md`, or a flow's
+own saved prompt) holds editorial rules only. The output layout, short codes, and unit-number
+rules are added by code (`compact_prompt.py` and `prompts/_output_format_compact.json`) and are
+shown read-only in the panel, so editing a prompt cannot change what the parser expects. Keep
+layout instructions out of `extract.md`.
+
+A flow saves a prompt only when someone edits it. New nodes start with none and follow the
+bundled prompt. The panel says the prompt "has been changed from its default" and offers "Reset to
+default" to drop a saved copy. Older flows saved a copy of the bundled prompt when the node was
+added; those copies resolve to the bundled prompt at run time when they match a version listed in
+the node's `legacy_prompts.py`. When you change `extract.md` for Place, Person, or Organization
+Extract, add the fingerprint of the version it replaces (`prompt_fingerprint` in
+`agate_nodes/place_extract/prompt_template.py`) so existing flows follow the update.
+
 Embed Text input limit: the embedding model (`text-embedding-3-small`) rejects inputs over 8,192
 tokens, so the composed input (headline, body, then metadata) is capped at 8,000 real tokens
 (`cl100k_base`, counted through LiteLLM's bundled tokenizer, no network needed). Only the article
@@ -356,11 +410,13 @@ does not support it. Place, Person, and Organization Extract send
 `reasoning_effort=low` to the original GPT-5 family (`gpt-5`, `gpt-5-mini`,
 `gpt-5-nano`): at `minimal`, nano answers the extract prompt with an empty list for
 articles full of entities. Other GPT-5 calls still pick the lowest LiteLLM-supported
-effort (`none`, then `minimal`). GPT-6 and later omit temperature while reasoning
-is on, including when no effort is set. `reasoning_effort=none` may still send
-the caller's temperature. There is no GPT-6 effort default. Stylebook candidate and
-cleanup AI review calls go through the same completion helper when they invoke
-`call_llm` without an Agate run id. Models that LiteLLM's model map flags `supports_sampling_params: false`, such as
+effort (`none`, then `minimal`). GPT-6 and later also default to `reasoning_effort=none`,
+but omit temperature unless the caller explicitly requests `reasoning_effort=none`: at the
+default, temperature 0 often makes GPT-6 return an empty JSON list. Every `call_llm` call (Agate nodes, Stylebook review, worker adjudication) goes
+through LiteLLM and this completion helper, and each attempt is recorded as an AI call record
+whenever a tracking context is attached: Agate runs and Stylebook review runs. Outside Agate
+runs, missing provider keys fall back to environment variables such as `OPENAI_API_KEY`.
+Models that LiteLLM's model map flags `supports_sampling_params: false`, such as
 Claude Opus 5.5, Sonnet 5.5 and Haiku 5.5, also omit temperature, because
 Anthropic's API rejects the parameter for them.
 
@@ -460,9 +516,8 @@ Locations, people, and organizations use the entity implementation path.
 5. Register panel tabs and any new icon.
 6. Wire output lookup, visualization, persistence, or review only when required by
    the node contract.
-7. Run `npm run sync-nodes` from `apps/agate-ui`.
-8. Verify package and generated app trees changed together.
-9. Run targeted tests, then:
+7. Run `npm run sync-nodes` from `apps/agate-ui` and check the panel in the app.
+8. Run targeted tests, then:
 
 ```bash
 make lint

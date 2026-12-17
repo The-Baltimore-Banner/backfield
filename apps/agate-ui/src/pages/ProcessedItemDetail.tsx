@@ -33,6 +33,7 @@ import {
   rerunWarningBody,
   shouldOfferUpdatedFlow,
 } from '@/lib/rerunWarning'
+import { buildRerunChoice } from '@/lib/rerunChoice'
 import {
   flowChangedSinceRun,
   graphSpecSnapshotJsonFromRun,
@@ -76,7 +77,7 @@ const PROCESSED_ITEM_TAB_LABELS: Record<ProcessedItemDetailTab, string> = {
 }
 
 export default function ProcessedItemDetail() {
-  const { showError, showConfirm, showConfirmChoice, showMessage } = useAppMessage()
+  const { showError, showConfirm, showConfirmChoice, showRerunChoice, showMessage } = useAppMessage()
   const { runId, itemId } = useParams<{ runId: string; itemId: string }>()
   const navigate = useNavigate()
   const location = useLocation()
@@ -86,6 +87,7 @@ export default function ProcessedItemDetail() {
   const rerunSawInFlightRef = useRef(false)
   /** True after the first successful item load; avoids full-page spinner on soft reloads. */
   const hasLoadedItemRef = useRef(false)
+  const itemLoadIdRef = useRef(0)
   const [reviewDirty, setReviewDirty] = useState(false)
   const [run, setRun] = useState<Run | null>(null)
   const [graph, setGraph] = useState<Graph | null>(null)
@@ -182,6 +184,7 @@ export default function ProcessedItemDetail() {
     if (runId && itemId) {
       void loadItemData()
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- loadItemData only reads runId and itemId
   }, [runId, itemId])
 
   useEffect(() => {
@@ -301,6 +304,8 @@ export default function ProcessedItemDetail() {
 
   async function loadItemData() {
     if (!runId || !itemId) return
+    const loadId = ++itemLoadIdRef.current
+    const isSuperseded = () => itemLoadIdRef.current !== loadId
 
     const parsedItemId = parseInt(itemId, 10)
     if (Number.isNaN(parsedItemId)) {
@@ -320,14 +325,17 @@ export default function ProcessedItemDetail() {
       }
       const runData = await getRun(runId)
       const graphData = await getGraph(runData.graph_id)
+      if (isSuperseded()) return
       setRun(runData)
       setGraph(graphData)
 
       try {
         const itemData = await getProcessedItem(runId, parsedItemId)
+        if (isSuperseded()) return
         setItem(itemData)
         hasLoadedItemRef.current = true
       } catch {
+        if (isSuperseded()) return
         const syn = runData.items?.find((i) => i.id === parsedItemId && i.synthetic)
         if (syn) {
           const outs = runData.node_outputs ?? {}
@@ -362,12 +370,15 @@ export default function ProcessedItemDetail() {
         }
       }
     } catch (error) {
+      if (isSuperseded()) return
       console.error('Failed to load item data:', error)
       setItem(null)
       hasLoadedItemRef.current = false
     } finally {
-      setLoading(false)
-      setTabContentLoading(false)
+      if (!isSuperseded()) {
+        setLoading(false)
+        setTabContentLoading(false)
+      }
     }
   }
 
@@ -640,6 +651,20 @@ export default function ProcessedItemDetail() {
       updatedPolicy,
       showConfirm,
       showConfirmChoice,
+      showRerunChoice,
+      rerunChoice: buildRerunChoice({
+        title: continuePastGuard ? 'Process anyway?' : RERUN_WARNING_TITLE,
+        scope: { kind: 'items', count: 1 },
+        flowName: graph?.name,
+        runStartedAt: run?.created_at,
+        originalSpec: runTimeSpec,
+        currentSpec: graph?.spec,
+        originalPolicy,
+        updatedPolicy,
+        note: continuePastGuard
+          ? 'This story is outside the limits set on Processing Guard. This attempt will keep going, which may take longer and cost more. Later runs still use those limits.'
+          : undefined,
+      }),
     })
     if (!decision) return
     rerunSawInFlightRef.current = false

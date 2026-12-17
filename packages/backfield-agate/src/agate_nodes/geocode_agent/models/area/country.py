@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from typing import Any, Optional
+from typing import Any
 
 from agate_utils.geocoding.geocoding_types import GeocodingResult
 from agate_utils.geocoding.pelias import (
@@ -12,9 +12,9 @@ from agate_utils.geocoding.pelias import (
 from agate_utils.geocoding.pelias import (
     geocode_structured_candidates as pelias_structured_candidates,
 )
+from agate_utils.geocoding.provider_health import record_geocoder_skipped_no_credential
 
 from .area import Area
-from agate_utils.geocoding.provider_health import record_geocoder_skipped_no_credential
 
 logger = logging.getLogger(__name__)
 
@@ -73,10 +73,10 @@ class Country(Area):
 
     async def geocode(
         self,
-        pelias_api_key: Optional[str] = None,
-        geocodio_api_key: Optional[str] = None,
-        openai_api_key: Optional[str] = None,
-    ) -> Optional[GeocodingResult]:
+        pelias_api_key: str | None = None,
+        geocodio_api_key: str | None = None,
+        openai_api_key: str | None = None,
+    ) -> GeocodingResult | None:
         """Pelias country-layer bbox only; never invent geometry via other providers."""
         del geocodio_api_key, openai_api_key  # unused — countries stay Pelias-only
         logger.info("Geocoding country boundary: %s (%s)", self.name, self._expected_country_code())

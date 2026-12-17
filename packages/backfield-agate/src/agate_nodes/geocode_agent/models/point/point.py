@@ -1,15 +1,17 @@
 import asyncio
 import logging
-from typing import Optional, Dict, Any
+
 from agate_utils.geocoding.geocoding_types import GeocodingResult
-from agate_utils.geocoding.pelias import geocode_search as pelias_search
 from agate_utils.geocoding.geocodio import (
     geocode_search as geocodio_search,
+)
+from agate_utils.geocoding.geocodio import (
     is_acceptable_geocodio_accuracy,
 )
+from agate_utils.geocoding.pelias import geocode_search as pelias_search
+from agate_utils.geocoding.provider_health import record_geocoder_skipped_no_credential
 
 from ..base import Location
-from agate_utils.geocoding.provider_health import record_geocoder_skipped_no_credential
 
 logger = logging.getLogger(__name__)
 
@@ -30,9 +32,9 @@ class Point(Location):
 
     async def geocode(
         self,
-        pelias_api_key: Optional[str] = None,
-        geocodio_api_key: Optional[str] = None,
-    ) -> Optional[GeocodingResult]:
+        pelias_api_key: str | None = None,
+        geocodio_api_key: str | None = None,
+    ) -> GeocodingResult | None:
         """Geocode a point using the Pelias → Geocodio → Nominatim fallback chain."""
         # A provider that was never asked is not a provider that found
         # nothing. Without this the two are the same NULL geometry.

@@ -9,7 +9,7 @@ DOCKER_BAKE_ENV := APP_VERSION=$(APP_VERSION) GIT_SHA=$(GIT_SHA) BUILD_TIME=$(BU
 
 .PHONY: help \
 	bootstrap install-cli-shim install-user-cli uninstall-user-cli \
-	up up-detached down logs migrate migrate-host reset-db clear-entity-data \
+	up up-detached down logs migrate migrate-host migrate-check reset-db clear-entity-data \
 	docker-trim docker-trim-full \
 	lint format test smoke smoke-fast smoke-observability \
 	ui-bootstrap ui-typecheck ui-test ui-build agate-ui-build stylebook-ui-build \
@@ -27,6 +27,7 @@ help:
 	@echo "  make logs                - Follow stack logs"
 	@echo "  make migrate             - Run Alembic via compose migrate service"
 	@echo "  make migrate-host        - Run Alembic on the host (Postgres on :5433)"
+	@echo "  make migrate-check       - Fail if ORM models and the migrated schema differ"
 	@echo "  make reset-db            - Wipe compose volumes and database"
 	@echo "  make clear-entity-data   - Truncate entity + run data (BACKFIELD_CONFIRM_CLEAR=1)"
 	@echo "  make docker-trim         - Opt-in: reclaim unused Docker data host-wide (keeps volumes)"
@@ -91,6 +92,9 @@ migrate:
 migrate-host:
 	$(BACKFIELD) migrate
 
+migrate-check:
+	cd packages/backfield-db && uv run alembic check
+
 reset-db:
 	$(BACKFIELD) reset-db --yes
 
@@ -125,8 +129,8 @@ format:
 	uv run ruff format packages apps tests
 
 test:
-	uv run pytest packages/backfield-agate/tests packages/backfield-auth/tests packages/backfield-db/tests packages/backfield-cli/tests packages/backfield-events/tests packages/backfield-observability/tests -q
-	uv run pytest tests -q
+	uv run pytest packages/backfield-agate/tests packages/backfield-auth/tests packages/backfield-db/tests packages/backfield-cli/tests packages/backfield-events/tests packages/backfield-observability/tests -q -n auto
+	uv run pytest tests -q -n auto
 
 smoke:
 	uv run python -u tests/smoke/golden_path_stack.py
@@ -135,6 +139,7 @@ smoke-fast:
 	uv run python -u tests/smoke/smoke_auth.py
 	uv run python -u tests/smoke/smoke_agate_basic.py
 	uv run python -u tests/smoke/smoke_stylebook_basic.py
+	uv run python -u tests/smoke/smoke_cleanup_api.py
 
 smoke-observability:
 	uv run python -u tests/smoke/smoke_observability.py
@@ -153,7 +158,7 @@ ui-bootstrap:
 
 ui-typecheck:
 	cd packages/backfield-ui && npm ci
-	cd apps/agate-ui && npm ci && npm run sync-nodes && npx tsc --noEmit
+	cd apps/agate-ui && npm ci && npm run sync-nodes && npx tsc --noEmit && npm run lint
 	cd apps/stylebook-ui && npm ci && npx tsc --noEmit
 	cd apps/api-playground && npm ci && npm run lint
 

@@ -132,7 +132,6 @@ def test_run_migrations_against_fresh_postgres_creates_extensions(
     target_url = admin_url.rsplit("/", 1)[0] + f"/{db_name}"
     monkeypatch.setenv("BACKFIELD_DATABASE_URL_DIRECT", target_url)
     monkeypatch.delenv("BACKFIELD_DATABASE_URL", raising=False)
-    monkeypatch.delenv("DATABASE_URL", raising=False)
 
     try:
         run_migrations()
@@ -177,7 +176,6 @@ def test_071_upgrade_and_downgrade_against_postgres(
     target_url = admin_url.rsplit("/", 1)[0] + f"/{db_name}"
     monkeypatch.setenv("BACKFIELD_DATABASE_URL_DIRECT", target_url)
     monkeypatch.delenv("BACKFIELD_DATABASE_URL", raising=False)
-    monkeypatch.delenv("DATABASE_URL", raising=False)
     config = build_alembic_config()
 
     try:
@@ -226,6 +224,51 @@ def test_071_upgrade_and_downgrade_against_postgres(
         index_names = {row["name"] for row in downgraded.get_indexes("backfield_project")}
         assert "ix_backfield_project_org_workspace" not in index_names
         assert "ix_backfield_project_org_stylebook" not in index_names
+    finally:
+        with admin_engine.connect() as conn:
+            conn.execution_options(isolation_level="AUTOCOMMIT")
+            conn.execute(
+                text(
+                    "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
+                    f"WHERE datname = '{db_name}' AND pid <> pg_backend_pid()"
+                )
+            )
+            conn.execute(text(f'DROP DATABASE IF EXISTS "{db_name}"'))
+
+
+def test_migrated_schema_matches_models_against_postgres(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A database at head matches the ORM models, so no model column lacks a migration.
+
+    ``alembic check`` compares the migrated schema with the models. A model column that no
+    migration creates, or a migrated column that no model declares, fails it. This catches a
+    column lost when an upstream merge moves or splits the model modules.
+    """
+    admin_url = os.environ.get(
+        "BACKFIELD_MIGRATE_TEST_ADMIN_URL",
+        "postgresql+psycopg://postgres:postgres@localhost:5433/postgres",
+    )
+    if not admin_url.startswith("postgresql"):
+        pytest.skip("postgres-only migration integration test")
+    try:
+        admin_engine = create_engine(admin_url)
+        with admin_engine.connect() as conn:
+            conn.execute(text("SELECT 1"))
+    except OperationalError:
+        pytest.skip("postgres not available for migration integration test")
+
+    db_name = f"backfield_migrate_check_{uuid.uuid4().hex[:10]}"
+    with admin_engine.connect() as conn:
+        conn.execution_options(isolation_level="AUTOCOMMIT")
+        conn.execute(text(f'CREATE DATABASE "{db_name}"'))
+    target_url = admin_url.rsplit("/", 1)[0] + f"/{db_name}"
+    monkeypatch.setenv("BACKFIELD_DATABASE_URL_DIRECT", target_url)
+    monkeypatch.delenv("BACKFIELD_DATABASE_URL", raising=False)
+
+    try:
+        run_migrations()
+        command.check(build_alembic_config())
     finally:
         with admin_engine.connect() as conn:
             conn.execution_options(isolation_level="AUTOCOMMIT")

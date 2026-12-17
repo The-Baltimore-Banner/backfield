@@ -1,0 +1,485 @@
+"""Candidate queue reads for keyed cleanup clients.
+
+A candidate is a project-level record (a "substrate" row) that is not linked to a canonical yet.
+The queue matches what the Stylebook UI lists: open means pending a link decision, deferred means
+the editor set it aside. Queues are per project (D41); a Stylebook-wide view covers every project
+assigned to the Stylebook.
+"""
+
+from __future__ import annotations
+
+from datetime import datetime
+from typing import Literal
+
+from backfield_db import BackfieldProject, SubstrateArticle
+from pydantic import BaseModel, Field, JsonValue
+from sqlalchemy import ColumnElement, and_, exists, false, func, or_, true
+from sqlmodel import Session, col, select
+
+from backfield_entities.canonical.link import CANONICAL_LINK_PENDING, CANONICAL_LINK_WAIVED
+from backfield_entities.catalog.search import substrate_name_ilike_filter
+from backfield_entities.cleanup.cursor import decode_cursor, encode_cursor
+from backfield_entities.cleanup.entity_models import CleanupEntityModels, SubstrateRow
+from backfield_entities.cleanup.evidence import EvidenceSnippet, SnippetControls, fetch_snippets
+from backfield_entities.cleanup.export import ExportFilters, mention_article_conditions
+from backfield_entities.entities.linking.shortlist import substrate_match_shortlist
+from backfield_entities.entities.location.types import PLACE_EXTRACT_LOCATION_TYPES
+from backfield_entities.matching.contract import MatchChannel, MatchEntry
+from backfield_entities.review.recommendation import Recommendation
+from backfield_entities.review.staleness import candidate_reviews
+
+CandidateStatus = Literal["open", "deferred"]
+CANDIDATES_DEFAULT_LIMIT = 50
+CANDIDATES_MAX_LIMIT = 200
+MATCH_LIMIT = 24
+CANONICAL_LINK_STATUS: dict[CandidateStatus, str] = {
+    "open": CANONICAL_LINK_PENDING,
+    "deferred": CANONICAL_LINK_WAIVED,
+}
+
+
+class CandidateItem(BaseModel):
+    id: int = Field(description="Id of the project-level record.")
+    entity: str
+    project_slug: str
+    project_name: str
+    name: str
+    kind: str | None
+    status: CandidateStatus
+    created_at: datetime
+    note: str | None = None
+    recommendation: Recommendation | None = Field(
+        default=None, description="What the review or ingest recommends, with tier and source."
+    )
+    changed_since_review: bool = Field(
+        default=False,
+        description="The recommended record changed after the review; excluded from bulk accept.",
+    )
+    review_reasons: list[dict[str, JsonValue]] = Field(
+        description="Why the record needs a decision, as recorded at ingest."
+    )
+
+
+class CandidatePage(BaseModel):
+    entity: str
+    queue_scope: Literal["project", "stylebook"]
+    status: CandidateStatus
+    total: int
+    items: list[CandidateItem]
+    next_cursor: str | None = None
+
+
+class CandidateProjectCount(BaseModel):
+    project_slug: str
+    project_name: str
+    count: int
+
+
+class CandidateCounts(BaseModel):
+    total: int
+    projects: list[CandidateProjectCount]
+
+
+class CandidateTypes(BaseModel):
+    types: list[str]
+
+
+class CatalogMatch(BaseModel):
+    canonical_id: str
+    label: str
+    kind: str | None
+    formatted_address: str | None = None
+    strong: bool = Field(
+        default=False,
+        description="True when matching rules alone treat this as the same entity.",
+    )
+    channels: list[MatchChannel] = Field(
+        default_factory=list,
+        description=(
+            "Signals that surfaced the match (exact name, fuzzy text, semantic, nearby, "
+            "or another name the article gives)."
+        ),
+    )
+
+
+class CandidateEvidence(BaseModel):
+    candidate: CandidateItem
+    snippets: list[EvidenceSnippet]
+    matches: list[CatalogMatch] = Field(description="Ranked catalog matches, best first.")
+
+
+class CandidatesCursor(BaseModel):
+    """Position after the last row returned, in the queue's (sort value, id) order."""
+
+    after_sort: str
+    after_id: int
+
+
+class CandidateNotFoundError(LookupError):
+    """Raised when a candidate id is not an open or deferred candidate in the requested scope."""
+
+
+def stylebook_project_ids(
+    session: Session, *, stylebook_id: int, organization_id: int
+) -> list[int]:
+    """Projects assigned to the Stylebook, for the Stylebook-wide queue view."""
+    rows = session.exec(
+        select(BackfieldProject.id).where(
+            BackfieldProject.organization_id == organization_id,
+            BackfieldProject.stylebook_id == stylebook_id,
+        )
+    ).all()
+    return [int(row) for row in rows if row is not None]
+
+
+LIKE_ESCAPE = "\\"
+
+
+def _escape_like(text: str) -> str:
+    """Make `%` and `_` in a search term match themselves."""
+    return (
+        text.replace(LIKE_ESCAPE, LIKE_ESCAPE * 2)
+        .replace("%", f"{LIKE_ESCAPE}%")
+        .replace("_", f"{LIKE_ESCAPE}_")
+    )
+
+
+def _name_filter(models: CleanupEntityModels, q: str) -> ColumnElement[bool]:
+    substrate = models.substrate
+    if models.name == "locations":
+        return substrate_name_ilike_filter(
+            q,
+            name_column=col(substrate.name),
+            normalized_name_column=col(substrate.normalized_name),
+        )
+    term = f"%{_escape_like(q.strip())}%"
+    return or_(
+        col(substrate.name).ilike(term, escape=LIKE_ESCAPE),
+        col(substrate.normalized_name).ilike(term, escape=LIKE_ESCAPE),
+    )
+
+
+def _sort_column(models: CleanupEntityModels) -> ColumnElement[str]:
+    substrate = models.substrate
+    if models.name == "people":
+        return func.coalesce(col(substrate.sort_key), col(substrate.normalized_name))
+    if models.name == "organizations":
+        return func.lower(col(substrate.normalized_name))
+    return col(substrate.normalized_name)
+
+
+def _queue_filters(
+    models: CleanupEntityModels,
+    *,
+    project_ids: list[int],
+    status: CandidateStatus,
+    q: str | None,
+    kind: str | None,
+    needs_review: bool | None,
+    date_filters: ExportFilters,
+) -> list[ColumnElement[bool]]:
+    substrate = models.substrate
+    link_column = models.column(substrate, models.substrate_canonical_column)
+    kind_column = models.column(substrate, models.kind_column)
+    filters: list[ColumnElement[bool]] = [
+        col(substrate.project_id).in_(project_ids),
+        col(link_column).is_(None),
+        substrate.canonical_link_status == CANONICAL_LINK_STATUS[status],
+    ]
+    if q and q.strip():
+        filters.append(_name_filter(models, q))
+    if kind and kind.strip():
+        filters.append(kind_column == kind.strip())
+    if needs_review is True and status == "open":
+        mention_substrate = models.column(models.mention, models.mention_substrate_column)
+        filters.append(
+            exists().where(
+                mention_substrate == substrate.id,
+                models.mention.deleted == false(),
+                models.mention.needs_review == true(),
+            )
+        )
+    if date_filters.mentioned_from is not None or date_filters.mentioned_to is not None:
+        mention_substrate = models.column(models.mention, models.mention_substrate_column)
+        filters.append(
+            exists().where(
+                mention_substrate == substrate.id,
+                SubstrateArticle.id == models.mention.article_id,
+                *mention_article_conditions(models, date_filters),
+            )
+        )
+    return filters
+
+
+def _review_items(raw: JsonValue) -> list[dict[str, JsonValue]]:
+    if isinstance(raw, list):
+        return [dict(item) for item in raw if isinstance(item, dict)]
+    if isinstance(raw, dict):
+        return [dict(raw)]
+    return []
+
+
+def _review_note(items: list[dict[str, JsonValue]]) -> str | None:
+    for item in reversed(items):
+        if str(item.get("code") or "") == "review_note":
+            note = str(item.get("note") or "").strip()
+            return note or None
+    return None
+
+
+def _candidate_item(
+    models: CleanupEntityModels,
+    row: SubstrateRow,
+    project: BackfieldProject,
+    review: tuple[Recommendation | None, bool],
+) -> CandidateItem:
+    items = _review_items(row.canonical_review_reasons_json)
+    recommendation, changed_since_review = review
+    return CandidateItem(
+        id=int(row.id),
+        entity=models.name,
+        project_slug=str(project.slug),
+        project_name=str(project.name),
+        name=str(row.name),
+        kind=getattr(row, models.kind_column),
+        status="deferred" if row.canonical_link_status == CANONICAL_LINK_WAIVED else "open",
+        created_at=row.created_at,
+        note=_review_note(items),
+        recommendation=recommendation,
+        changed_since_review=changed_since_review,
+        review_reasons=items,
+    )
+
+
+def _projects_by_id(session: Session, project_ids: list[int]) -> dict[int, BackfieldProject]:
+    if not project_ids:
+        return {}
+    rows = session.exec(
+        select(BackfieldProject).where(col(BackfieldProject.id).in_(project_ids))
+    ).all()
+    return {int(p.id): p for p in rows if p.id is not None}
+
+
+def list_candidates(
+    session: Session,
+    models: CleanupEntityModels,
+    *,
+    stylebook_id: int,
+    project_ids: list[int],
+    queue_scope: Literal["project", "stylebook"],
+    status: CandidateStatus,
+    q: str | None,
+    kind: str | None,
+    needs_review: bool | None,
+    date_filters: ExportFilters,
+    cursor: str | None,
+    limit: int,
+) -> CandidatePage:
+    """One page of the candidate queue.
+
+    Raises ``InvalidCursorError`` when ``cursor`` cannot be decoded.
+    """
+    filters = _queue_filters(
+        models,
+        project_ids=project_ids,
+        status=status,
+        q=q,
+        kind=kind,
+        needs_review=needs_review,
+        date_filters=date_filters,
+    )
+    total = int(
+        session.scalar(select(func.count()).select_from(models.substrate).where(*filters)) or 0
+    )
+    sort_value = _sort_column(models)
+    page_filters = list(filters)
+    if cursor:
+        position = decode_cursor(cursor, CandidatesCursor)
+        page_filters.append(
+            or_(
+                sort_value > position.after_sort,
+                and_(
+                    sort_value == position.after_sort,
+                    col(models.substrate.id) > position.after_id,
+                ),
+            )
+        )
+    rows = session.exec(
+        select(models.substrate, sort_value.label("sort_value"))
+        .where(*page_filters)
+        .order_by(sort_value.asc(), col(models.substrate.id).asc())
+        .limit(limit + 1)
+    ).all()
+    has_more = len(rows) > limit
+    page_rows = rows[:limit]
+    projects = _projects_by_id(session, [int(row.project_id) for row, _ in page_rows])
+    reviews = candidate_reviews(
+        session,
+        stylebook_id=stylebook_id,
+        entity_type=models.singular,
+        reasons=[row.canonical_review_reasons_json for row, _ in page_rows],
+    )
+    items = [
+        _candidate_item(models, row, projects[int(row.project_id)], review)
+        for (row, _), review in zip(page_rows, reviews, strict=True)
+    ]
+    next_cursor = None
+    if has_more:
+        last_row, last_sort = page_rows[-1]
+        next_cursor = encode_cursor(
+            CandidatesCursor(after_sort=str(last_sort), after_id=int(last_row.id))
+        )
+    return CandidatePage(
+        entity=models.name,
+        queue_scope=queue_scope,
+        status=status,
+        total=total,
+        items=items,
+        next_cursor=next_cursor,
+    )
+
+
+def count_candidates(
+    session: Session,
+    models: CleanupEntityModels,
+    *,
+    project_ids: list[int],
+    status: CandidateStatus,
+    q: str | None,
+    kind: str | None,
+    needs_review: bool | None,
+    date_filters: ExportFilters,
+) -> CandidateCounts:
+    """Queue size per project."""
+    filters = _queue_filters(
+        models,
+        project_ids=project_ids,
+        status=status,
+        q=q,
+        kind=kind,
+        needs_review=needs_review,
+        date_filters=date_filters,
+    )
+    rows = session.exec(
+        select(models.substrate.project_id, func.count())
+        .where(*filters)
+        .group_by(models.substrate.project_id)
+    ).all()
+    counts = {int(project_id): int(count) for project_id, count in rows}
+    projects = _projects_by_id(session, project_ids)
+    per_project = [
+        CandidateProjectCount(
+            project_slug=str(project.slug),
+            project_name=str(project.name),
+            count=counts.get(project_id, 0),
+        )
+        for project_id, project in sorted(projects.items(), key=lambda p: p[1].name.lower())
+    ]
+    return CandidateCounts(total=sum(p.count for p in per_project), projects=per_project)
+
+
+def list_candidate_kinds(
+    session: Session,
+    models: CleanupEntityModels,
+    *,
+    project_ids: list[int],
+    status: CandidateStatus,
+) -> CandidateTypes:
+    """Kinds usable as a filter: the fixed place taxonomy, or the kinds present in the queue."""
+    if models.name == "locations":
+        return CandidateTypes(types=list(PLACE_EXTRACT_LOCATION_TYPES))
+    filters = _queue_filters(
+        models,
+        project_ids=project_ids,
+        status=status,
+        q=None,
+        kind=None,
+        needs_review=None,
+        date_filters=ExportFilters(),
+    )
+    kind_column = models.column(models.substrate, models.kind_column)
+    rows = session.exec(
+        select(func.distinct(kind_column)).where(
+            *filters, col(kind_column).is_not(None), func.length(func.trim(kind_column)) > 0
+        )
+    ).all()
+    return CandidateTypes(types=sorted({str(value).strip() for value in rows if value is not None}))
+
+
+def _ranked_matches(session: Session, *, stylebook_id: int, row: SubstrateRow) -> list[MatchEntry]:
+    return substrate_match_shortlist(
+        session, stylebook_id=stylebook_id, row=row, limit=MATCH_LIMIT
+    ).entries
+
+
+def _catalog_matches(
+    session: Session, models: CleanupEntityModels, ranked: list[MatchEntry]
+) -> list[CatalogMatch]:
+    ids = [entry.canonical_id for entry in ranked]
+    canonicals = (
+        {
+            str(row.id): row
+            for row in session.exec(
+                select(models.canonical).where(col(models.canonical.id).in_(ids))
+            ).all()
+        }
+        if ids
+        else {}
+    )
+    matches: list[CatalogMatch] = []
+    for entry in ranked:
+        canonical = canonicals.get(entry.canonical_id)
+        matches.append(
+            CatalogMatch(
+                canonical_id=entry.canonical_id,
+                label=entry.label,
+                strong=entry.strong,
+                channels=list(entry.channels),
+                kind=models.canonical_kind(canonical) if canonical is not None else None,
+                formatted_address=(
+                    getattr(canonical, "formatted_address", None) if canonical is not None else None
+                ),
+            )
+        )
+    return matches
+
+
+def get_candidate_evidence(
+    session: Session,
+    models: CleanupEntityModels,
+    *,
+    stylebook_id: int,
+    project_ids: list[int],
+    candidate_id: int,
+    controls: SnippetControls,
+) -> CandidateEvidence:
+    """Article context and ranked catalog matches for one open or deferred candidate.
+
+    Raises ``CandidateNotFoundError`` when the id is not in the queue for ``project_ids``.
+    """
+    row = session.get(models.substrate, candidate_id)
+    if (
+        row is None
+        or int(row.project_id) not in project_ids
+        or getattr(row, models.substrate_canonical_column) is not None
+        or row.canonical_link_status not in CANONICAL_LINK_STATUS.values()
+    ):
+        raise CandidateNotFoundError(f"Candidate {candidate_id} not found")
+    projects = _projects_by_id(session, [int(row.project_id)])
+    [review] = candidate_reviews(
+        session,
+        stylebook_id=stylebook_id,
+        entity_type=models.singular,
+        reasons=[row.canonical_review_reasons_json],
+    )
+    return CandidateEvidence(
+        candidate=_candidate_item(models, row, projects[int(row.project_id)], review),
+        snippets=fetch_snippets(
+            session, models, condition=models.substrate.id == candidate_id, controls=controls
+        ),
+        matches=_catalog_matches(
+            session,
+            models,
+            _ranked_matches(session, stylebook_id=stylebook_id, row=row),
+        ),
+    )

@@ -16,7 +16,7 @@ import json
 
 from backfield_db import AgateRun
 from sqlmodel import Session, select
-from worker import tasks as worker_tasks
+from worker.jobs import runs as run_jobs
 
 HEALTH_KEY = "geocoder_provider_health"
 
@@ -80,7 +80,7 @@ def test_a_total_auth_failure_fails_the_run(batch_engine):
     run_id = _batch_run(engine, graph_id, [_item_payload(health) for _ in range(5)])
 
     with Session(engine) as session:
-        worker_tasks._finalize_s3_parent_run(session, run_id)
+        run_jobs.finalize_s3_parent_run_in_session(session, run_id)
 
     with Session(engine) as session:
         run = session.get(AgateRun, run_id)
@@ -112,7 +112,7 @@ def test_a_run_of_genuine_no_matches_still_succeeds(batch_engine):
     run_id = _batch_run(engine, graph_id, [_item_payload(health) for _ in range(5)])
 
     with Session(engine) as session:
-        worker_tasks._finalize_s3_parent_run(session, run_id)
+        run_jobs.finalize_s3_parent_run_in_session(session, run_id)
 
     with Session(engine) as session:
         run = session.get(AgateRun, run_id)
@@ -134,7 +134,7 @@ def test_the_counters_reach_the_run(batch_engine):
     run_id = _batch_run(engine, graph_id, [_item_payload(health) for _ in range(5)])
 
     with Session(engine) as session:
-        worker_tasks._finalize_s3_parent_run(session, run_id)
+        run_jobs.finalize_s3_parent_run_in_session(session, run_id)
 
     with Session(engine) as session:
         run = session.get(AgateRun, run_id)
@@ -150,7 +150,7 @@ def test_a_healthy_run_still_succeeds(batch_engine):
     run_id = _batch_run(engine, graph_id, [_item_payload(health) for _ in range(5)])
 
     with Session(engine) as session:
-        worker_tasks._finalize_s3_parent_run(session, run_id)
+        run_jobs.finalize_s3_parent_run_in_session(session, run_id)
 
     with Session(engine) as session:
         run = session.get(AgateRun, run_id)
@@ -164,7 +164,7 @@ def test_a_run_with_no_geocoding_at_all_still_succeeds(batch_engine):
     run_id = _batch_run(engine, graph_id, [_item_payload(None) for _ in range(3)])
 
     with Session(engine) as session:
-        worker_tasks._finalize_s3_parent_run(session, run_id)
+        run_jobs.finalize_s3_parent_run_in_session(session, run_id)
 
     with Session(engine) as session:
         run = session.get(AgateRun, run_id)
@@ -192,7 +192,7 @@ def test_an_already_failed_item_still_reports_the_item_failure(batch_engine):
         session.commit()
 
     with Session(engine) as session:
-        worker_tasks._finalize_s3_parent_run(session, run_id)
+        run_jobs.finalize_s3_parent_run_in_session(session, run_id)
 
     with Session(engine) as session:
         run = session.get(AgateRun, run_id)
@@ -209,7 +209,7 @@ def test_the_threshold_is_configurable(batch_engine, monkeypatch):
 
     monkeypatch.setenv("BACKFIELD_GEOCODER_ERROR_RATIO_THRESHOLD", "0.1")
     with Session(engine) as session:
-        worker_tasks._finalize_s3_parent_run(session, run_id)
+        run_jobs.finalize_s3_parent_run_in_session(session, run_id)
 
     with Session(engine) as session:
         run = session.get(AgateRun, run_id)
@@ -236,7 +236,7 @@ def test_the_same_block_echoed_by_two_nodes_is_counted_once(batch_engine):
     run_id = _batch_run(engine, graph_id, [echoed])
 
     with Session(engine) as session:
-        worker_tasks._finalize_s3_parent_run(session, run_id)
+        run_jobs.finalize_s3_parent_run_in_session(session, run_id)
 
     with Session(engine) as session:
         run = session.get(AgateRun, run_id)
@@ -262,7 +262,7 @@ def test_two_genuinely_different_blocks_are_both_counted(batch_engine):
     run_id = _batch_run(engine, graph_id, [payload])
 
     with Session(engine) as session:
-        worker_tasks._finalize_s3_parent_run(session, run_id)
+        run_jobs.finalize_s3_parent_run_in_session(session, run_id)
 
     with Session(engine) as session:
         run = session.get(AgateRun, run_id)

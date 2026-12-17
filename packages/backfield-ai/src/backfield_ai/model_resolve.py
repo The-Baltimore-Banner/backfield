@@ -19,6 +19,7 @@ from backfield_ai.constants import (
     AI_DEFAULT_ROLE_SEMANTIC_HYDE,
     AI_MODEL_KIND_EMBEDDING,
     AI_MODEL_KIND_GENERATIVE,
+    DEFAULT_LLM_MODEL,
 )
 from backfield_ai.embeddings import EmbeddingConfigurationError
 from backfield_ai.litellm_model import effective_litellm_model_row
@@ -80,9 +81,9 @@ def resolve_geocode_litellm_models(
     router_id = getattr(params, "routerAiModelConfigId", None)
     geo_id = getattr(params, "geographicReasoningAiModelConfigId", None)
     est_id = getattr(params, "geographicEstimationAiModelConfigId", None)
-    eval_fallback = str(params.evaluationModel)
-    router_fallback = str(params.routerModel)
-    geo_fallback = str(getattr(params, "geographicReasoningModel", None) or "gpt-5-nano")
+    eval_fallback = str(getattr(params, "evaluationModel", None) or "").strip()
+    router_fallback = str(getattr(params, "routerModel", None) or "").strip()
+    geo_fallback = str(getattr(params, "geographicReasoningModel", None) or "").strip()
     est_fallback = str(getattr(params, "geographicEstimationModel", None) or "").strip()
 
     if eval_id:
@@ -145,7 +146,7 @@ def resolve_place_extract_litellm_model(
     params: Any,
 ) -> str:
     """LiteLLM model id for PlaceExtract (catalog pin or legacy ``model`` string)."""
-    fallback = str(getattr(params, "model", "") or "gpt-4o-mini")
+    fallback = str(getattr(params, "model", "") or DEFAULT_LLM_MODEL)
     config_id = getattr(params, "aiModelConfigId", None)
     if not config_id:
         return fallback
@@ -418,6 +419,62 @@ def resolve_generative_default_model_config_id(
         "Multiple generative models are enabled for this project. Set a default generative "
         "model on the project Models tab.",
     )
+
+
+def resolve_generative_default_provider_model(
+    session: Session,
+    project_id: int,
+) -> tuple[str, str]:
+    """Return ``(provider_model_id, model_config_id)`` for the project generative default."""
+    config_id = resolve_generative_default_model_config_id(session, project_id)
+    cfg = session.get(BackfieldAiModelConfig, config_id)
+    if cfg is None:
+        raise EmbeddingConfigurationError("Configured generative model not found.")
+    provider_model = str(cfg.provider_model_id or "").strip()
+    if not provider_model:
+        raise EmbeddingConfigurationError(
+            "Configured generative model has no provider model id."
+        )
+    return provider_model, config_id
+
+
+def resolve_organization_generative_default(
+    session: Session,
+    organization_id: int,
+) -> BackfieldAiModelConfig:
+    """Organization-wide generative default for Stylebook work that has no project.
+
+    Uses the organization ``generative_default`` role, else the only active generative model.
+    """
+    active = list(
+        session.exec(
+            select(BackfieldAiModelConfig).where(
+                BackfieldAiModelConfig.organization_id == organization_id,
+                BackfieldAiModelConfig.status == "active",
+                BackfieldAiModelConfig.model_kind == AI_MODEL_KIND_GENERATIVE,
+            )
+        ).all()
+    )
+    by_id = {str(row.id): row for row in active}
+    role = session.exec(
+        select(BackfieldAiDefaultModelRole).where(
+            BackfieldAiDefaultModelRole.organization_id == organization_id,
+            BackfieldAiDefaultModelRole.project_id.is_(None),
+            BackfieldAiDefaultModelRole.role == AI_DEFAULT_ROLE_GENERATIVE_DEFAULT,
+        )
+    ).first()
+    chosen = by_id.get(str(role.model_config_id)) if role is not None else None
+    if chosen is None and len(active) == 1:
+        chosen = active[0]
+    if chosen is None:
+        raise EmbeddingConfigurationError(
+            "No organization default generative model. Set one in organization AI settings."
+            if active
+            else "No generative model is enabled for this organization."
+        )
+    if not str(chosen.provider_model_id or "").strip():
+        raise EmbeddingConfigurationError("Configured generative model has no provider model id.")
+    return chosen
 
 
 def resolve_semantic_hyde_model_config_id(

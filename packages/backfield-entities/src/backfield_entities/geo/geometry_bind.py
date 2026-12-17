@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from itertools import pairwise
 from typing import Any, Protocol
 
 from backfield_entities.geo.geometry_kind import (
@@ -171,7 +172,7 @@ def _has_antipodal_edge(coords: Any) -> bool:
         return any(
             abs(float(a[0]) - float(b[0])) >= _MAX_GEOGRAPHY_EDGE_DEGREES
             or abs(float(a[1]) - float(b[1])) >= _MAX_GEOGRAPHY_EDGE_DEGREES
-            for a, b in zip(coords, coords[1:])
+            for a, b in pairwise(coords)
         )
     return any(_has_antipodal_edge(item) for item in coords)
 

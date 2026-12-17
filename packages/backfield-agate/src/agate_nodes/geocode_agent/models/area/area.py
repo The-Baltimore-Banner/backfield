@@ -2,20 +2,26 @@ import asyncio
 import json
 import logging
 from pathlib import Path
-from typing import Optional, Dict, Any, List
+from typing import Any
+
 from agate_utils.geocoding.geocoding_types import GeocodingResult
-from agate_utils.geocoding.pelias import (
-    geocode_search_candidates as pelias_search_candidates,
-    geocode_structured_candidates as pelias_structured_candidates,
-)
 from agate_utils.geocoding.geocodio import (
     geocode_search as geocodio_search,
+)
+from agate_utils.geocoding.geocodio import (
     is_acceptable_geocodio_accuracy,
 )
 from agate_utils.geocoding.nominatim import geocode_address
-from agate_utils.llm import call_llm
-from ..base import Location
+from agate_utils.geocoding.pelias import (
+    geocode_search_candidates as pelias_search_candidates,
+)
+from agate_utils.geocoding.pelias import (
+    geocode_structured_candidates as pelias_structured_candidates,
+)
 from agate_utils.geocoding.provider_health import record_geocoder_skipped_no_credential
+from agate_utils.llm import call_llm
+
+from ..base import Location
 
 logger = logging.getLogger(__name__)
 
@@ -113,7 +119,8 @@ class Area(Location):
             return None
 
         try:
-            prompt_path = Path(__file__).parent.parent.parent / "prompts" / "choose_area_candidate.md"
+            prompts_dir = Path(__file__).parent.parent.parent / "prompts"
+            prompt_path = prompts_dir / "choose_area_candidate.md"
             template = prompt_path.read_text(encoding="utf-8")
         except Exception as exc:
             logger.warning("Missing choose_area_candidate prompt: %s", exc)
@@ -180,7 +187,8 @@ class Area(Location):
         idx = payload.get("selected_index")
         if not isinstance(idx, int) or not (1 <= idx <= len(simplified)):
             return None
-        # idx is 1-indexed over our filtered/simplified list, which aligns with candidates iteration order above.
+        # idx is 1-indexed over our filtered/simplified list, which aligns with the candidates
+        # iteration order above.
         # Rebuild that order: pick from candidates in the same sequence.
         chosen_candidates: list[GeocodingResult] = [c for c in candidates if c and c.result]
         if idx <= len(chosen_candidates):
@@ -205,7 +213,7 @@ class Area(Location):
         raw = getattr(self, "_geographic_reasoning_llm_model", None)
         if isinstance(raw, str) and raw.strip():
             return raw.strip()
-        return "gpt-5-nano"
+        return ""
 
     def _geographic_reasoning_model_config_id(self) -> str | None:
         raw = getattr(self, "_geographic_reasoning_ai_model_config_id", None)
@@ -232,7 +240,7 @@ class Area(Location):
         raw = getattr(self, "_evaluation_llm_model", None)
         if isinstance(raw, str) and raw.strip():
             return raw.strip()
-        return "gpt-5-nano"
+        return ""
 
     def _is_clear_match(self, result: GeocodingResult) -> bool:
         """Determine if a geocoding result is conclusively correct without LLM evaluation."""
@@ -250,14 +258,16 @@ class Area(Location):
 
         return False
 
-    def _evaluate_result(self, result: GeocodingResult, geocoder_name: str, openai_api_key: str) -> Optional[Dict[str, Any]]:
+    def _evaluate_result(
+        self, result: GeocodingResult, geocoder_name: str, openai_api_key: str
+    ) -> dict[str, Any] | None:
         """Use LLM to evaluate ambiguous geocoding results."""
         if not result or not result.result:
             return {"quality": "failed", "reason": "No result returned"}
 
         try:
             prompt_path = Path(__file__).parent.parent.parent / "prompts" / "evaluate_result.md"
-            with open(prompt_path, "r") as f:
+            with open(prompt_path) as f:
                 prompt_template = f.read()
 
             coordinates = (
@@ -270,8 +280,9 @@ class Area(Location):
                 location_type="area",
                 geocoder=geocoder_name,
                 processed_str=result.result.processed_str,
-                geometry_type=
-                result.result.geometry.type if hasattr(result.result.geometry, "type") else "unknown",
+                geometry_type=result.result.geometry.type
+                if hasattr(result.result.geometry, "type")
+                else "unknown",
                 coordinates=str(coordinates),
             )
 
@@ -304,17 +315,17 @@ class Area(Location):
 
     async def geocode(
         self,
-        pelias_api_key: Optional[str] = None,
-        geocodio_api_key: Optional[str] = None,
-        openai_api_key: Optional[str] = None,
-    ) -> Optional[GeocodingResult]:
+        pelias_api_key: str | None = None,
+        geocodio_api_key: str | None = None,
+        openai_api_key: str | None = None,
+    ) -> GeocodingResult | None:
         """Geocode an area using Pelias candidates → Geocodio → Nominatim fallback chain."""
         # A provider that was never asked is not a provider that found
         # nothing. Without this the two are the same NULL geometry.
         if not pelias_api_key:
             record_geocoder_skipped_no_credential("pelias")
         logger.info(f"Geocoding area: {self.name}")
-        
+
         # Try Pelias structured candidates first (most accurate for areas with known components)
         if pelias_api_key:
             try:
@@ -326,7 +337,9 @@ class Area(Location):
                         api_key=pelias_api_key,
                         **structured_params,
                     )
-                    chosen = self._choose_best_area_candidate(candidates, expected_layer=expected_layer)
+                    chosen = self._choose_best_area_candidate(
+                        candidates, expected_layer=expected_layer
+                    )
                     if chosen is not None:
                         logger.info(
                             "Pelias structured selected for %s (layer=%s wof=%s bbox=%s)",
@@ -357,7 +370,7 @@ class Area(Location):
                             return llm_pick
             except Exception as e:
                 logger.warning(f"Pelias structured failed for {self.name}: {e}")
-        
+
         # Try Pelias search candidates
         if pelias_api_key:
             try:
@@ -372,7 +385,9 @@ class Area(Location):
                             api_key=pelias_api_key,
                             **search_params,
                         )
-                        chosen = self._choose_best_area_candidate(candidates, expected_layer=expected_layer)
+                        chosen = self._choose_best_area_candidate(
+                            candidates, expected_layer=expected_layer
+                        )
                         if chosen is not None:
                             logger.info(
                                 "Pelias search selected for %s (layer=%s wof=%s bbox=%s)",
@@ -402,7 +417,7 @@ class Area(Location):
                                 return llm_pick
             except Exception as e:
                 logger.warning(f"Pelias search failed for {self.name}: {e}")
-        
+
         # Try Geocodio
         if geocodio_api_key:
             try:
@@ -412,12 +427,10 @@ class Area(Location):
                         geocodio_search,
                         query=prep_data["geocodio"]["query"],
                         api_key=geocodio_api_key,
-                        placetype=self._get_placetype()
+                        placetype=self._get_placetype(),
                     )
                     conf = (
-                        result.result.confidence
-                        if result and result.result is not None
-                        else None
+                        result.result.confidence if result and result.result is not None else None
                     )
                     if result and is_acceptable_geocodio_accuracy(
                         conf if isinstance(conf, dict) else None
@@ -435,11 +448,15 @@ class Area(Location):
                                 self.geocoding_result = result
                                 return result
                             else:
-                                reason = evaluation.get('reason', 'No reason') if evaluation else 'LLM evaluation failed'
+                                reason = (
+                                    evaluation.get("reason", "No reason")
+                                    if evaluation
+                                    else "LLM evaluation failed"
+                                )
                                 logger.info(f"Geocodio result poor for {self.name}: {reason}")
             except Exception as e:
                 logger.warning(f"Geocodio failed for {self.name}: {e}")
-        
+
         # Fallback to Nominatim
         try:
             prep_data = self._prep()
@@ -448,7 +465,7 @@ class Area(Location):
                     geocode_address,
                     address=prep_data["nominatim"]["query"],
                     user_agent="agate/1.0",
-                    placetype=self._get_placetype()
+                    placetype=self._get_placetype(),
                 )
                 if result:
                     if self._is_clear_match(result):
@@ -464,10 +481,14 @@ class Area(Location):
                             self.geocoding_result = result
                             return result
                         else:
-                            reason = evaluation.get('reason', 'No reason') if evaluation else 'LLM evaluation failed'
+                            reason = (
+                                evaluation.get("reason", "No reason")
+                                if evaluation
+                                else "LLM evaluation failed"
+                            )
                             logger.info(f"Nominatim result poor for {self.name}: {reason}")
         except Exception as e:
             logger.warning(f"Nominatim failed for {self.name}: {e}")
-        
+
         logger.warning(f"All geocoding services failed for {self.name}")
         return None

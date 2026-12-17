@@ -3,16 +3,7 @@
 from __future__ import annotations
 
 from backfield_db import StylebookCleanupDismissal
-from sqlmodel import Session, col, select
-
-CLUSTER_CLEANUP_CHECK_IDS: frozenset[str] = frozenset(
-    {
-        "duplicate-locations",
-        "duplicate-people",
-        "duplicate-organizations",
-    }
-)
-LIST_CLEANUP_CHECK_IDS: frozenset[str] = frozenset({"missing-geometry-locations"})
+from sqlmodel import Session, select
 
 
 def pair_key_for_ids(left_id: str, right_id: str) -> str:
@@ -64,6 +55,23 @@ def filter_dismissed_pairs(
     return out
 
 
+def find_dismissal(
+    session: Session,
+    *,
+    stylebook_id: int,
+    check_id: str,
+    pair_key: str,
+) -> StylebookCleanupDismissal | None:
+    """The stored dismissal for one pair key (or single canonical id), if there is one."""
+    return session.exec(
+        select(StylebookCleanupDismissal).where(
+            StylebookCleanupDismissal.stylebook_id == stylebook_id,
+            StylebookCleanupDismissal.check_id == check_id,
+            StylebookCleanupDismissal.pair_key == pair_key,
+        )
+    ).first()
+
+
 def dismiss_pair(
     session: Session,
     *,
@@ -72,6 +80,8 @@ def dismiss_pair(
     left_id: str,
     right_id: str,
     created_by_user_id: int | None = None,
+    reason_code: str | None = None,
+    run_id: str | None = None,
 ) -> bool:
     """Record dismissal for one canonical pair. Returns True when a new row was inserted."""
     key = pair_key_for_ids(left_id, right_id)
@@ -84,6 +94,8 @@ def dismiss_pair(
             check_id=check_id,
             pair_key=key,
             created_by_user_id=created_by_user_id,
+            reason_code=reason_code,
+            run_id=run_id,
         )
     )
     return True
@@ -124,6 +136,8 @@ def dismiss_canonical_issue(
     check_id: str,
     canonical_id: str,
     created_by_user_id: int | None = None,
+    reason_code: str | None = None,
+    run_id: str | None = None,
 ) -> bool:
     """Dismiss a list-style cleanup item. Returns True when a new row was inserted."""
     key = canonical_dismissal_key(canonical_id)
@@ -136,56 +150,10 @@ def dismiss_canonical_issue(
             check_id=check_id,
             pair_key=key,
             created_by_user_id=created_by_user_id,
+            reason_code=reason_code,
+            run_id=run_id,
         )
     )
     return True
 
 
-def undismiss_cluster_members(
-    session: Session,
-    *,
-    stylebook_id: int,
-    check_id: str,
-    member_ids: list[str],
-) -> int:
-    """Remove pair dismissals for every pair in a cluster. Returns rows deleted."""
-    keys = {
-        pair_key_for_ids(left_id, right_id)
-        for left_id, right_id in all_pairs_for_members(member_ids)
-    }
-    if not keys:
-        return 0
-    rows = list(
-        session.exec(
-            select(StylebookCleanupDismissal).where(
-                StylebookCleanupDismissal.stylebook_id == stylebook_id,
-                StylebookCleanupDismissal.check_id == check_id,
-                col(StylebookCleanupDismissal.pair_key).in_(keys),
-            )
-        ).all()
-    )
-    for row in rows:
-        session.delete(row)
-    return len(rows)
-
-
-def undismiss_canonical_issue(
-    session: Session,
-    *,
-    stylebook_id: int,
-    check_id: str,
-    canonical_id: str,
-) -> bool:
-    """Remove a list-style dismissal. Returns True when a row was deleted."""
-    key = canonical_dismissal_key(canonical_id)
-    row = session.exec(
-        select(StylebookCleanupDismissal).where(
-            StylebookCleanupDismissal.stylebook_id == stylebook_id,
-            StylebookCleanupDismissal.check_id == check_id,
-            StylebookCleanupDismissal.pair_key == key,
-        )
-    ).first()
-    if row is None:
-        return False
-    session.delete(row)
-    return True
