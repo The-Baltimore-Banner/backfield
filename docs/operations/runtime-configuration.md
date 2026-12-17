@@ -154,14 +154,17 @@ preflight, and Stylebook bundle staging. For each service, the override:
 To start the stack with the override:
 
 1. Log in on the host: `aws sso login --profile my-sso-profile`.
-2. Set `AWS_PROFILE=my-sso-profile` and `AWS_REGION=us-east-1` in your shell or in the root `.env`.
+2. Set `AWS_PROFILE=my-sso-profile`, `AWS_REGION=us-east-1`, and `AWS_DEFAULT_REGION=us-east-1` in
+   your shell or in the root `.env`. boto3 (S3) does not read `AWS_REGION`, so set
+   `AWS_DEFAULT_REGION` too, unless the profile has a `region`.
 3. From the repo root, run
    `docker compose -f infra/docker-compose.yml -f infra/docker-compose.aws.yml --env-file .env up -d --build`.
 
-Always pass `--env-file .env`. Without it, Compose does not resolve the variables from the root
-`.env`, and the override leaves them unset in the containers. `backfield up` and `make up` accept
-only one Compose file, so use the `docker compose` command above. The project name stays `infra`, so
-`backfield down`, `backfield logs`, and `make down` still work on the stack.
+Always pass `--env-file .env`. Without it, Compose reads `.env` from `infra/` (the project
+directory), not from the repo root, and the override leaves the variables unset in the containers.
+`backfield up` and `make up` accept only one Compose file, so use the `docker compose` command above.
+The project name stays `infra`, so `backfield down`, `backfield logs`, and `make down` still work on
+the stack.
 
 The containers cannot refresh the SSO token, because the mount is read-only. When less than 15
 minutes of the token remain, a new process in a container fails to get credentials. Run
