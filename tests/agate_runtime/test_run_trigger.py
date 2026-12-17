@@ -334,3 +334,25 @@ def test_preflight_with_chain_opt_in_and_no_credentials_raises_value_error(
     message = str(excinfo.value)
     assert message.startswith(run_trigger_mod._S3_PREFLIGHT_MISSING_CREDENTIALS)
     assert "BACKFIELD_S3_USE_CREDENTIAL_CHAIN" in message
+
+
+def test_preflight_turns_assume_role_errors_into_value_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """AssumeRole runs while the client is built; its AccessDenied is a clear error too."""
+    from agate_runtime import run_trigger as run_trigger_mod
+    from botocore.exceptions import ClientError
+
+    def _assume_role_denied(**_k: object) -> object:
+        raise ClientError({"Error": {"Code": "AccessDenied"}}, "AssumeRole")
+
+    monkeypatch.setattr(run_trigger_mod, "merge_project_and_org_llm_api_keys", lambda *_a: {})
+    monkeypatch.setattr(run_trigger_mod, "s3_client_from_env", _assume_role_denied)
+
+    engine = create_engine("sqlite://", connect_args={"check_same_thread": False})
+    SQLModel.metadata.create_all(engine)
+    with Session(engine) as session:
+        with pytest.raises(ValueError, match="Could not read s3://saved-bucket.*AccessDenied"):
+            run_trigger_mod.preflight_s3_batch_has_runnable_files(
+                session, project_id=1, spec=_s3_spec()
+            )

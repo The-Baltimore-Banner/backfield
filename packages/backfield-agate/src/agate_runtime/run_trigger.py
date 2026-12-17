@@ -179,10 +179,12 @@ def preflight_s3_batch_has_runnable_files(
     bucket, prefix = s3_input_bucket_and_prefix(params)
     overlay = merge_project_and_org_llm_api_keys(session, int(project_id))
     with env_overlay(overlay):
-        s3_client = s3_client_from_env(
-            missing_credentials_message=_S3_PREFLIGHT_MISSING_CREDENTIALS
-        )
         try:
+            # Inside the try: with a role ARN, building the client already calls sts:AssumeRole.
+            # Missing-credentials ValueErrors pass through unchanged.
+            s3_client = s3_client_from_env(
+                missing_credentials_message=_S3_PREFLIGHT_MISSING_CREDENTIALS
+            )
             ensure_s3_prefix_has_new_usable_file(
                 session,
                 s3_client,
