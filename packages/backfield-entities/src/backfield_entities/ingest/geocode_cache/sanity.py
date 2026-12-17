@@ -6,6 +6,7 @@ import re
 from typing import Any
 
 from backfield_entities.canonical.jurisdiction import (
+    geojson_point_lon_lat,
     jurisdiction_from_components,
     parse_jurisdiction_from_formatted_address,
 )
@@ -14,6 +15,7 @@ from backfield_entities.canonical.link_matrix import (
     link_pair_allowed,
 )
 from backfield_entities.ingest.geocode_cache.fingerprint import normalize_substrate_cache_query
+from backfield_entities.text.match_normalize import leading_label_segment, match_fold_key
 
 # Fine-grained PlaceExtract rows must not autolink to container admin canonicals via cache.
 _FINE_SUBSTRATE_TYPES: frozenset[str] = frozenset(
@@ -66,6 +68,51 @@ _NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
 _INTERSECTION_AND_RE = re.compile(r"\s+(?:and|&)\s+", re.IGNORECASE)
 _DIRECTION_PREFIX = frozenset({"n", "north", "s", "south", "e", "east", "w", "west"})
 _NAMED_POI_TYPES: frozenset[str] = frozenset({"place", "point", "natural"})
+_TRAILING_PARENTHETICAL_RE = re.compile(r"\s*\([^()]*\)\s*$")
+_IDENTITY_HEAD_STOPWORDS: frozenset[str] = frozenset({"a", "an", "and", "at", "of", "the"})
+_NAME_ABBREVIATIONS: dict[str, str] = {"st": "saint", "mt": "mount", "ft": "fort"}
+_STREET_TYPE_WORDS: frozenset[str] = frozenset(
+    {
+        "street",
+        "st",
+        "avenue",
+        "ave",
+        "road",
+        "rd",
+        "boulevard",
+        "blvd",
+        "drive",
+        "dr",
+        "lane",
+        "ln",
+        "way",
+        "highway",
+        "hwy",
+        "route",
+        "parkway",
+        "pkwy",
+        "court",
+        "ct",
+        "terrace",
+        "expressway",
+        "turnpike",
+    }
+)
+_STREET_PREFIX_WORDS: frozenset[str] = frozenset(
+    {"via", "viale", "piazza", "piazzale", "rua", "calle", "avenida", "rue", "carrer", "ulica"}
+)
+_STREET_SUFFIXES: tuple[str, ...] = (
+    "straat",
+    "strasse",
+    "straße",
+    "platz",
+    "gade",
+    "gatan",
+    "gata",
+    "katu",
+    "vej",
+    "weg",
+)
 
 
 def autolink_fine_substrate_to_container_canonical_denied(
@@ -113,7 +160,7 @@ def _place_name_token(
     raw = str(place or "").strip().lower()
     if raw:
         return raw
-    first = str(location_text or "").split(",")[0]
+    first = leading_label_segment(location_text)
     key = _compare_key(normalize_substrate_cache_query(first))
     tokens = [t for t in key.split() if t]
     if tokens and tokens[0] in _DIRECTION_PREFIX:
@@ -164,7 +211,7 @@ def _compare_key(text: str) -> str:
 
 def _identity_head_key(text: str) -> str:
     """Comparable first-segment key retaining every identity-bearing token."""
-    head = _compare_key(normalize_substrate_cache_query(str(text or "").split(",")[0]))
+    head = _compare_key(normalize_substrate_cache_query(leading_label_segment(text)))
     tokens = head.split()
     if len(tokens) > 1 and tokens[0] == "the":
         tokens = tokens[1:]
@@ -180,6 +227,70 @@ def named_location_heads_compatible(left: str, right: str) -> bool:
     if left_head == right_head:
         return True
     return left_head.replace(" ", "") == right_head.replace(" ", "")
+
+
+def named_poi_names_match(
+    *,
+    substrate_location_type: str | None,
+    canonical_location_type: str | None,
+    substrate_name: str,
+    canonical_label: str,
+) -> bool:
+    """True when a named place row and a named place canonical share the same name head.
+
+    Used when re-checking a link ingest already made: the venue name is the identity, and the
+    geocoder often returns the venue without the street number the article gave.
+    """
+    substrate_lt = (substrate_location_type or "").strip().lower()
+    canonical_lt = (canonical_location_type or "").strip().lower()
+    if substrate_lt not in ("place", "point") or canonical_lt not in _NAMED_POI_TYPES:
+        return False
+    return named_location_heads_compatible(substrate_name, canonical_label)
+
+
+def named_location_identity_corroborated(
+    *,
+    substrate_name: str,
+    canonical_label: str,
+    substrate_formatted_address: str | None,
+    canonical_formatted_address: str | None,
+    substrate_geometry_json: dict[str, Any] | None,
+    canonical_geometry_json: dict[str, Any] | None,
+) -> bool:
+    """Confirm expanded POI names with shared core words plus exact place evidence."""
+    substrate_tokens = [
+        token
+        for token in _identity_head_key(substrate_name).split()
+        if token not in _IDENTITY_HEAD_STOPWORDS
+    ]
+    canonical_tokens = [
+        token
+        for token in _identity_head_key(canonical_label).split()
+        if token not in _IDENTITY_HEAD_STOPWORDS
+    ]
+    shorter = min((substrate_tokens, canonical_tokens), key=len)
+    longer = max((substrate_tokens, canonical_tokens), key=len)
+    if len(shorter) < 3 or longer[-len(shorter) :] != shorter:
+        return False
+
+    substrate_address = normalize_substrate_cache_query(substrate_formatted_address or "")
+    canonical_address = normalize_substrate_cache_query(canonical_formatted_address or "")
+    exact_street_address = bool(
+        substrate_address
+        and canonical_address
+        and _HOUSE_NUMBER_RE.search(substrate_address)
+        and substrate_address == canonical_address
+    )
+
+    substrate_point = geojson_point_lon_lat(substrate_geometry_json)
+    canonical_point = geojson_point_lon_lat(canonical_geometry_json)
+    exact_point = bool(
+        substrate_point
+        and canonical_point
+        and abs(substrate_point[0] - canonical_point[0]) <= 1e-6
+        and abs(substrate_point[1] - canonical_point[1]) <= 1e-6
+    )
+    return exact_street_address or exact_point
 
 
 def canonical_location_self_consistency_blocked(
@@ -217,16 +328,58 @@ def canonical_location_self_consistency_blocked(
         return True
 
     canonical_type = (location_type or "").strip().lower()
-    address_head = _identity_head_key(str(formatted_address or ""))
-    # A digit-leading formatted address is a street address, not a competing POI name.
+    # Estimated geography carries a note such as ``Falkland Islands (LLM natural estimate)``.
+    address_name = _TRAILING_PARENTHETICAL_RE.sub("", str(formatted_address or ""))
+    address_head = _identity_head_key(address_name)
     if (
         canonical_type in _NAMED_POI_TYPES
         and address_head
-        and not address_head[0].isdigit()
-        and not named_location_heads_compatible(label, str(formatted_address))
+        and not _is_street_line(leading_label_segment(address_name))
+        and _address_names_another_place(label, address_name)
     ):
         return True
     return False
+
+
+def _is_street_line(head: str) -> bool:
+    """A house-number address, cross streets, or street name rather than a competing POI name."""
+    if _HOUSE_NUMBER_TOKEN_RE.search(head) or _INTERSECTION_AND_RE.search(head):
+        return True
+    tokens = [token.strip(".").casefold() for token in head.split()]
+    if not tokens:
+        return False
+    return (
+        tokens[-1] in _STREET_TYPE_WORDS
+        or tokens[0] in _STREET_PREFIX_WORDS
+        or tokens[0].endswith(_STREET_SUFFIXES)
+        or any(token in {"route", "highway"} for token in tokens)
+    )
+
+
+def _address_names_another_place(label: str, address: str) -> bool:
+    """False when the address repeats the name, a shorter or longer form of it, or its container.
+
+    ``Colt Stadium, Houston, TX`` may carry ``Houston, TX`` and ``Juilliard`` may carry
+    ``Juilliard School``; ``Elise Malary Plaza`` carrying ``S Elise Blvd`` names another place.
+    """
+    if named_location_heads_compatible(label, address):
+        return False
+    address_tokens = _spelling_folded_name_tokens(leading_label_segment(address))
+    containers = [_spelling_folded_name_tokens(segment) for segment in label.split(",")[1:]]
+    if address_tokens in containers:
+        return False
+    label_tokens = _spelling_folded_name_tokens(leading_label_segment(label))
+    return not (label_tokens <= address_tokens or address_tokens <= label_tokens)
+
+
+def _spelling_folded_name_tokens(text: str) -> frozenset[str]:
+    """Name tokens with accents, punctuation, and ``St.``/``Mt.``/``Ft.`` spelled alike."""
+    tokens = re.split(r"[^a-z0-9]+", match_fold_key(text).replace("'", ""))
+    return frozenset(
+        _NAME_ABBREVIATIONS.get(token, token)
+        for token in tokens
+        if token and token not in _IDENTITY_HEAD_STOPWORDS
+    )
 
 
 def substrate_canonical_jurisdiction_compatible(
@@ -287,9 +440,7 @@ def explicit_location_components_match_labels(
     explicit_address = str(comps.get("address") or "").strip()
     requested_number = _HOUSE_NUMBER_TOKEN_RE.search(explicit_address)
     if explicit_address and requested_number is not None:
-        candidate_numbers = {
-            value.lower() for value in _HOUSE_NUMBER_TOKEN_RE.findall(labels)
-        }
+        candidate_numbers = {value.lower() for value in _HOUSE_NUMBER_TOKEN_RE.findall(labels)}
         if requested_number.group(1).lower() not in candidate_numbers:
             return False
     return True
@@ -325,7 +476,7 @@ def _street_name_head_tokens(text: str) -> list[str]:
     distinguishes one street from another; the trailing ``…, Chicago, IL`` tail and any
     neighborhood annotation are dropped so they cannot mask a mismatch.
     """
-    first = str(text or "").split(",")[0]
+    first = leading_label_segment(text)
     key = _compare_key(normalize_substrate_cache_query(first))
     return [t for t in key.split() if t]
 
@@ -345,7 +496,7 @@ def _street_heads_compatible(substrate_head: list[str], candidate_head: list[str
 
 def _intersection_arm_heads(text: str) -> list[list[str]]:
     """Token heads for each street arm of an intersection (text before the first comma)."""
-    first = str(text or "").split(",")[0]
+    first = leading_label_segment(text)
     key = _compare_key(normalize_substrate_cache_query(first))
     if not key:
         return []
@@ -405,6 +556,8 @@ def cache_hit_sane_for_substrate(
     match_formatted_address: str | None = None,
     match_location_type: str | None = None,
     match_geometry_type: str | None = None,
+    trusted_alias_match: bool = False,
+    corroborated_identity_match: bool = False,
 ) -> bool:
     """Return False when a cache match is too coarse or inconsistent for this extract row."""
     substrate_lt = (substrate_location_type or "").strip().lower() or None
@@ -487,15 +640,18 @@ def cache_hit_sane_for_substrate(
                 if len(_meaningful_place_name_tokens(token)) < 2:
                     return True
             if canon_lt in _NAMED_POI_TYPES:
-                if not named_location_heads_compatible(location_text, match_label):
+                if (
+                    not trusted_alias_match
+                    and not corroborated_identity_match
+                    and not named_location_heads_compatible(location_text, match_label)
+                ):
                     return False
             elif not _label_contains_token(label_blob, token):
                 return False
         return True
 
-    if (
-        substrate_lt in _ADMIN_PROPER_HEAD_TYPES
-        and (canon_lt is None or canon_lt in _ADMIN_PROPER_HEAD_TYPES)
+    if substrate_lt in _ADMIN_PROPER_HEAD_TYPES and (
+        canon_lt is None or canon_lt in _ADMIN_PROPER_HEAD_TYPES
     ):
         # Neighborhood/admin identity lives in the leading placename. Block
         # Bucktown↔Uptown-style hits even when a poisoned alias or shared city/state
@@ -519,6 +675,8 @@ def substrate_canonical_link_blocked_by_content_sanity(
     match_formatted_address: str | None = None,
     match_location_type: str | None = None,
     match_geometry_type: str | None = None,
+    trusted_alias_match: bool = False,
+    corroborated_identity_match: bool = False,
 ) -> bool:
     """True when type policy allows a pair but label/content checks forbid linking."""
     return not cache_hit_sane_for_substrate(
@@ -529,4 +687,6 @@ def substrate_canonical_link_blocked_by_content_sanity(
         match_formatted_address=match_formatted_address,
         match_location_type=match_location_type,
         match_geometry_type=match_geometry_type,
+        trusted_alias_match=trusted_alias_match,
+        corroborated_identity_match=corroborated_identity_match,
     )

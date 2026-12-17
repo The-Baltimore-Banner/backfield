@@ -9,6 +9,7 @@ from typing import Any
 
 from agate_utils.llm import call_llm
 from backfield_db import StylebookLocationCanonical, SubstrateLocation
+from backfield_entities.canonical.editorial_aliases import location_has_trusted_alias
 from backfield_entities.canonical.jurisdiction import (
     district_identity_from_components,
     district_identity_key,
@@ -22,13 +23,17 @@ from backfield_entities.canonical.link_matrix import (
 )
 from backfield_entities.canonical.plan_types import (
     ADJUDICATION_LINK_MIN_CONFIDENCE,
+    UNCONFIRMED_ADJUDICATION_OUTCOMES,
     CanonicalPersistDecision,
     CanonicalPersistPlan,
 )
 from backfield_entities.entities.location.policy import (
+    defer_create_when_same_name_exists,
     substrate_may_materialize_canonical_after_recall,
 )
 from backfield_entities.ingest.geocode_cache.sanity import (
+    named_location_identity_corroborated,
+    named_poi_names_match,
     substrate_canonical_link_blocked_by_content_sanity,
 )
 from sqlmodel import Session, select
@@ -36,6 +41,7 @@ from sqlmodel import Session, select
 from worker.substrate.canonical.adjudication_result import (
     ADJUDICATION_CORRECTIVE_SUFFIX,
     ADJUDICATION_JSON_CONTRACT,
+    adjudication_allows_create,
     adjudication_allows_link,
     adjudication_audit_fields,
     parse_canonical_adjudication_result,
@@ -257,6 +263,15 @@ def run_location_adjudication_llm(prepared: LocationAdjudicationPrepared) -> dic
     return None
 
 
+_UNTYPED_LOCATION_REASON: dict[str, Any] = {
+    "code": "untyped_location",
+    "message": (
+        "No place type was found for this mention, so it can't become a new Stylebook entry "
+        "automatically. Create one by hand if it is a real place."
+    ),
+}
+
+
 def resolve_location_adjudication_plan(
     plan: CanonicalPersistPlan,
     *,
@@ -294,11 +309,26 @@ def resolve_location_adjudication_plan(
         if district_detail:
             extra["district_gate"] = district_detail
         merged = tuple(list(plan.resolution_reasons) + [extra])
-        if substrate_may_materialize_canonical_after_recall(location):
-            return CanonicalPersistPlan(
+        if (
+            outcome not in UNCONFIRMED_ADJUDICATION_OUTCOMES
+            and adjudication_allows_create(parsed)
+            and substrate_may_materialize_canonical_after_recall(location)
+        ):
+            created = CanonicalPersistPlan(
                 decision=CanonicalPersistDecision.MATERIALIZE_NEW,
                 resolution_reasons=merged,
             )
+            if session is None or stylebook_id is None:
+                return created
+            return defer_create_when_same_name_exists(
+                session,
+                stylebook_id=stylebook_id,
+                location=location,
+                plan=created,
+                entry=entry,
+            )
+        if adjudication_allows_create(parsed) and not (location.location_type or "").strip():
+            merged = (*merged, _UNTYPED_LOCATION_REASON)
         return CanonicalPersistPlan(
             decision=CanonicalPersistDecision.DEFER,
             resolution_reasons=merged,
@@ -323,6 +353,35 @@ def resolve_location_adjudication_plan(
         return _reject_link_extra(outcome="no_high_confidence_link")
 
     comps = place_extract_components_from_entry(location, entry)
+    trusted_alias_match = (
+        location_has_trusted_alias(
+            session,
+            canonical_id=chosen,
+            name_or_normalized_name=str(location.normalized_name or location.name or ""),
+        )
+        if session is not None
+        else False
+    )
+    chosen_canonical = (
+        session.get(StylebookLocationCanonical, chosen) if session is not None else None
+    )
+    corroborated_identity_match = bool(
+        chosen_canonical
+        and named_location_identity_corroborated(
+            substrate_name=str(location.name or ""),
+            canonical_label=str(chosen_canonical.label or ""),
+            substrate_formatted_address=location.formatted_address,
+            canonical_formatted_address=chosen_canonical.formatted_address,
+            substrate_geometry_json=(
+                location.geometry_json if isinstance(location.geometry_json, dict) else None
+            ),
+            canonical_geometry_json=(
+                chosen_canonical.geometry_json
+                if isinstance(chosen_canonical.geometry_json, dict)
+                else None
+            ),
+        )
+    )
     if substrate_canonical_link_blocked_by_content_sanity(
         substrate_location_type=location.location_type,
         location_text=str(location.name),
@@ -331,8 +390,18 @@ def resolve_location_adjudication_plan(
         match_formatted_address=canon_fa,
         match_location_type=canon_location_type,
         match_geometry_type=canon_gt,
+        trusted_alias_match=trusted_alias_match,
+        corroborated_identity_match=corroborated_identity_match,
     ):
-        return _reject_link_extra(outcome="content_sanity_coerced")
+        names_match = named_poi_names_match(
+            substrate_location_type=location.location_type,
+            canonical_location_type=canon_location_type,
+            substrate_name=str(location.name or ""),
+            canonical_label=str(canon_label),
+        )
+        return _reject_link_extra(
+            outcome="content_unconfirmed_coerced" if names_match else "content_sanity_coerced"
+        )
 
     s_lt = (location.location_type or "").strip().lower()
     c_lt = (canon_location_type or "").strip().lower()

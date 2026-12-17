@@ -17,26 +17,30 @@ from backfield_db import (
 )
 from backfield_entities.activity import (
     EVENT_CANONICAL_CREATED,
-    EVENT_CANONICAL_DELETED,
     EVENT_CANONICAL_UPDATED,
     log_stylebook_activity_safe,
 )
-from backfield_entities.canonical.link import CANONICAL_LINK_PENDING
 from backfield_entities.catalog.search import catalog_label_alias_ilike_filter
-from backfield_entities.connections.lifecycle import close_open_connections_for_canonical
+from backfield_entities.cleanup.edit_ops import UI_RENAME_ALIAS_PROVENANCE, apply_field_edits
+from backfield_entities.cleanup.entity_models import cleanup_entity_models
+from backfield_entities.cleanup.removal_ops import RemovalActivity, delete_canonical
 from backfield_entities.entities.organization.persist import create_standalone_canonical
 from backfield_entities.entities.organization.types import (
     ORGANIZATION_TYPE_VALUES,
     normalize_organization_type,
 )
-from backfield_events import record_canonical_deleted, record_canonical_updated
+from backfield_events import record_canonical_updated
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel
-from sqlalchemy import case, exists, literal
+from sqlalchemy import case, exists, false, literal
 from sqlalchemy.sql.elements import ColumnElement
 from sqlmodel import Session, col, func, select
 
 from stylebook_api.deps import get_auth, get_session
+from stylebook_api.helpers.canonical_evidence_counts import (
+    linked_substrate_counts_by_organization_canonical,
+    mention_counts_by_organization_canonical,
+)
 from stylebook_api.mention_serialization import article_fields_for_linked_mention
 from stylebook_api.stylebook_permissions import require_stylebook_edit_access
 from stylebook_api.stylebook_scope import (
@@ -117,61 +121,10 @@ class PatchCanonicalOrganizationBody(BaseModel):
     organization_type: str | None = None
 
 
-def _mention_counts_by_canonical(
-    session: Session, *, project_ids: list[int], canonical_ids: list[str]
-) -> dict[str, int]:
-    if not canonical_ids or not project_ids:
-        return {}
-    rows = session.exec(
-        select(
-            SubstrateOrganization.stylebook_organization_canonical_id,
-            func.count(col(SubstrateOrganizationMention.id)),
-        )
-        .select_from(SubstrateOrganizationMention)
-        .join(
-            SubstrateOrganization,
-            SubstrateOrganization.id == SubstrateOrganizationMention.organization_id,
-        )
-        .where(
-            col(SubstrateOrganization.project_id).in_(project_ids),
-            col(SubstrateOrganization.stylebook_organization_canonical_id).in_(canonical_ids),
-            SubstrateOrganizationMention.deleted == False,  # noqa: E712
-        )
-        .group_by(SubstrateOrganization.stylebook_organization_canonical_id)
-    ).all()
-    out: dict[str, int] = {}
-    for cid, cnt in rows:
-        if cid is not None:
-            out[str(cid)] = int(cnt)
-    return out
-
-
-def _linked_substrate_counts(
-    session: Session, *, project_ids: list[int], canonical_ids: list[str]
-) -> dict[str, int]:
-    if not canonical_ids or not project_ids:
-        return {}
-    rows = session.exec(
-        select(
-            SubstrateOrganization.stylebook_organization_canonical_id,
-            func.count(col(SubstrateOrganization.id)),
-        )
-        .where(
-            col(SubstrateOrganization.project_id).in_(project_ids),
-            col(SubstrateOrganization.stylebook_organization_canonical_id).in_(canonical_ids),
-        )
-        .group_by(SubstrateOrganization.stylebook_organization_canonical_id)
-    ).all()
-    out: dict[str, int] = {}
-    for cid, cnt in rows:
-        if cid is not None:
-            out[str(cid)] = int(cnt)
-    return out
-
-
 def _canonical_filters(
     *,
     stylebook_id: int,
+    status: Literal["active", "inactive", "all"],
     q: str | None,
     type_filter: str | None,
     nature: str | None,
@@ -180,6 +133,8 @@ def _canonical_filters(
     filters: list[ColumnElement[bool]] = [
         StylebookOrganizationCanonical.stylebook_id == stylebook_id
     ]
+    if status != "all":
+        filters.append(StylebookOrganizationCanonical.status == status)
     q_text = (q or "").strip()
     if q_text:
         filters.append(
@@ -207,7 +162,7 @@ def _canonical_filters(
                     == StylebookOrganizationCanonical.id,
                     col(SubstrateOrganization.project_id).in_(project_ids),
                     SubstrateOrganizationMention.organization_id == SubstrateOrganization.id,
-                    SubstrateOrganizationMention.deleted == False,  # noqa: E712
+                    SubstrateOrganizationMention.deleted == false(),
                     SubstrateOrganizationMention.nature == nf,
                 )
             )
@@ -225,7 +180,7 @@ def _min_mentions_subquery(*, project_ids: list[int], min_mentions: int) -> Any:
         .where(
             col(SubstrateOrganization.project_id).in_(project_ids),
             col(SubstrateOrganization.stylebook_organization_canonical_id).is_not(None),
-            SubstrateOrganizationMention.deleted == False,  # noqa: E712
+            SubstrateOrganizationMention.deleted == false(),
         )
         .group_by(SubstrateOrganization.stylebook_organization_canonical_id)
         .having(func.count(col(SubstrateOrganizationMention.id)) >= min_mentions)
@@ -300,7 +255,7 @@ def _first_occurrence_mention_text_by_organization_mention_id(
         select(SubstrateOrganizationMentionOccurrence)
         .where(
             col(SubstrateOrganizationMentionOccurrence.organization_mention_id).in_(mention_ids),
-            SubstrateOrganizationMentionOccurrence.suppressed == False,  # noqa: E712
+            SubstrateOrganizationMentionOccurrence.suppressed == false(),
         )
         .order_by(
             col(SubstrateOrganizationMentionOccurrence.organization_mention_id),
@@ -330,6 +285,10 @@ def list_canonical_organizations(
         description="Optional project slug to filter evidence/counts.",
     ),
     q: str | None = None,
+    status: Literal["active", "inactive", "all"] = Query(
+        "active",
+        description="Canonical status to list. Active records are shown by default.",
+    ),
     type_filter: str | None = Query(None),
     nature: str | None = Query(
         None,
@@ -358,6 +317,7 @@ def list_canonical_organizations(
 
     filters = _canonical_filters(
         stylebook_id=int(sb.id),
+        status=status,
         q=q,
         type_filter=type_filter,
         nature=nature,
@@ -411,8 +371,12 @@ def list_canonical_organizations(
         ).all()
     )
     cids = [str(r.id) for r in rows if r.id is not None]
-    mc = _mention_counts_by_canonical(session, project_ids=project_ids, canonical_ids=cids)
-    lc = _linked_substrate_counts(session, project_ids=project_ids, canonical_ids=cids)
+    mc = mention_counts_by_organization_canonical(
+        session, project_ids=project_ids, canonical_ids=cids
+    )
+    lc = linked_substrate_counts_by_organization_canonical(
+        session, project_ids=project_ids, canonical_ids=cids
+    )
     out = [
         CanonicalOrganizationResponse.from_canonical(
             r,
@@ -444,6 +408,7 @@ def list_canonical_organization_types(
     rows = session.exec(
         select(StylebookOrganizationCanonical.organization_type).where(
             StylebookOrganizationCanonical.stylebook_id == int(sb.id),
+            StylebookOrganizationCanonical.status == "active",
             col(StylebookOrganizationCanonical.organization_type).is_not(None),
             func.length(func.trim(col(StylebookOrganizationCanonical.organization_type))) > 0,
         )
@@ -477,8 +442,12 @@ def get_canonical_organization(
         organization_id=int(sb.organization_id),
     )
     cid = str(canon.id)
-    mc = _mention_counts_by_canonical(session, project_ids=project_ids, canonical_ids=[cid])
-    lc = _linked_substrate_counts(session, project_ids=project_ids, canonical_ids=[cid])
+    mc = mention_counts_by_organization_canonical(
+        session, project_ids=project_ids, canonical_ids=[cid]
+    )
+    lc = linked_substrate_counts_by_organization_canonical(
+        session, project_ids=project_ids, canonical_ids=[cid]
+    )
     return CanonicalOrganizationResponse.from_canonical(
         canon,
         linked_substrate_count=lc.get(cid, 0),
@@ -534,8 +503,12 @@ def create_canonical_organization(
         organization_id=int(sb.organization_id),
     )
     cid = str(canon.id)
-    mc = _mention_counts_by_canonical(session, project_ids=project_ids, canonical_ids=[cid])
-    lc = _linked_substrate_counts(session, project_ids=project_ids, canonical_ids=[cid])
+    mc = mention_counts_by_organization_canonical(
+        session, project_ids=project_ids, canonical_ids=[cid]
+    )
+    lc = linked_substrate_counts_by_organization_canonical(
+        session, project_ids=project_ids, canonical_ids=[cid]
+    )
     return CanonicalOrganizationResponse.from_canonical(
         canon,
         linked_substrate_count=lc.get(cid, 0),
@@ -568,14 +541,16 @@ def patch_canonical_organization(
         raise HTTPException(status_code=404, detail="Canonical organization not found")
 
     updates = body.model_dump(exclude_unset=True)
-    if "label" in updates and updates["label"] is not None:
-        canon.label = str(updates["label"]).strip()
-    if "organization_type" in updates:
-        v = updates["organization_type"]
-        if v is None:
-            canon.organization_type = None
-        else:
-            canon.organization_type = normalize_organization_type(str(v).strip() or None)
+    try:
+        apply_field_edits(
+            session,
+            cleanup_entity_models("organizations"),
+            canon,
+            updates,
+            old_label_alias_provenance=UI_RENAME_ALIAS_PROVENANCE,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     log_stylebook_activity_safe(
         session,
@@ -607,8 +582,12 @@ def patch_canonical_organization(
         organization_id=int(sb.organization_id),
     )
     cid = str(canon.id)
-    mc = _mention_counts_by_canonical(session, project_ids=project_ids, canonical_ids=[cid])
-    lc = _linked_substrate_counts(session, project_ids=project_ids, canonical_ids=[cid])
+    mc = mention_counts_by_organization_canonical(
+        session, project_ids=project_ids, canonical_ids=[cid]
+    )
+    lc = linked_substrate_counts_by_organization_canonical(
+        session, project_ids=project_ids, canonical_ids=[cid]
+    )
     return CanonicalOrganizationResponse.from_canonical(
         canon,
         linked_substrate_count=lc.get(cid, 0),
@@ -637,52 +616,23 @@ def delete_canonical_organization(
     if canon is None or int(canon.stylebook_id) != int(sb.id):
         raise HTTPException(status_code=404, detail="Canonical organization not found")
 
-    linked = session.exec(
-        select(SubstrateOrganization).where(
-            SubstrateOrganization.stylebook_organization_canonical_id == str(canon.id),
-        )
-    ).all()
-    for organization in linked:
-        organization.stylebook_organization_canonical_id = None
-        organization.canonical_link_status = CANONICAL_LINK_PENDING
-        organization.canonical_review_reasons_json = [
-            {
-                "code": "reset_pending_after_canonical_deleted",
-                "deleted_canonical_id": str(canon.id),
-            }
-        ]
-        session.add(organization)
-
-    log_stylebook_activity_safe(
+    outcome = delete_canonical(
         session,
+        cleanup_entity_models("organizations"),
+        canon,
         stylebook_id=int(sb.id),
-        actor_type="user",
-        actor_user_id=_created_by_user_id(auth),
-        source="manual_ui",
-        event_type=EVENT_CANONICAL_DELETED,
-        entity_type="organization",
-        entity_id=str(canon.id),
-        entity_label=str(canon.label),
-        payload_json={"unlinked_substrate_count": len(linked)},
+        organization_id=int(sb.organization_id),
+        activity=RemovalActivity(
+            actor_type="user",
+            actor_user_id=_created_by_user_id(auth),
+            source="manual_ui",
+        ),
     )
-    record_canonical_deleted(
-        session,
-        stylebook_id=int(sb.id),
-        entity_type="organization",
-        canonical_id=str(canon.id),
-        label=str(canon.label),
-    )
-    close_open_connections_for_canonical(
-        session,
-        entity_type="organization",
-        canonical_id=str(canon.id),
-    )
-    session.delete(canon)
     session.commit()
     return {
         "message": "deleted",
-        "id": str(canon.id),
-        "unlinked_substrate_count": len(linked),
+        "id": outcome.canonical_id,
+        "unlinked_substrate_count": len(outcome.released_records),
     }
 
 
@@ -743,9 +693,9 @@ def list_canonical_linked_substrates(
                 )
                 .where(
                     col(SubstrateOrganizationMention.organization_id).in_(organization_ids),
-                    SubstrateOrganizationMention.deleted == False,  # noqa: E712
+                    SubstrateOrganizationMention.deleted == false(),
                     col(SubstrateArticle.project_id).in_(project_ids),
-                    SubstrateArticle.deleted == False,  # noqa: E712
+                    SubstrateArticle.deleted == false(),
                 )
                 .group_by(col(SubstrateOrganizationMention.organization_id))
             ).all()
@@ -807,9 +757,9 @@ def list_canonical_organization_mentions(
     base_where: list[ColumnElement[bool]] = [
         SubstrateOrganization.stylebook_organization_canonical_id == str(canon.id),
         col(SubstrateOrganization.project_id).in_(project_ids),
-        SubstrateOrganizationMention.deleted == False,  # noqa: E712
+        SubstrateOrganizationMention.deleted == false(),
         col(SubstrateArticle.project_id).in_(project_ids),
-        SubstrateArticle.deleted == False,  # noqa: E712
+        SubstrateArticle.deleted == false(),
     ]
     if substrate_organization_id is not None:
         base_where.append(col(SubstrateOrganization.id) == int(substrate_organization_id))

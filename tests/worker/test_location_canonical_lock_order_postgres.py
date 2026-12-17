@@ -1,4 +1,4 @@
-"""PostgreSQL lock order: canonical delete, prune, merge, stylebook delete, and PostGIS rebind.
+"""PostgreSQL lock order: canonical delete, prune, merge, and stylebook delete.
 
 The worker takes a saved place's row lock first (its UPDATE), then the canonical's row lock.
 Each test below runs a real function in one thread and a worker in another thread. The worker
@@ -28,12 +28,11 @@ from backfield_db import (
 )
 from backfield_entities.catalog import stylebook_library
 from backfield_entities.catalog.stylebook_library import create_stylebook, delete_stylebook
+from backfield_entities.cleanup import removal_ops
 from backfield_entities.entities.location import delete as delete_module
 from backfield_entities.entities.location import merge as merge_module
 from backfield_entities.entities.location import persist as persist_module
-from backfield_entities.geo import rebind_postgis
 from sqlalchemy import text
-from sqlalchemy.exc import OperationalError
 from sqlmodel import Session
 
 from tests.project_helpers import (
@@ -73,56 +72,6 @@ def _blocked_by(engine: Any, pid: int, timeout: float = 10.0) -> bool:
                 return True
         time.sleep(0.05)
     return False
-
-
-def _row_lock_state(engine: Any, canonical_id: str) -> str:
-    """'locked' when another transaction holds the canonical row, else 'free'. Never waits."""
-    with engine.connect() as connection:
-        transaction = connection.begin()
-        try:
-            connection.execute(
-                text("SELECT id FROM stylebook_location_canonical WHERE id = :c FOR UPDATE NOWAIT"),
-                {"c": canonical_id},
-            )
-            return "free"
-        except OperationalError as exc:
-            sqlstate = getattr(exc.orig, "sqlstate", None) or getattr(exc.orig, "pgcode", None)
-            if sqlstate == "55P03":
-                return "locked"
-            raise
-        finally:
-            transaction.rollback()
-
-
-def _rebind_wait_state(
-    engine: Any, rebind_pid: int, worker_pid: int, timeout: float
-) -> dict[str, Any]:
-    """Poll the rebind session until it waits on a lock that the worker holds.
-
-    Returns the last state seen. The caller then probes the canonical row directly, because a
-    transaction id does not by itself show that the rebind wrote anything.
-    """
-    statement = text(
-        "SELECT a.wait_event_type, a.wait_event, "
-        "COALESCE(CAST(:worker AS integer) = ANY(pg_blocking_pids(a.pid)), false) "
-        "AS blocked_by_worker "
-        "FROM pg_stat_activity a WHERE a.pid = :rebind"
-    )
-    state: dict[str, Any] = {}
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        with engine.connect() as connection:
-            row = (
-                connection.execute(statement, {"rebind": rebind_pid, "worker": worker_pid})
-                .mappings()
-                .first()
-            )
-        if row is not None:
-            state = dict(row)
-            if state["wait_event_type"] == "Lock" and state["blocked_by_worker"]:
-                break
-        time.sleep(0.05)
-    return state
 
 
 def _discard_partial(
@@ -304,7 +253,7 @@ def test_a_place_linked_after_the_read_does_not_deadlock_the_canonical_delete(
     canonical = seeded["canonical_id"]
     outcome: dict[str, Any] = {}
     workers: list[threading.Thread] = []
-    real_record = delete_module.record_canonical_deleted
+    real_record = removal_ops.record_canonical_deleted
 
     def link_then_start_worker(session: Any, **kwargs: Any) -> Any:
         with engine.connect() as connection:
@@ -332,7 +281,7 @@ def test_a_place_linked_after_the_read_does_not_deadlock_the_canonical_delete(
         outcome["worker_holds_place"] = holds_place.wait(timeout=10)
         return real_record(session, **kwargs)
 
-    monkeypatch.setattr(delete_module, "record_canonical_deleted", link_then_start_worker)
+    monkeypatch.setattr(removal_ops, "record_canonical_deleted", link_then_start_worker)
     try:
         with Session(engine) as session:
             try:
@@ -484,150 +433,6 @@ def test_a_place_linked_after_the_read_does_not_deadlock_the_canonical_merge(
         assert outcome.get("worker") == "committed", outcome
     finally:
         _cleanup(engine, seeded)
-
-
-@requires_postgres
-def test_a_rebind_that_updates_a_canonical_first_does_not_deadlock_a_place_first_writer() -> None:
-    """A, rebind: a rebind that writes a canonical must not hold it while it waits for a place.
-
-    Schedule. A worker updates a saved place and keeps its transaction open. The main thread
-    waits until the worker holds the place. It then runs the rebind in its own session. The
-    test requires that the rebind waits on the worker's lock and holds no transaction id, so it
-    has not written any row yet. Only then does the worker update the canonical and commit.
-    Both transactions commit, and the rebind reports two rebound rows.
-
-    If the rebind wrote the canonical before it locked the place, it would hold the canonical
-    while it waits on the place. The observation would then fail, and the worker would wait on
-    the canonical after it was released.
-    """
-    engine = _engine()
-    seeded = _seed(engine)
-    place = seeded["place_ids"][0]
-    canonical = seeded["canonical_id"]
-    try:
-        with Session(engine) as session:
-            # A stylebook-scoped rebind only visits saved places linked into that stylebook.
-            session.execute(
-                text(
-                    "UPDATE substrate_location SET geometry = NULL, "
-                    "stylebook_location_canonical_id = :c, canonical_link_status = 'linked' "
-                    "WHERE id = :p"
-                ),
-                {"p": place, "c": canonical},
-            )
-            session.execute(
-                text("UPDATE stylebook_location_canonical SET geometry = NULL WHERE id = :c"),
-                {"c": canonical},
-            )
-            session.commit()
-    except BaseException:
-        # Setup failed after seeding: remove the seeded organization so it does not leak.
-        _cleanup(engine, seeded)
-        raise
-
-    outcome: dict[str, Any] = {}
-    rebind_pid: dict[str, int] = {}
-    worker_holds_place = threading.Event()
-    release_worker = threading.Event()
-    rebind_ready = threading.Event()
-
-    def worker() -> None:
-        try:
-            with engine.connect() as connection:
-                transaction = connection.begin()
-                outcome["worker_pid"] = int(
-                    connection.execute(text("SELECT pg_backend_pid()")).scalar_one()
-                )
-                connection.execute(
-                    text(
-                        "/* kind_rebind_worker */ UPDATE substrate_location "
-                        "SET geocode_type = 'nominatim' WHERE id = :p"
-                    ),
-                    {"p": place},
-                )
-                worker_holds_place.set()
-                # Keep the place locked until the main thread has seen the rebind wait on it.
-                if not release_worker.wait(timeout=20):
-                    raise TimeoutError("the worker was never released")
-                connection.execute(
-                    text(
-                        "/* kind_rebind_worker */ UPDATE stylebook_location_canonical "
-                        "SET label = 'Worker label' WHERE id = :c"
-                    ),
-                    {"c": canonical},
-                )
-                transaction.commit()
-                outcome["worker"] = "committed"
-        except Exception as exc:
-            outcome["worker"] = f"{type(exc).__name__}: {exc}"
-
-    def rebind() -> None:
-        try:
-            with Session(engine) as session:
-                try:
-                    rebind_pid["pid"] = int(
-                        session.execute(text("SELECT pg_backend_pid()")).scalar_one()
-                    )
-                    rebind_ready.set()
-                    report = rebind_postgis.rebind_missing_location_postgis_geometry(
-                        session,
-                        stylebook_id=seeded["stylebook_id"],
-                        project_id=seeded["project_id"],
-                        dry_run=False,
-                    )
-                    session.commit()
-                    outcome["rebind"] = "committed"
-                    outcome["rebound"] = report.rebound_count
-                    outcome["substrate_ids"] = report.substrate_ids
-                    outcome["canonical_ids"] = report.canonical_ids
-                    outcome["skipped"] = [(s.table, s.reason) for s in report.skipped]
-                except Exception as exc:
-                    session.rollback()
-                    outcome["rebind"] = f"{type(exc).__name__}: {exc}"
-        finally:
-            rebind_ready.set()
-
-    worker_thread = threading.Thread(target=worker)
-    rebind_thread = threading.Thread(target=rebind)
-    try:
-        worker_thread.start()
-        outcome["worker_holds_place"] = worker_holds_place.wait(timeout=10)
-        if outcome["worker_holds_place"]:
-            rebind_thread.start()
-            rebind_ready.wait(timeout=10)
-            if "pid" in rebind_pid:
-                outcome["rebind_wait"] = _rebind_wait_state(
-                    engine,
-                    rebind_pid["pid"],
-                    int(outcome.get("worker_pid", -1)),
-                    timeout=5.0,
-                )
-                # While the rebind waits on the place, the canonical must still be free. A
-                # canonical-first rebind would already hold its row lock here.
-                outcome["canonical_while_blocked"] = _row_lock_state(engine, canonical)
-    finally:
-        release_worker.set()
-        worker_thread.join(timeout=20)
-        if rebind_thread.ident is not None:
-            rebind_thread.join(timeout=20)
-        try:
-            with Session(engine) as session:
-                outcome["canonical_label"] = session.execute(
-                    text("SELECT label FROM stylebook_location_canonical WHERE id = :c"),
-                    {"c": canonical},
-                ).scalar_one_or_none()
-        finally:
-            _cleanup(engine, seeded)
-
-    wait_state = outcome.get("rebind_wait") or {}
-    assert outcome.get("worker_holds_place") is True, outcome
-    assert wait_state.get("wait_event_type") == "Lock", outcome
-    assert wait_state.get("blocked_by_worker") is True, outcome
-    assert outcome.get("canonical_while_blocked") == "free", outcome
-    assert outcome.get("worker") == "committed", outcome
-    assert outcome.get("rebind") == "committed", outcome
-    assert outcome.get("rebound") == 2, outcome
-    assert outcome.get("canonical_label") == "Worker label", outcome
 
 
 def _seed_stylebook_target(engine: Any) -> dict[str, Any]:

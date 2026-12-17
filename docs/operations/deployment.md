@@ -193,9 +193,13 @@ For an external deployment system only (not supported as in-repo self-hosting):
 10. check each API's `/health` and `/version`
 11. run the applicable smoke checks against the deployed environment
 
-This sequence assumes migrations are safe to apply before the new application starts. Upgrading an
-existing environment across Alembic revisions `068`–`072` inverts that order for one revision;
-follow the [organization tenancy upgrade runbook](organization-tenancy-upgrade.md) instead.
+This sequence assumes migrations are safe to apply before the new application starts. Environments
+that still need to cross Alembic revisions `068`–`072` must deploy organization-qualified readers
+and writers before applying `071`; see the historical notes in [migrations](migrations.md).
+
+Extraction nodes without an explicit model now fall back to `gpt-6-luna` instead of
+`gpt-4o-mini`. Before upgrading, confirm each organization's OpenAI credentials can call it, or set
+`DEFAULT_MODEL` on the worker; see [runtime configuration](runtime-configuration.md).
 
 `backfield seed` is idempotent: it ensures the organization and administrator exist, but re-runs do
 not change an existing administrator's password or role.

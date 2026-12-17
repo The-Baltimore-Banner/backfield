@@ -10,8 +10,9 @@ from backfield_entities.entities.person.name_mismatch import (
     person_given_names_conflict,
 )
 from backfield_entities.entities.person.types import normalize_person_text, person_match_key
+from backfield_entities.text.other_names import merge_other_names
 
-from agate_nodes.extraction.grounding import ChunkCandidate, union_mention_texts
+from agate_nodes.extraction.grounding import ChunkCandidate, union_mentions
 
 
 def _name_tokens(name: str) -> list[str]:
@@ -27,14 +28,8 @@ def _is_fuller_than(left: str, right: str) -> bool:
     return len(_name_tokens(left)) > len(_name_tokens(right))
 
 
-def _mention_texts(person: dict[str, Any]) -> list[str]:
-    out: list[str] = []
-    for mention in person.get("mentions") or []:
-        if isinstance(mention, dict):
-            text = mention.get("text")
-            if isinstance(text, str) and text.strip():
-                out.append(text.strip())
-    return out
+def _mention_dicts(person: dict[str, Any]) -> list[dict[str, Any]]:
+    return [m for m in person.get("mentions") or [] if isinstance(m, dict)]
 
 
 def _merge_person_dicts(base: dict[str, Any], other: dict[str, Any]) -> dict[str, Any]:
@@ -46,10 +41,17 @@ def _merge_person_dicts(base: dict[str, Any], other: dict[str, Any]) -> dict[str
             merged[key] = other[key]
     if other.get("public_figure"):
         merged["public_figure"] = True
-    mentions = []
-    for text in union_mention_texts(_mention_texts(merged), _mention_texts(other)):
-        mentions.append({"text": text, "quote": False})
-    merged["mentions"] = mentions
+    merged["mentions"] = union_mentions(
+        _mention_dicts(merged),
+        _mention_dicts(other),
+    )
+    other_names = merge_other_names(
+        str(merged.get("name") or ""),
+        base.get("also_known_as"),
+        other.get("also_known_as"),
+    )
+    if other_names:
+        merged["also_known_as"] = other_names
     return merged
 
 

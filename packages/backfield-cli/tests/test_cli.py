@@ -5,11 +5,6 @@ from __future__ import annotations
 import json
 
 from backfield_cli.main import main
-from backfield_db.tenancy_audit import (
-    TenancyAuditBlocker,
-    TenancyAuditReport,
-    TenancyBlockerCode,
-)
 from sqlalchemy import create_engine
 
 
@@ -69,38 +64,6 @@ def test_backfield_seed_subcommand_requires_password(monkeypatch) -> None:
     assert main(["seed", "--admin-email", "admin@example.com"]) == 1
 
 
-def test_tenancy_audit_json_exits_nonzero_for_blockers(monkeypatch, capsys) -> None:
-    report = TenancyAuditReport(
-        ok=False,
-        blocker_count=1,
-        blockers=[
-            TenancyAuditBlocker(
-                code=TenancyBlockerCode.ORPHAN_PROJECT,
-                message="project 1 has no workspace",
-                project_id=1,
-            )
-        ],
-    )
-    monkeypatch.setattr("backfield_cli.tenancy_audit.get_engine", lambda: create_engine("sqlite://"))
-    monkeypatch.setattr("backfield_cli.tenancy_audit.audit_tenancy", lambda _session: report)
-
-    assert main(["tenancy-audit", "--json"]) == 1
-    payload = json.loads(capsys.readouterr().out)
-    assert payload["ok"] is False
-    assert payload["blocker_count"] == 1
-    assert payload["blockers"][0]["code"] == "orphan_project"
-
-
-def test_tenancy_audit_json_exits_zero_when_clean(monkeypatch, capsys) -> None:
-    report = TenancyAuditReport(ok=True, blocker_count=0, blockers=[])
-    monkeypatch.setattr("backfield_cli.tenancy_audit.get_engine", lambda: create_engine("sqlite://"))
-    monkeypatch.setattr("backfield_cli.tenancy_audit.audit_tenancy", lambda _session: report)
-
-    assert main(["tenancy-audit", "--json"]) == 0
-    payload = json.loads(capsys.readouterr().out)
-    assert payload == {"ok": True, "blocker_count": 0, "blockers": []}
-
-
 def test_repair_s3_article_sources_dry_run_json(monkeypatch, capsys) -> None:
     from backfield_entities.ingest.article_external_identity import S3ArticleSourceRepairReport
 
@@ -114,7 +77,7 @@ def test_repair_s3_article_sources_dry_run_json(monkeypatch, capsys) -> None:
         lambda _session, **_kwargs: report,
     )
 
-    assert main(["repair-s3-article-sources", "--json"]) == 0
+    assert main(["repair", "s3-article-sources", "--json"]) == 0
     payload = json.loads(capsys.readouterr().out)
     assert payload["scanned"] == 3
     assert payload["updated"] == 2
@@ -138,7 +101,7 @@ def test_repair_orphan_connections_dry_run_json(monkeypatch, capsys) -> None:
         lambda _session, **_kwargs: report,
     )
 
-    assert main(["repair-orphan-connections", "--json"]) == 0
+    assert main(["repair", "orphan-connections", "--json"]) == 0
     payload = json.loads(capsys.readouterr().out)
     assert payload == {
         "mode": "dry-run",
@@ -147,27 +110,3 @@ def test_repair_orphan_connections_dry_run_json(monkeypatch, capsys) -> None:
         "rewired_count": 2,
         "closed_count": 4,
     }
-
-
-def test_migrate_connection_kg_inventory_json(monkeypatch, capsys) -> None:
-    from backfield_entities.connections.migrate_kg_phase_a import ConnectionKgMigrateReport
-
-    report = ConnectionKgMigrateReport(
-        apply=False,
-        inventory_only=True,
-        connection_total=12,
-        null_nature_count=2,
-    )
-    monkeypatch.setattr(
-        "backfield_cli.migrate_connection_kg.get_engine",
-        lambda: create_engine("sqlite://"),
-    )
-    monkeypatch.setattr(
-        "backfield_cli.migrate_connection_kg.migrate_connections_kg_phase_a",
-        lambda _session, **_kwargs: report,
-    )
-
-    assert main(["migrate-connection-kg", "--inventory-only", "--json"]) == 0
-    payload = json.loads(capsys.readouterr().out)
-    assert payload["connection_total"] == 12
-    assert payload["inventory_only"] is True

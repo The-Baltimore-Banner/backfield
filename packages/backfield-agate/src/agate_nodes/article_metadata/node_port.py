@@ -15,6 +15,7 @@ from agate_utils.text_chunking import (
     ARTICLE_METADATA_PROMPT_TOKENS,
     TRANSIENT_CHUNK_ENVELOPE_KEY,
 )
+from backfield_ai.constants import DEFAULT_LLM_MODEL
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from agate_nodes.article_metadata.category_labels import (
@@ -28,6 +29,8 @@ from agate_nodes.article_metadata.composer import (
     resolve_text,
 )
 from agate_nodes.article_metadata.parse import (
+    MissingMetadataFieldsError,
+    build_missing_fields_retry_suffix,
     normalize_llm_json_payload,
     parse_article_metadata_response,
     parse_multi_value_metadata_response,
@@ -45,7 +48,7 @@ from agate_nodes.extraction.shared_llm import llm_attempt_timeout
 
 logger = logging.getLogger(__name__)
 
-TASK_SOFT_TIME_LIMIT = int(os.getenv("TASK_SOFT_TIME_LIMIT", "3600"))
+TASK_SOFT_TIME_LIMIT = int(os.getenv("TASK_SOFT_TIME_LIMIT", "1500"))
 CELERY_TIMEOUT_BUFFER = 300
 _ARTICLE_METADATA_SYSTEM_MESSAGE = (
     "You are a specialized AI assistant for classifying news articles. "
@@ -55,12 +58,21 @@ _ARTICLE_METADATA_SYSTEM_MESSAGE = (
 )
 
 
+def _correction_suffix(exc: ValueError, allowed_categories: list[str]) -> str | None:
+    """The corrective prompt addition for an answer worth one retry, or None to fail."""
+    if is_invalid_category_error(exc):
+        return build_category_retry_suffix(str(exc), allowed_categories)
+    if isinstance(exc, MissingMetadataFieldsError):
+        return build_missing_fields_retry_suffix(exc.missing_fields)
+    return None
+
+
 class ArticleMetadataInput(BaseModel):
     model_config = ConfigDict(extra="allow")
 
 
 class ArticleMetadataParams(BaseModel):
-    model: str = Field(default="gpt-4o-mini")
+    model: str = Field(default=DEFAULT_LLM_MODEL)
     aiModelConfigId: str | None = Field(default=None)
     prompt_preset: str = Field(default="subject")
     meta_type: str = Field(default="")
@@ -70,7 +82,7 @@ class ArticleMetadataParams(BaseModel):
     @model_validator(mode="after")
     def _coerce_empty_model_string(self) -> ArticleMetadataParams:
         if not (self.model or "").strip():
-            return self.model_copy(update={"model": "gpt-4o-mini"})
+            return self.model_copy(update={"model": DEFAULT_LLM_MODEL})
         return self
 
 
@@ -199,8 +211,10 @@ class ArticleMetadataNode:
             )
 
         resolved_model = params.model
-        raw_pid = os.getenv("BACKFIELD_PROJECT_ID")
-        if raw_pid:
+        from agate_runtime.run_execution import current_project_id
+
+        project_id = current_project_id()
+        if project_id is not None:
             try:
                 from backfield_ai.model_resolve import resolve_place_extract_litellm_model
                 from backfield_db.session import get_engine
@@ -209,7 +223,7 @@ class ArticleMetadataNode:
                 with Session(get_engine()) as res_sess:
                     resolved_model = resolve_place_extract_litellm_model(
                         res_sess,
-                        int(raw_pid),
+                        project_id,
                         params,
                     )
             except Exception as exc:
@@ -273,16 +287,14 @@ class ArticleMetadataNode:
         try:
             article_metadata = build_metadata(fallback_to_other=False)
         except ValueError as exc:
-            if not is_invalid_category_error(exc):
+            correction = _correction_suffix(exc, allowed_categories)
+            if correction is None:
                 raise
             logger.warning(
-                "[ArticleMetadata] invalid category on first pass; retrying LLM (%s)",
+                "[ArticleMetadata] unusable answer on first pass; retrying LLM (%s)",
                 exc,
             )
-            current_prompt = current_prompt + build_category_retry_suffix(
-                str(exc),
-                allowed_categories,
-            )
+            current_prompt = current_prompt + correction
             try:
                 response_text = await call_metadata_llm(current_prompt)
             except TimeoutError as retry_exc:

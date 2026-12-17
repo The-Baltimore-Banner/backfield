@@ -10,6 +10,7 @@ from backfield_entities.entities.organization.types import (
     ORGANIZATION_NATURE_VALUES,
     normalize_organization_type,
 )
+from backfield_entities.text.other_names import clean_other_names
 
 from agate_nodes.organization_extract.organization_schemas import (
     ExtractedOrganization,
@@ -60,6 +61,12 @@ def _parse_nature_secondary_tags(entry: dict[str, Any]) -> list[str]:
     return out
 
 
+def _optional_offset(value: Any) -> int | None:
+    if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+        return value
+    return None
+
+
 def _parse_mentions(entry: dict[str, Any]) -> list[OrganizationMention]:
     raw = entry.get("mentions")
     if not isinstance(raw, list):
@@ -76,7 +83,14 @@ def _parse_mentions(entry: dict[str, Any]) -> list[OrganizationMention]:
         text = _optional_text(item.get("text")) or _optional_text(item.get("content"))
         if not text:
             continue
-        mentions.append(OrganizationMention(text=text, quote=bool(item.get("quote", False))))
+        mentions.append(
+            OrganizationMention(
+                text=text,
+                quote=bool(item.get("quote", False)),
+                start_char=_optional_offset(item.get("start_char")),
+                end_char=_optional_offset(item.get("end_char")),
+            )
+        )
     if not mentions:
         raise ValueError("'mentions' must include at least one non-empty mention")
     return mentions
@@ -94,6 +108,7 @@ def organization_from_llm_entry(entry: dict[str, Any]) -> ExtractedOrganization:
     boundary = normalize_organization_boundary(entry.get("organization_boundary"))
     return ExtractedOrganization(
         name=name,
+        also_known_as=clean_other_names(entry.get("also_known_as"), primary_name=name),
         type=organization_type,
         organization_boundary=boundary,
         role_in_story=role,

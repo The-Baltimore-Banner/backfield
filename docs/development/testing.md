@@ -11,7 +11,10 @@ make test
 
 `make lint` runs Ruff across `packages`, `apps`, and `tests`.
 
-`make test` runs package unit tests under `packages/*/tests` and the root `tests/` suite.
+`make test` runs package unit tests under `packages/*/tests` and the root `tests/` suite. Both
+run in parallel across all CPU cores with `pytest-xdist`, so tests must not share files, ports, or
+database state; use `tmp_path` and per-test engines. Running `uv run pytest <path>` directly stays
+serial, which is easier for debugging a single failure.
 
 For UI changes, also run frontend typecheck and unit tests, then build the affected production bundle:
 
@@ -28,6 +31,8 @@ make ui-build
 `ui-typecheck` and `ui-test` install locked dependencies in `packages/backfield-ui` and each app,
 then run TypeScript checks and the package/app test suites. For `apps/agate-ui`, both targets run
 `npm run sync-nodes` first so the gitignored node registry exists before `tsc` or tests.
+`ui-typecheck` also runs ESLint on `apps/agate-ui` (`npm run lint`): React hook rule violations
+fail the check; hook dependency warnings are reported without failing it.
 The UI build targets install locked dependencies before running the production build.
 
 ## Test layout
@@ -39,6 +44,11 @@ The UI build targets install locked dependencies before running the production b
 - `tests/entities/`: entity-domain tests
 - `tests/contracts/`: cross-service schema, index, and runtime contract checks
 - `tests/worker/`: worker behavior
+- `tests/core_api/test_cleanup_review_api.py`: starting reviews, tool write-back, review queues,
+  and parity between the Stylebook API and `/public/v1` review shapes
+- `tests/entities/test_matching_channels.py`: the shared matcher's retrieval channels
+- `tests/test_cleanup_openapi_contract.py`: fails when `docs/api/cleanup.openapi.json` is stale;
+  regenerate with `uv run python scripts/export_cleanup_openapi.py`
 - `tests/smoke/`: live-stack and specialized smoke harnesses
 
 Shared root-test fixtures live in `tests/conftest.py`.
@@ -61,11 +71,14 @@ backfield seed \
 
 Common Make targets:
 
-- `make smoke-fast`: auth, basic Agate, and basic Stylebook checks (no external LLM required)
+- `make smoke-fast`: auth, basic Agate, basic Stylebook, and cleanup API checks (no external LLM
+  required). The cleanup check creates a throwaway service key and two "Smoke cleanup" places,
+  opens a run, dry-runs then applies one merge, reads the ledger and `merged_into` resolution
+  back, and removes everything it created (`SMOKE_KEEP_DATA=1` keeps it)
 - `make smoke`: the primary Agate-to-Stylebook handoff, including Starter flow execution and
   persisted output (needs configured model credentials)
 - `make smoke-observability`: EMF metric emission plus optional live success/failure run checks;
-  see [`../OBSERVABILITY.md`](../OBSERVABILITY.md)
+  see [`../operations/observability.md`](../operations/observability.md)
 
 Specialized smoke scripts remain available under `tests/smoke/`. Run them directly when you need a
 focused lane:
@@ -130,7 +143,7 @@ uv run pytest -q tests/entities/test_connection_candidate_pairs.py \
 uv run pytest -q tests/worker/test_worker_db_output_auto_connections.py
 ```
 
-Before applying historical inference, run `backfield backfill-connections` without `--apply` on a
+Before applying historical inference, run `backfield backfill connections` without `--apply` on a
 representative scoped sample. Review candidate source/rejection counts, accepted previews,
 ambiguous conflicts, requests per article, elapsed time, and false positives. Runtime changes to
 inline or deferred inference also require `make smoke`.
@@ -159,7 +172,7 @@ On pull requests and pushes that run CI:
 2. runs `make lint`
 3. runs `make ui-typecheck ui-test`, builds all three production UIs, and checks same-origin bundles
 4. builds the production API and worker images
-5. runs `make test`
+5. runs `make test` split across three machines (see below)
 6. secret-scans the tree
 7. starts backend Compose services, waits for API health, seeds a fixed smoke user with
    `backfield seed`, and runs **`make smoke-fast`**
@@ -169,6 +182,15 @@ canonical** workflows: the `localangle/backfield` repository, on pushes or on pu
 head branch is in the same repository. That job requires `OPENAI_API_KEY` or `ANTHROPIC_API_KEY`
 as a repository secret. Fork pull requests do not receive those secrets and are expected to rely on
 `smoke-fast` plus lint/test/UI/image checks.
+
+All checks, including both smoke jobs, start in parallel; each smoke job builds its own stack on a
+fresh database. Artifact publishing waits for every check. A new push to a pull request cancels
+that pull request's older run; runs on `main` are never cancelled.
+
+The `test` job runs as three shards, `test (shard 1/3)` through `test (shard 3/3)`. Each sets
+`BACKFIELD_TEST_SHARD` (for example `2/3`), and the root `conftest.py` keeps a stable, hash-based
+third of every test suite, so new tests and folders are covered automatically. To reproduce one
+shard locally, run `BACKFIELD_TEST_SHARD=2/3 make test`.
 
 Successful pushes to `main` on the canonical repository may additionally publish immutable
 production artifacts when artifact publisher configuration is present. See

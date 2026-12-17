@@ -1,4 +1,4 @@
-"""PostgreSQL tests for geometry kind provenance (BBA1-5276 review findings F1, F2, F3).
+"""PostgreSQL tests for geometry kind provenance (BBA1-5276 review finding F1).
 
 Policy (operator-approved):
 
@@ -6,7 +6,6 @@ Policy (operator-approved):
   keeps its own kind.
 - When the shape changes, the place takes the canonical's kind, or NULL if the canonical has none.
   The kind is never derived from the shape alone.
-- A rebind never relabels an existing kind.
 
 Every test creates its own organization, project, stylebook, and rows, and deletes them afterward.
 """
@@ -28,10 +27,7 @@ from backfield_db import (
 from backfield_entities.entities.location.geometry_apply import (
     apply_canonical_geometry_to_substrates,
 )
-from backfield_entities.geo import rebind_postgis as rebind_module
-from backfield_entities.geo.rebind_postgis import rebind_missing_location_postgis_geometry
-from sqlalchemy.exc import OperationalError
-from sqlmodel import Session, text
+from sqlmodel import Session
 
 from tests.project_helpers import (
     delete_test_project_tree,
@@ -263,188 +259,3 @@ def test_f1_apply_changed_shape_with_null_canonical_kind_gets_null(scratch: Any)
         assert place is not None
         assert place.geometry_json == _TILTED
         assert place.geometry_kind is None
-
-
-# F2: a rebind never relabels an existing llm_box or caller_box row.
-
-
-@pytest.mark.parametrize(
-    ("shape", "kind"),
-    [(_TILTED, "llm_box"), (_BOX_B, "caller_box")],
-    ids=["llm_box", "caller_box"],
-)
-def test_f2_rebind_does_not_relabel_existing_kind(scratch: Any, shape: dict, kind: str) -> None:
-    engine, project_id, stylebook_id = scratch
-    with Session(engine) as session:
-        # The linker holds no geometry, so it is not a rebind candidate. It only lets the
-        # stylebook filter pick the place.
-        linker_id = _canonical(session, stylebook_id, geometry_json=None, geometry_kind=None)
-        place_id = _place(
-            session,
-            project_id,
-            geometry_json=shape,
-            geometry_kind=kind,
-            canonical_id=linker_id,
-        )
-        result = rebind_missing_location_postgis_geometry(
-            session,
-            stylebook_id=stylebook_id,
-            project_id=project_id,
-            dry_run=False,
-        )
-        session.commit()
-        assert place_id in result.substrate_ids
-    with Session(engine) as session:
-        place = session.get(SubstrateLocation, place_id)
-        assert place is not None
-        assert place.geometry is not None
-        assert place.geometry_kind == kind
-
-
-# F3: a place that becomes eligible after the lock, before the update, is not updated.
-
-
-def test_f3_rebind_skips_place_that_becomes_eligible_after_lock(
-    scratch: Any, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    engine, project_id, stylebook_id = scratch
-    with Session(engine) as session:
-        # A canonical candidate runs first in the rebind. Its geometry call is the hook point,
-        # after the place lock and before the saved-place update.
-        canon_id = _canonical(session, stylebook_id, geometry_json=_BOX_B, geometry_kind=None)
-        eligible_id = _place(
-            session,
-            project_id,
-            geometry_json=_BOX_A,
-            geometry_kind="boundary",
-            canonical_id=canon_id,
-        )
-        late_id = _place(
-            session,
-            project_id,
-            geometry_json=None,
-            geometry_kind=None,
-            canonical_id=canon_id,
-        )
-        # A JSON None is stored as the JSON literal null, which "IS NOT NULL" still matches.
-        # The late row must be SQL NULL, or the rebind's lock select would lock it up front.
-        session.execute(
-            text("UPDATE substrate_location SET geometry_json = NULL WHERE id = :id"),
-            {"id": late_id},
-        )
-        session.commit()
-
-    real_geojson_to_wkt = rebind_module.geojson_to_wkt
-    fired: list[bool] = []
-
-    def make_late_place_eligible(geometry_json: Any) -> Any:
-        if not fired:
-            fired.append(True)
-            # Another transaction commits the change. This row was not locked by the rebind,
-            # because it was not eligible when the rebind took its lock.
-            with Session(engine) as other:
-                late = other.get(SubstrateLocation, late_id)
-                assert late is not None
-                late.geometry_json = _TILTED
-                other.add(late)
-                other.commit()
-        return real_geojson_to_wkt(geometry_json)
-
-    monkeypatch.setattr(rebind_module, "geojson_to_wkt", make_late_place_eligible)
-    with Session(engine) as session:
-        result = rebind_missing_location_postgis_geometry(
-            session,
-            stylebook_id=stylebook_id,
-            project_id=project_id,
-            dry_run=False,
-        )
-        session.commit()
-    assert fired == [True]
-    assert eligible_id in result.substrate_ids
-    assert late_id not in result.substrate_ids
-    with Session(engine) as session:
-        late = session.get(SubstrateLocation, late_id)
-        assert late is not None
-        assert late.geometry is None
-        eligible = session.get(SubstrateLocation, eligible_id)
-        assert eligible is not None
-        assert eligible.geometry is not None
-
-
-# The rebind lock set is bounded by the limit: the excluded place is never locked.
-
-
-def _lock_state(engine: Any, location_id: int, mode: str = "FOR UPDATE NOWAIT") -> str:
-    """Return 'locked' when another transaction blocks ``mode`` on the row, else 'free'.
-
-    ``mode`` is the probe's own lock clause. Use it to test lock strength, not only presence.
-    """
-    with engine.connect() as connection:
-        transaction = connection.begin()
-        try:
-            connection.execute(
-                text(f"SELECT id FROM substrate_location WHERE id = :id {mode}"),
-                {"id": location_id},
-            )
-            return "free"
-        except OperationalError as exc:
-            # psycopg 3 exposes the SQLSTATE as ``sqlstate``; psycopg 2 as ``pgcode``.
-            sqlstate = getattr(exc.orig, "sqlstate", None) or getattr(exc.orig, "pgcode", None)
-            if sqlstate == "55P03":
-                return "locked"
-            raise
-        finally:
-            transaction.rollback()
-
-
-def test_rebind_with_limit_one_locks_only_the_place_it_updates(
-    scratch: Any, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    engine, project_id, _stylebook_id = scratch
-    with Session(engine) as session:
-        first_id = _place(
-            session, project_id, geometry_json=_BOX_A, geometry_kind="boundary", canonical_id=None
-        )
-        second_id = _place(
-            session, project_id, geometry_json=_BOX_B, geometry_kind="boundary", canonical_id=None
-        )
-        for place_id in (first_id, second_id):
-            session.execute(
-                text("UPDATE substrate_location SET geometry = NULL WHERE id = :id"),
-                {"id": place_id},
-            )
-        session.commit()
-
-    real_geojson_to_wkt = rebind_module.geojson_to_wkt
-    states: dict[str, str] = {}
-
-    def probe_locks_while_rebind_is_open(geometry_json: Any) -> Any:
-        # Runs inside the rebind transaction, after its candidate lock is taken.
-        if "first" not in states:
-            states["first"] = _lock_state(engine, first_id)
-            states["second"] = _lock_state(engine, second_id)
-        return real_geojson_to_wkt(geometry_json)
-
-    # Strength: the rebind holds FOR NO KEY UPDATE, which lets a FOR KEY SHARE probe through. A
-    # regression to FOR UPDATE would block it, and the check below would report "locked".
-    states_key_share: dict[str, str] = {}
-    real_probe = probe_locks_while_rebind_is_open
-
-    def probe_with_key_share(geometry_json: Any) -> Any:
-        if "key_share" not in states_key_share:
-            states_key_share["key_share"] = _lock_state(engine, first_id, "FOR KEY SHARE NOWAIT")
-        return real_probe(geometry_json)
-
-    monkeypatch.setattr(rebind_module, "geojson_to_wkt", probe_with_key_share)
-    with Session(engine) as session:
-        result = rebind_missing_location_postgis_geometry(
-            session, project_id=project_id, dry_run=False, limit=1
-        )
-        # Probe again before the commit: the rebind must not have locked the excluded place
-        # at any point in its transaction, not only at the first hook call.
-        states["after_rebind"] = _lock_state(engine, second_id)
-        session.commit()
-    # The updated place is locked while the rebind is open; the excluded place stays free.
-    assert states == {"first": "locked", "second": "free", "after_rebind": "free"}, states
-    assert states_key_share == {"key_share": "free"}, states_key_share
-    assert result.substrate_ids == (first_id,), result

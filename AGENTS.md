@@ -12,8 +12,8 @@ canonical agent/engineering checklist.
 - `apps/worker`: Celery execution, Backfield Output persistence, and background Stylebook and semantic-indexing jobs.
 - `apps/stylebook-api`: FastAPI service for catalogs, canonical entities, candidates, cleanup, activity, relationships, geocoding, and bundles.
 - `apps/stylebook-ui`: Stylebook catalog, candidate, cleanup, activity, and relationship interfaces.
-- `apps/api-playground`: Developer-only public API schema explorer; project API keys remain in
-  browser memory only.
+- `apps/api-playground`: Developer-only public API schema explorer; project API keys stay in the
+  browser tab (memory plus `sessionStorage`) and are discarded when the tab closes.
 - `apps/core-api`: Sessions, users, organization and project administration, integrations, AI configuration, and `/public/v1`.
 - `packages/backfield-agate`: `agate-runtime` graph types, execution, run helpers, node definitions, metadata, and node-panel source files.
 - `packages/backfield-ai`: Model resolution, LiteLLM integration, embeddings, AI call accounting,
@@ -42,13 +42,13 @@ canonical agent/engineering checklist.
 - [`CONTRIBUTING.md`](CONTRIBUTING.md): human contribution entry point.
 - [`docs/README.md`](docs/README.md): audience-based documentation index.
 - [`docs/architecture/overview.md`](docs/architecture/overview.md): application and package boundaries and dependency direction.
-- [`docs/OBSERVABILITY.md`](docs/OBSERVABILITY.md): application metrics / EMF contract with backfield-cloud.
+- [`docs/operations/observability.md`](docs/operations/observability.md): application metrics / EMF contract with backfield-cloud.
 - [`docs/development/entities/overview.md`](docs/development/entities/overview.md): entity model; use with `.cursor/skills/add-entity-type`.
 - [`docs/development/nodes.md`](docs/development/nodes.md): Agate node contracts and checklists; use with `.cursor/skills/add-agate-node`.
 - [`docs/development/frontend/conventions.md`](docs/development/frontend/conventions.md): shared frontend and user-facing copy rules.
 - [`docs/development/testing.md`](docs/development/testing.md): validation ladder and smoke-test guidance.
 - [`docs/development/local-setup.md`](docs/development/local-setup.md): prerequisites, first run, stack commands, and local data lifecycle.
-- [`docs/plan/`](docs/plan/): deferred product plans (intent, not runtime contracts).
+- Feature construction plans and PRDs: gitignored `prd/` (do not commit under `docs/`).
 
 ## Engineering posture
 
@@ -58,7 +58,10 @@ canonical agent/engineering checklist.
 - Update the matching source-of-truth doc when behavior, architecture, or operations change.
 - Public `/public/v1` contract changes must also update the API Playground presentation in
   `apps/api-playground` (include pickers, helpers, discovery dropdowns, and request-body
-  controls). Regenerating OpenAPI is not enough when those UI tokens are hardcoded.
+  controls). Regenerating OpenAPI is not enough when those UI tokens are hardcoded. Routes tagged
+  `cleanup-preview` appear in the Playground as a read-only "Cleanup (preview)" group: a new or
+  renamed cleanup **read** route needs its entry in `apps/api-playground/src/lib/openapi.ts`, and
+  apply routes stay out of the Playground (see `docs/api/public.md`).
 - Keep work reviewable: one task per branch, one coherent diff, no unrelated cleanup.
 - In user-facing UI copy and frontend docs, prefer **product language** (e.g. “locations”, “candidates”, “canonicals”) over internal database terms like **“substrate”**.
 - **Frontend copy** (`apps/agate-ui`, `apps/stylebook-ui`, shared UI in `packages/backfield-ui`, node panels synced into apps): write for a **non-technical end user** and **avoid technical or code-related language** in any string shown in the product (see [`docs/development/frontend/conventions.md`](docs/development/frontend/conventions.md) → **User-facing copy**).

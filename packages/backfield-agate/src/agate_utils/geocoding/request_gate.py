@@ -28,8 +28,8 @@ logger = logging.getLogger(__name__)
 _SLOW_GATE_LOG_MS = 1000.0
 
 _DEFAULT_MAX: dict[GeocodeProvider, int] = {
-    # Align with ~10 req/s Geocode Earth cap; RPS limiter is the hard throttle.
-    "pelias": 10,
+    # Pelias: higher concurrent helps cache-miss bursts; RPS gate is the hard throttle.
+    "pelias": 20,
     "nominatim": 1,
     "geocodio": 8,
     # Public Overpass servers answer "at capacity" quickly; keep the whole fleet small.
@@ -92,7 +92,9 @@ if stored then next_free = tonumber(stored) end
 local start = now
 if next_free > now then start = next_free end
 local new_next = start + interval
-redis.call('SET', KEYS[1], string.format('%.0f', new_next), 'PX', math.ceil((new_next - now) / 1000) + 1000)
+redis.call(
+  'SET', KEYS[1], string.format('%.0f', new_next), 'PX', math.ceil((new_next - now) / 1000) + 1000
+)
 return start - now
 """
 

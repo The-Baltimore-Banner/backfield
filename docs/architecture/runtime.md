@@ -7,9 +7,17 @@ The trigger validates the stored `GraphSpec`, applies an optional public ingress
 stores the effective graph spec in `agate_run.result_json.graph_spec_json`. Workers execute that
 snapshot so later graph edits do not change queued work.
 
-For S3Input graphs, the trigger lists the configured bucket/prefix (using project/org storage
-credentials) before inserting an `agate_run`. An empty prefix raises `ValueError`, which both
-create-run APIs map to HTTP `400`, so no run row is created and nothing is enqueued.
+For S3Input graphs, the trigger runs `agate_runtime.s3_preflight` (using project/org storage
+credentials) before inserting an `agate_run`. It lists the configured bucket/prefix and applies the
+worker's skip rules: objects already succeeded in the ingestion ledger are skipped unless
+`reprocess_unchanged` is set, files another run holds under a live processing lease are skipped
+(the worker's claim conflict), and the first few remaining objects are read until one is a JSON
+document with article text. An empty or unreadable prefix, or a prefix with nothing new and usable,
+raises `ValueError`, which both create-run APIs map to HTTP `400`, so no run row is created and
+nothing is enqueued. If the first ten new objects are all unusable the run is allowed and the
+worker decides. The worker still ends a run with no items as a safety net (for example when files
+change between create and intake, or when two identical requests land before either has claimed a
+file; callers should send an idempotency key to avoid duplicate triggers).
 
 Core public run requests may reserve a seven-day idempotency key before creating the run. The
 reservation, run, and Celery enqueue descriptor are committed atomically with
@@ -47,7 +55,11 @@ Celery chord—the same completion path as S3 (`finalize_s3_parent_run`). S3Inpu
    **Reprocess completed files** (`reprocess_unchanged`) setting reclaims previously succeeded
    revisions so unchanged objects can be claimed again.
 
-In `apps/worker`, `tasks.py` holds the Celery tasks; chunked intake lives in
+In `apps/worker`, `celery_app.py` configures Celery and `jobs/` holds the tasks: `runs.py`
+(graph and processed-item execution, claims, staleness), `s3.py` (S3 batch setup, output
+sync, and parent-run finalization), `webhooks.py` (delivery dispatch), and `stylebook.py`
+(bundles, semantic reindexing, and review runs). `tasks.py` is the `celery -A worker.tasks`
+entry point that registers them; task names stay `worker.tasks.*`. Chunked intake lives in
 `s3_batch_setup_intake.py` and the sliding-window dispatch (Redis pending list, chord queueing)
 in `s3_batch_dispatch.py`.
 

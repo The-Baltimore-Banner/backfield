@@ -20,7 +20,7 @@ from backfield_entities.entities.location.types import (
     PLACE_MENTION_EXTENT_WITHIN_PLACE,
     PLACE_MENTION_NATURE_VALUES,
 )
-from sqlalchemy import func
+from sqlalchemy import false, func
 from sqlmodel import Session, col, select
 
 from worker.substrate.common import _WS_RE, _utcnow
@@ -283,7 +283,7 @@ def dispose_orphan_substrates_after_retired_mentions(
                 .select_from(SubstrateLocationMention)
                 .where(
                     SubstrateLocationMention.location_id == int(lid),
-                    SubstrateLocationMention.deleted == False,  # noqa: E712
+                    SubstrateLocationMention.deleted == false(),
                 )
             )
             or 0

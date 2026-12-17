@@ -20,11 +20,14 @@ from backfield_entities.editorial_text import normalize_editorial_prose
 from backfield_entities.entities.person.persist import unlink_substrate_from_canonical
 from backfield_entities.entities.person.types import PERSON_NATURE_VALUES
 from backfield_entities.ingest.semantic_indexing.cleanup import delete_semantic_documents_for_person
-from sqlalchemy import func
+from sqlalchemy import false, func
 from sqlmodel import Session, col, select
 
 from worker.substrate.common import _WS_RE, _utcnow
-from worker.substrate.entities.location.span import _find_mention_span
+from worker.substrate.entities.location.span import (
+    _find_mention_span,
+    _span_from_stated_offsets,
+)
 from worker.substrate.entities.person.upsert import _display_name_for_person_entry
 
 _PERSON_EXTRACT_SOURCE_KIND = "person_extract"
@@ -94,7 +97,9 @@ def _spans_for_entry_mentions(
             if not isinstance(text, str) or not text.strip():
                 continue
             mention_text = text.strip()
-            span = _find_mention_span(
+            span = _span_from_stated_offsets(
+                haystack=article_text, mention_text=mention_text, item=item
+            ) or _find_mention_span(
                 haystack=article_text,
                 needle=mention_text,
                 search_from=search_from,
@@ -175,7 +180,7 @@ def dispose_orphan_substrates_after_retired_mentions(
                 .select_from(SubstratePersonMention)
                 .where(
                     SubstratePersonMention.person_id == int(pid),
-                    SubstratePersonMention.deleted == False,  # noqa: E712
+                    SubstratePersonMention.deleted == false(),
                 )
             )
             or 0

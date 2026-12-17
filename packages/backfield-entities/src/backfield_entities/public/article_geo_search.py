@@ -19,7 +19,7 @@ from typing import Literal
 
 from backfield_db import SubstrateArticle, SubstrateLocation, SubstrateLocationMention
 from pydantic import BaseModel, Field
-from sqlalchemy import text
+from sqlalchemy import false, text
 from sqlmodel import Session, col, select
 
 from backfield_entities.entities.location.types import (
@@ -365,7 +365,7 @@ def _postgres_matching_pairs(
     article_filter_stmt = select(SubstrateArticle.id).where(
         col(SubstrateArticle.id).in_(article_ids),
         SubstrateArticle.project_id == project_id,
-        SubstrateArticle.deleted == False,  # noqa: E712
+        SubstrateArticle.deleted == false(),
     )
     article_filter_stmt = _apply_public_article_list_filters(
         article_filter_stmt,
@@ -397,8 +397,8 @@ def _sqlite_matching_pairs(
         .join(SubstrateArticle, SubstrateArticle.id == SubstrateLocationMention.article_id)
         .where(
             SubstrateArticle.project_id == project_id,
-            SubstrateArticle.deleted == False,  # noqa: E712
-            SubstrateLocationMention.deleted == False,  # noqa: E712
+            SubstrateArticle.deleted == false(),
+            SubstrateLocationMention.deleted == false(),
         )
     )
     stmt = _apply_public_article_list_filters(

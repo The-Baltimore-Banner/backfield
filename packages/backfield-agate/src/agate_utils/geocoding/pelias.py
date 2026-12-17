@@ -5,11 +5,11 @@ import logging
 import os
 import re
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any
 
 import httpx
+
 from agate_utils.geocoding.geocoding_types import (
-    Confidence,
     GeocodingResult,
     GeocodingResultData,
     GeometryPoint,
@@ -58,7 +58,7 @@ def pelias_uses_local_server() -> bool:
     return pelias_base_url() != PELIAS_DEFAULT_BASE_URL
 
 
-def pelias_key_or_local_placeholder(api_key: Optional[str]) -> Optional[str]:
+def pelias_key_or_local_placeholder(api_key: str | None) -> str | None:
     """Return the key that Pelias calls should use.
 
     A real key is returned as is. With no key, a non-default ``PELIAS_BASE_URL`` gets the
@@ -101,8 +101,9 @@ async def _pelias_get(
     provider health surfacing. Fleet Redis concurrency is acquired around each
     attempt so waits during Retry-After do not hold a slot.
     """
-    from agate_utils.geocoding.request_gate import acquire_geocode_request_slot_async
     from backfield_observability.external import emit_external_request
+
+    from agate_utils.geocoding.request_gate import acquire_geocode_request_slot_async
 
     params = _without_placeholder_key(params)
     transient = (httpx.ConnectTimeout, httpx.ReadTimeout, httpx.PoolTimeout)
@@ -239,7 +240,7 @@ def _pelias_feature_to_result(
     geocoder_name: str,
     input_str: str,
     feature: dict[str, Any],
-) -> Optional[GeocodingResult]:
+) -> GeocodingResult | None:
     """Map one Pelias GeoJSON feature to a ``GeocodingResult``.
 
     Notes:
@@ -336,7 +337,7 @@ def _pelias_feature_to_result(
     )
 
 
-def _pelias_search_feature_to_result(text: str, feature: dict[str, Any]) -> Optional[GeocodingResult]:
+def _pelias_search_feature_to_result(text: str, feature: dict[str, Any]) -> GeocodingResult | None:
     """Map one Pelias /v1/search GeoJSON feature to a ``GeocodingResult``."""
     return _pelias_feature_to_result(
         geocoder_name="pelias_search",
@@ -347,10 +348,10 @@ def _pelias_search_feature_to_result(text: str, feature: dict[str, Any]) -> Opti
 
 async def geocode_search(
     text: str,
-    api_key: Optional[str] = None,
+    api_key: str | None = None,
     size: int = 5,
     **kwargs
-) -> Optional[GeocodingResult]:
+) -> GeocodingResult | None:
     """
     Geocode a location using Pelias search endpoint.
     
@@ -399,7 +400,7 @@ async def geocode_search(
 
 async def geocode_search_candidates(
     text: str,
-    api_key: Optional[str] = None,
+    api_key: str | None = None,
     size: int = 5,
     **kwargs: Any,
 ) -> list[GeocodingResult]:
@@ -446,16 +447,16 @@ async def geocode_search_candidates(
 
 
 async def geocode_structured(
-    address: Optional[str] = None,
-    locality: Optional[str] = None,
-    county: Optional[str] = None,
-    region: Optional[str] = None,
-    neighbourhood: Optional[str] = None,
-    postalcode: Optional[str] = None,
+    address: str | None = None,
+    locality: str | None = None,
+    county: str | None = None,
+    region: str | None = None,
+    neighbourhood: str | None = None,
+    postalcode: str | None = None,
     country: str = "US",
-    api_key: Optional[str] = None,
+    api_key: str | None = None,
     **kwargs
-) -> Optional[GeocodingResult]:
+) -> GeocodingResult | None:
     """
     Geocode using Pelias structured endpoint with address components.
     
@@ -511,7 +512,7 @@ async def geocode_structured(
         
         features = data.get("features", [])
         if not features:
-            logger.warning(f"No results found for structured query")
+            logger.warning("No results found for structured query")
             return None
         
         # Build input string from components
@@ -540,14 +541,14 @@ async def geocode_structured(
 
 async def geocode_structured_candidates(
     *,
-    address: Optional[str] = None,
-    locality: Optional[str] = None,
-    county: Optional[str] = None,
-    region: Optional[str] = None,
-    neighbourhood: Optional[str] = None,
-    postalcode: Optional[str] = None,
+    address: str | None = None,
+    locality: str | None = None,
+    county: str | None = None,
+    region: str | None = None,
+    neighbourhood: str | None = None,
+    postalcode: str | None = None,
     country: str = "US",
-    api_key: Optional[str] = None,
+    api_key: str | None = None,
     size: int = 5,
     **kwargs: Any,
 ) -> list[GeocodingResult]:
@@ -611,9 +612,9 @@ async def geocode_structured_candidates(
 async def reverse_geocode(
     lat: float,
     lon: float,
-    api_key: Optional[str] = None,
+    api_key: str | None = None,
     **kwargs
-) -> Optional[GeocodingResult]:
+) -> GeocodingResult | None:
     """
     Reverse geocode coordinates using Pelias.
     

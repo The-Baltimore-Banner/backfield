@@ -110,11 +110,26 @@ This serializes nodes within each item; it does not change concurrency across di
 ## Extract nodes fail with truncated JSON
 
 Person, Organization, and Place Extract can fail with `Unterminated string` or similar
-JSON parse errors when a GPT-5.6 model (Terra/Luna especially) spends the completion
-budget on hidden reasoning and returns a half-written object. Backfield forces
-`reasoning_effort=none` and an explicit `max_completion_tokens` for `gpt-5.6*` and
-retries once when the JSON is truncated. If failures persist, add Document Chunker or
-switch the extract node to GPT-5.5.
+JSON parse errors when a GPT-5.6 or GPT-6 model (Terra/Luna especially) spends the
+completion budget on hidden reasoning and returns a half-written object. Backfield
+forces `reasoning_effort=none` and an explicit `max_completion_tokens` for `gpt-5.6*`
+and `gpt-6*`. When a reply is cut off by that budget it retries once with a larger one (four
+times the budget, up to the model's output limit and 65,536 tokens); a reply that ended
+normally but is not valid JSON is retried once with the same budget. If failures persist, add
+Document Chunker or switch the extract node to GPT-5.5. A failed call's error message shows
+`output_chars` and the last 300 characters of the reply: a repeating tail means the model
+looped, which a larger budget will not fix.
+
+If the error says the model provider's content filter stopped the reply (`finish_reason`
+`content_filter`), the provider blocked the output partway through, for example on an article
+about violence. Backfield does not retry it, because the same input gets the same block.
+Re-run the item with a different model on that node, or accept the failure for that article.
+
+Person and Organization Extract no longer copy article sentences into their replies (see
+Document Chunker in [nodes](../development/nodes.md)), which was the usual trigger for
+copyright blocks on wire stories. A flow saved before that change keeps its own copy of the
+node's prompt; the numbered-unit instructions at the end of the prompt override it, but for a
+cleaner prompt, clear the node's saved prompt so it uses the current default.
 
 ## Extract nodes succeed but return no entities
 
@@ -138,6 +153,23 @@ natural place covering the whole world (for example "the Moon"). Saved places no
 geometry and keep the place without a boundary (logged as `Dropping geometry too wide to
 store`), and the natural-place estimate rejects boxes 180 degrees or wider.
 
+## Neighborhoods or regions show a city-level name
+
+If many different neighborhoods or regions in the Stylebook duplicate-locations list are named
+only `Chicago, IL` (city and state), the display-label step shortened them. This is fixed for new
+runs: the label keeps the named area first (`South Chicago, Chicago, IL`). Older shortened rows
+keep their identity; a later run of the same article creates a correctly named row beside the
+shortened one instead of reusing it. Both can link to the same canonical after an editorial merge.
+
+## Different branches of a chain look like duplicates
+
+Several `Starbucks, Chicago, IL` entries in the duplicate-locations list are usually different
+stores. For new runs, the display-label step marks chain venues (one branch of a brand with
+many locations) and, when the article gave a street address with a house number, writes the
+street into the name: `Starbucks, 5807 S. Western Ave., Chicago, IL`. One-of-a-kind places keep
+the plain label. The street is written as the article gave it, so the same store described two
+ways (`S. State St.` and `South State Street`) can still appear twice.
+
 ## Provider or secret errors
 
 - Verify `MASTER_ENCRYPTION_KEY` is the same non-empty value on all APIs and the worker.
@@ -153,11 +185,27 @@ Generate a local Fernet key with:
 python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
 ```
 
+## A Stylebook review will not start or stays queued
+
+- "Choose a model for this review" (`422`): no model was chosen and none could be inferred. Run the
+  review from the Stylebook's Review page and pick a model; later reviews of that Stylebook,
+  including ones started through the cleanup API, reuse it.
+- "No AI models are set up" or "No AI credentials" (`422`): add a generative model and its
+  credentials in Settings → AI models.
+- "A review is already running" (`409`, `review_running`): each Stylebook runs one review at a time.
+  Wait for it or use **Stop review**.
+- The review stays queued: check that the worker is up and consumes the same `CELERY_QUEUE` as the
+  APIs. A review task redelivered after a worker restart resumes at its first unfinished phase.
+- The review shows running but the worker is not working on it: **Stop review** marks it stopped
+  right away, which frees the Stylebook for a new review.
+- Starting a review through the API returns `409` with `confirmation_required`: the estimate is
+  above `BACKFIELD_REVIEW_CONFIRM_MODEL_CALLS` (default 5000). Resend with `confirm: true`.
+
 ## Stylebook bundle routes return 503
 
 Set `STYLEBOOK_BUNDLE_S3_BUCKET` and matching AWS credentials on both Stylebook API and worker. In Compose, place the values in the root `.env`; an explicitly empty Compose environment override masks `env_file`.
 
-For a non-AWS object store, ensure `AWS_S3_ENDPOINT_URL` or `AWS_ENDPOINT_URL` is reachable by the API, worker, and browser when it follows a presigned export URL.
+For a non-AWS object store, ensure `AWS_S3_ENDPOINT_URL` is reachable by the API, worker, and browser when it follows a presigned export URL.
 
 ## Overpass returns 429, 5xx, or HTML
 
@@ -184,6 +232,15 @@ make up-detached
 ```
 
 Compose bind-mounts app and package source while retaining image-built `node_modules` in anonymous volumes. Stale volumes or images can break that alignment.
+
+## PostgreSQL cannot resize a shared memory segment
+
+`could not resize shared memory segment ... No space left on device` (often with
+`CONTEXT: parallel worker`) means PostgreSQL's parallel query workers filled the container's
+`/dev/shm`, not that the disk is full. Docker's default is 64 MB; local Compose gives the
+`postgres` service `shm_size: 1g`. An older container keeps its old size until it is recreated
+with `docker compose -f infra/docker-compose.yml up -d postgres`; the data volume is kept. Check
+the size with `docker exec infra-postgres-1 df -h /dev/shm`.
 
 ## Docker reports no space left
 

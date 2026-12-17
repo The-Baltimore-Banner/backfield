@@ -3,14 +3,12 @@
 from __future__ import annotations
 
 from backfield_db import (
+    BackfieldAiCallRecord,
     BackfieldProject,
     BackfieldWorkspace,
     Stylebook,
     StylebookActivity,
     StylebookBundleJob,
-    StylebookCandidateAiReview,
-    StylebookCleanupAiProposal,
-    StylebookCleanupAiReview,
     StylebookCleanupCheckResult,
     StylebookCleanupCheckRun,
     StylebookCleanupDismissal,
@@ -24,13 +22,15 @@ from backfield_db import (
     StylebookPersonAlias,
     StylebookPersonCanonical,
     StylebookPersonMeta,
+    StylebookReviewRun,
+    StylebookReviewVerdict,
     StylebookSlugRedirect,
     SubstrateLocation,
     SubstrateOrganization,
     SubstratePerson,
 )
 from backfield_db.deadlock import is_postgres_deadlock
-from sqlalchemy import delete, or_, update
+from sqlalchemy import delete, or_, true, update
 from sqlmodel import Session, col, select
 
 from backfield_entities.canonical.link import CANONICAL_LINK_PENDING
@@ -133,7 +133,7 @@ def _org_default_stylebook_id(session: Session, organization_id: int) -> int | N
     row = session.exec(
         select(Stylebook.id).where(
             Stylebook.organization_id == organization_id,
-            Stylebook.is_default == True,  # noqa: E712
+            Stylebook.is_default == true(),
         )
     ).first()
     if row is None:
@@ -315,17 +315,11 @@ def _reset_substrate_links_for_stylebook_delete(
 def _clear_stylebook_fk_dependents(session: Session, *, stylebook_id: int) -> None:
     """Remove child rows whose FKs to ``stylebook`` are not ``ON DELETE CASCADE``.
 
-    Membership and slug redirects cascade in Postgres. Activity, bundle jobs, cleanup
-    workflow tables, and candidate AI reviews do not and must be cleared first.
+    Membership and slug redirects cascade in Postgres. Activity, bundle jobs, and
+    cleanup workflow tables do not and must be cleared first.
     """
     sid = int(stylebook_id)
-    # Child-before-parent: proposals → reviews; results → runs.
-    session.exec(
-        delete(StylebookCleanupAiProposal).where(StylebookCleanupAiProposal.stylebook_id == sid)
-    )
-    session.exec(
-        delete(StylebookCleanupAiReview).where(StylebookCleanupAiReview.stylebook_id == sid)
-    )
+    # Child-before-parent: results → runs.
     session.exec(
         delete(StylebookCleanupCheckResult).where(StylebookCleanupCheckResult.stylebook_id == sid)
     )
@@ -333,10 +327,18 @@ def _clear_stylebook_fk_dependents(session: Session, *, stylebook_id: int) -> No
         delete(StylebookCleanupCheckRun).where(StylebookCleanupCheckRun.stylebook_id == sid)
     )
     session.exec(
-        delete(StylebookCleanupDismissal).where(StylebookCleanupDismissal.stylebook_id == sid)
+        delete(StylebookReviewVerdict).where(StylebookReviewVerdict.stylebook_id == sid)
     )
     session.exec(
-        delete(StylebookCandidateAiReview).where(StylebookCandidateAiReview.stylebook_id == sid)
+        delete(BackfieldAiCallRecord).where(
+            col(BackfieldAiCallRecord.stylebook_review_run_id).in_(
+                select(StylebookReviewRun.id).where(StylebookReviewRun.stylebook_id == sid)
+            )
+        )
+    )
+    session.exec(delete(StylebookReviewRun).where(StylebookReviewRun.stylebook_id == sid))
+    session.exec(
+        delete(StylebookCleanupDismissal).where(StylebookCleanupDismissal.stylebook_id == sid)
     )
     session.exec(delete(StylebookActivity).where(StylebookActivity.stylebook_id == sid))
     session.exec(

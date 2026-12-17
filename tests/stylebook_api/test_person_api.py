@@ -6,14 +6,11 @@ from typing import Any
 
 import pytest
 from backfield_db import (
-    BackfieldAiModelConfig,
-    BackfieldOrganization,
     BackfieldProject,
     BackfieldProjectMembership,
     BackfieldUser,
     BackfieldWorkspace,
     Stylebook,
-    StylebookCandidateAiReview,
     StylebookConnection,
     StylebookLocationCanonical,
     StylebookPersonAlias,
@@ -28,6 +25,7 @@ from backfield_entities.canonical.link import (
     CANONICAL_LINK_LINKED,
     CANONICAL_LINK_PENDING,
 )
+from backfield_entities.entities.person.persist import create_standalone_canonical
 from fastapi.testclient import TestClient
 from sqlalchemy.engine import Engine
 from sqlmodel import Session, select
@@ -803,83 +801,148 @@ def test_import_csv_people_duplicate_labels_create_two(
         assert len(slugs) == 2
 
 
-def test_candidate_ai_review_start(
-    editor_client: TestClient,
+def test_list_canonical_people_hides_inactive_by_default(
+    editor_client: TestClient, stylebook_test_engine: Engine
+) -> None:
+    with Session(stylebook_test_engine) as session:
+        project = session.exec(
+            select(BackfieldProject).where(BackfieldProject.slug == "demo-proj")
+        ).one()
+        workspace = session.get(BackfieldWorkspace, int(project.workspace_id))  # type: ignore[arg-type]
+        stylebook_id = int(workspace.stylebook_id)
+        for label, status in (("Active Person", "active"), ("Inactive Person", "inactive")):
+            session.add(
+                StylebookPersonCanonical(
+                    stylebook_id=stylebook_id,
+                    label=label,
+                    slug=label.lower().replace(" ", "-"),
+                    status=status,
+                )
+            )
+        session.commit()
+
+    default = editor_client.get("/v1/stylebooks/default/canonical-people")
+    inactive = editor_client.get("/v1/stylebooks/default/canonical-people?status=inactive")
+    everything = editor_client.get("/v1/stylebooks/default/canonical-people?status=all")
+
+    assert [row["label"] for row in default.json()["canonicals"]] == ["Active Person"]
+    assert [row["label"] for row in inactive.json()["canonicals"]] == ["Inactive Person"]
+    assert {row["label"] for row in everything.json()["canonicals"]} == {
+        "Active Person",
+        "Inactive Person",
+    }
+
+
+def test_delete_canonical_person_requeues_linked_people_and_closes_connections(
+    admin_client: TestClient, stylebook_test_engine: Engine
+) -> None:
+    with Session(stylebook_test_engine) as session:
+        stylebook = session.exec(select(Stylebook).where(Stylebook.slug == "default")).one()
+        canonical = StylebookPersonCanonical(
+            stylebook_id=int(stylebook.id), label="Jane Doe", slug="jane-doe"
+        )
+        session.add(canonical)
+        session.commit()
+        canonical_id = str(canonical.id)
+        project = session.exec(
+            select(BackfieldProject).where(BackfieldProject.slug == "demo-proj")
+        ).one()
+        person_id = _add_pending_person(
+            session,
+            project_id=int(project.id),
+            name="Jane Doe",
+            normalized_name="jane doe",
+            fingerprint="jane-doe-delete",
+        )
+        person = session.get(SubstratePerson, person_id)
+        person.stylebook_person_canonical_id = canonical_id
+        person.canonical_link_status = CANONICAL_LINK_LINKED
+        session.add(person)
+        session.commit()
+
+    response = admin_client.delete(f"/v1/stylebooks/default/canonical-people/{canonical_id}")
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "message": "deleted",
+        "id": canonical_id,
+        "unlinked_substrate_count": 1,
+    }
+    with Session(stylebook_test_engine) as session:
+        assert session.get(StylebookPersonCanonical, canonical_id) is None
+        released = session.get(SubstratePerson, person_id)
+        assert released.stylebook_person_canonical_id is None
+        assert released.canonical_link_status == CANONICAL_LINK_PENDING
+        assert released.canonical_review_reasons_json[0]["code"] == (
+            "reset_pending_after_canonical_deleted"
+        )
+
+
+def test_candidate_decision_errors_keep_their_http_statuses(
+    client: TestClient, stylebook_test_engine: Engine
+) -> None:
+    with Session(stylebook_test_engine) as s:
+        proj = s.exec(select(BackfieldProject).where(BackfieldProject.slug == "demo-proj")).one()
+        sid = _add_pending_person(
+            s,
+            project_id=int(proj.id),
+            name="Status Probe",
+            normalized_name="status probe",
+            fingerprint="fp-status-probe",
+        )
+    base = f"/v1/people/candidates/{sid}"
+    query = "?project_slug=demo-proj"
+
+    missing_target = client.post(
+        f"{base}/accept{query}",
+        headers=_service_headers(),
+        json={"stylebook_person_canonical_id": "00000000-0000-0000-0000-000000000000"},
+    )
+    no_target = client.post(f"{base}/accept{query}", headers=_service_headers(), json={})
+    created = client.post(
+        f"{base}/accept{query}", headers=_service_headers(), json={"create_new": True}
+    )
+    accepted_twice = client.post(
+        f"{base}/accept{query}", headers=_service_headers(), json={"create_new": True}
+    )
+    deferred_after_link = client.post(f"{base}/defer{query}", headers=_service_headers())
+
+    assert missing_target.status_code == 404
+    assert no_target.status_code == 400
+    assert created.status_code == 200
+    assert accepted_twice.status_code == 409
+    assert deferred_after_link.status_code == 409
+
+
+def test_suggested_canonicals_mark_a_match_through_another_name(
+    client: TestClient,
     stylebook_test_engine: Engine,
 ) -> None:
     with Session(stylebook_test_engine) as s:
-        org = s.exec(select(BackfieldOrganization)).one()
-        s.add(
-            BackfieldAiModelConfig(
-                organization_id=int(org.id),
-                name="Candidate review model",
-                provider="openai",
-                provider_model_id="gpt-5-nano",
-                model_kind="chat",
-                status="active",
-                capabilities_json=["text", "json"],
-                litellm_model="gpt-5-nano",
-            )
-        )
         proj = s.exec(select(BackfieldProject).where(BackfieldProject.slug == "demo-proj")).one()
-        editor = s.exec(
-            select(BackfieldUser).where(BackfieldUser.email == "editor@example.com")
-        ).one()
-        s.add(
-            BackfieldProjectMembership(
-                project_id=int(proj.id),
-                user_id=int(editor.id),  # type: ignore[arg-type]
-                role="editor",
-            )
+        ws = s.get(BackfieldWorkspace, int(proj.workspace_id))  # type: ignore[arg-type]
+        canonical = create_standalone_canonical(
+            s, stylebook_id=int(ws.stylebook_id), label="Eric Jaglicic"
         )
         s.commit()
-
-    models = editor_client.get("/v1/stylebooks/default/candidates/ai-models")
-    assert models.status_code == 200
-    assert len(models.json()["models"]) == 1
-
-    with pytest.MonkeyPatch.context() as mp:
-        sent: list[str] = []
-        mp.setattr(
-            "stylebook_api.routers.stylebook_candidate_ai_review.celery_app.send_task",
-            lambda name, args, queue: sent.append(str(args[0])),
+        canonical_id = str(canonical.id)
+        sid = _add_pending_person(
+            s,
+            project_id=int(proj.id),
+            name="Blaxican",
+            normalized_name="blaxican",
+            fingerprint="fp-blaxican-other-name",
         )
-        start = editor_client.post(
-            "/v1/stylebooks/default/candidates/ai-review",
-            json={
-                "entity_type": "person",
-                "project_slug": "demo-proj",
-                "provider_model_id": "gpt-5-nano",
-                "ai_model_config_id": models.json()["models"][0]["id"],
-            },
-        )
-    assert start.status_code == 200
-    body = start.json()
-    assert body["status"] == "queued"
-    assert body["entity_type"] == "person"
-    assert sent == [body["id"]]
-
-    latest = editor_client.get(
-        "/v1/stylebooks/default/candidates/ai-review/latest"
-        "?entity_type=person&project_slug=demo-proj"
-    )
-    assert latest.status_code == 200
-    assert latest.json()["id"] == body["id"]
-
-    with Session(stylebook_test_engine) as s:
-        review = s.get(StylebookCandidateAiReview, body["id"])
-        assert review is not None
-        review.status = "running"
-        s.add(review)
+        person = s.get(SubstratePerson, sid)
+        person.source_details_json = {"also_known_as": ["Eric Jaglicic"]}  # type: ignore[union-attr]
         s.commit()
 
-    cancel = editor_client.post(
-        f"/v1/stylebooks/default/candidates/ai-review/{body['id']}/cancel",
+    r = client.get(
+        f"/v1/people/candidates/{sid}/suggested-canonicals?project_slug=demo-proj",
+        headers=_service_headers(),
     )
-    assert cancel.status_code == 200
-    assert cancel.json()["status"] == "cancelled"
-
-    cancel_again = editor_client.post(
-        f"/v1/stylebooks/default/candidates/ai-review/{body['id']}/cancel",
-    )
-    assert cancel_again.status_code == 400
+    assert r.status_code == 200
+    suggestions = r.json()["suggestions"]
+    assert [s["canonical_id"] for s in suggestions] == [canonical_id]
+    assert suggestions[0]["matched_other_name"] is True
+    assert suggestions[0]["strong"] is False

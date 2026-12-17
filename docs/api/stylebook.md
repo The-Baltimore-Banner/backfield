@@ -38,6 +38,9 @@ Stylebook-scoped families under `/v1/stylebooks/{stylebook_slug}` provide list/s
 - `/canonical-organizations`
 
 Canonical identifiers are UUID strings. Catalog responses expose immutable slugs for stable links. Project filters narrow mention and evidence counts without changing catalog ownership.
+Canonical location, person, and organization lists return active records by default; use
+`status=inactive` for retained audit rows or `status=all` for both. The location `PATCH` does not
+accept `status`; records are retired through the cleanup API.
 
 Location geometry uses GeoJSON `Point`, `Polygon`, or `MultiPolygon` with longitude-latitude coordinate order. Canonical and saved-place geometry PATCH routes write GeoJSON together with PostGIS `geometry`, `geometry_type`, and H3 (article geo-search requires PostGIS; a write that cannot bind PostGIS is rejected rather than leaving GeoJSON/H3 updated alone). Editors can copy a canonical location’s current geography onto selected linked saved places with `POST /v1/stylebooks/{stylebook_slug}/canonical-locations/{id}/geometry/apply-to-substrates`. That write marks those saved places so later ingest does not replace the editorial shape, and it deletes matching project geocode-cache rows.
 
@@ -74,7 +77,15 @@ recommendation clearing, acceptance into a new or existing canonical, and type f
 project-specific candidate routes remain compatibility contracts during rolling deployments.
 Location clustering is available in addition to the flat location queue.
 
-Stylebook-scoped candidate AI review can evaluate open locations, people, or organizations. Starting a review queues work; status and cancellation routes expose cooperative progress. Recommendations do not mutate canonical links until accepted. Worker LLM calls use the same LiteLLM completion boundary as Agate nodes (including GPT-5/GPT-6 temperature handling), even when no Agate run id is set.
+Each candidate in a Stylebook-scoped inbox carries `recommendation` (the shared shape described
+in [`cleanup.md`](cleanup.md#reviews-and-recommendations)), `changed_since_review`, and
+`review_group`: the open candidates recommended for the same new record, so accepting one creates
+it once and links the rest. Person and organization candidates also carry `other_names`, the
+other names the article gives for them (empty when it gives none). Suggested-canonical responses mark a match `strong` when automatic
+matching would link to it without asking; the create dialog's "link instead" prompt uses that flag.
+Person and organization suggestions also set `matched_other_name` when the match came only through
+another name the article gives, and the link dialog notes it beside that entry.
+Recommendations come from ingest and from Stylebook reviews and change nothing until accepted.
 
 ## Connections and metadata
 
@@ -108,20 +119,44 @@ source `article_id` / `processed_item_id` (those rows are not in the bundle). Im
 upload and finalize are separate operations, and project mappings control
 project-scoped content such as metadata and connections.
 
+### Review
+
+`/v1/stylebooks/{stylebook_slug}/review` runs one review over the whole Stylebook: candidates, then
+questionable records, duplicates, mismatches, and geography.
+
+- `GET models`: the organization's active generative models and `selected_model_config_id`, the
+  model a review uses when none is chosen (the previous review's model, else the organization
+  default, else the only model; null when the editor must choose).
+- `GET estimate?model_config_id=`: the model, questions and AI calls per phase, and estimated cost.
+  `422` when the model is unavailable or no model is chosen and none can be inferred.
+- `POST runs` with `{"confirm": bool, "model_config_id": str | null}`: start a review. Above `BACKFIELD_REVIEW_CONFIRM_MODEL_CALLS`
+  estimated calls it answers `409` with `reason: confirmation_required` and the estimate; one review
+  per Stylebook at a time (`409`, `reason: review_running`).
+- `GET runs/latest` and `POST runs/{run_id}/cancel`: phase progress, AI calls, actual cost, and a
+  cooperative stop.
+- `GET queues?project=`: every queue in run order (the three candidate queues, narrowed by the
+  optional project, then each check) with open, changed, and per-tier counts.
+- `POST recommendations/accept`: accept recommendations by fingerprint. Each accept goes through the
+  same cleanup apply path as the cleanup API, under one cleanup run attributed to the editor. A
+  stale fingerprint is refused; an item changed since the review needs `allow_changed`.
+  `group_candidate_ids` creates one record for a candidate group.
+
+Starting, stopping, and accepting need catalog edit access; the reads need Stylebook access.
+
 ### Cleanup
 
 `/v1/stylebooks/{stylebook_slug}/cleanup` provides:
 
-- available checks and asynchronous check runs;
+- available checks with status, open, changed, and per-tier counts from the latest review. Checks
+  run only inside a review, over the whole Stylebook; `project` narrows linked and mention counts.
+  Result pages include `reviews`, keyed by cluster id or record id;
 - duplicate checks for locations, people, and organizations;
 - missing-geometry and canonical/entity mismatch checks;
 - questionable-person and questionable-organization checks with keep, delete, and bulk actions;
-- merge and empty-canonical deletion actions for all current canonical domains;
-- dismissal recording;
-- optional AI review with proposal listing, acceptance, rejection, status, and cancellation.
-  AI review resolves provider credentials from the selected Agate model config and organization
-  AI settings (not only a bare worker `OPENAI_API_KEY`); missing credentials fail the review with
-  an error message instead of succeeding with zero proposals.
+- merge and empty-canonical deletion actions for all current canonical domains. Merges (including
+  accepted review recommendations) share one apply path, `backfield_entities.cleanup.apply_merge`,
+  that runs the merge, queues the semantic reindex, and writes the activity row;
+- dismissal recording.
 
 Cleanup mutations require catalog edit access and preserve catalog tenancy.
 

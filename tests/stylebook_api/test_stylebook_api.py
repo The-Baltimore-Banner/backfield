@@ -41,7 +41,7 @@ from backfield_entities.canonical.link import (
 from backfield_entities.entities.location.geometry_apply import GEOMETRY_EDITORIAL_OVERRIDE_KEY
 from backfield_entities.entities.location.persist import materialize_new_canonical_and_link
 from fastapi.testclient import TestClient
-from sqlalchemy import event
+from sqlalchemy import event, false
 from sqlalchemy.engine import Engine
 from sqlmodel import Session, SQLModel, create_engine, select
 from stylebook_api.deps import get_auth as get_auth_dep
@@ -250,6 +250,31 @@ def editor_client(
                 select(BackfieldUser).where(BackfieldUser.email == "editor@example.com")
             ).one()
             return _session_auth_for_user(u, org_id=1, org_role="member")
+
+    app.dependency_overrides[get_auth_dep] = _get_auth_override
+    try:
+        yield client
+    finally:
+        app.dependency_overrides.pop(get_auth_dep, None)
+
+
+@pytest.fixture
+def admin_client(
+    _stylebook_test_stack: tuple[TestClient, Engine],
+) -> Generator[TestClient, None, None]:
+    """Client authenticated as an organization admin in org 1."""
+    client, engine = _stylebook_test_stack
+    with Session(engine) as s:
+        user = BackfieldUser(email="org-admin@example.com", password_hash="x")
+        s.add(user)
+        s.commit()
+        user_id = int(user.id)  # type: ignore[arg-type]
+
+    def _get_auth_override() -> dict[str, Any]:
+        with Session(engine) as s:
+            u = s.get(BackfieldUser, user_id)
+            assert u is not None
+            return _session_auth_for_user(u, org_id=1, org_role="org_admin")
 
     app.dependency_overrides[get_auth_dep] = _get_auth_override
     try:
@@ -1298,6 +1323,93 @@ def test_patch_canonical_location_updates_location_type_and_formatted_address(
     cleared = r4.json()
     assert cleared.get("location_type") is None
     assert cleared.get("formatted_address") is None
+
+
+def test_patch_canonical_location_rejects_status(editor_client: TestClient) -> None:
+    created = editor_client.post(
+        "/v1/stylebooks/default/canonical-locations", json={"label": "Status Probe"}
+    )
+    cid = str(created.json()["id"])
+
+    response = editor_client.patch(
+        f"/v1/stylebooks/default/canonical-locations/{cid}", json={"status": "inactive"}
+    )
+
+    assert response.status_code == 422
+
+
+def test_list_canonical_locations_hides_inactive_by_default(
+    editor_client: TestClient, stylebook_test_engine: Engine
+) -> None:
+    with Session(stylebook_test_engine) as session:
+        project = session.exec(
+            select(BackfieldProject).where(BackfieldProject.slug == "demo-proj")
+        ).one()
+        workspace = session.get(BackfieldWorkspace, int(project.workspace_id))  # type: ignore[arg-type]
+        stylebook_id = int(workspace.stylebook_id)
+        for label, status in (("Live Place", "active"), ("Retired Place", "inactive")):
+            session.add(
+                StylebookLocationCanonical(
+                    stylebook_id=stylebook_id,
+                    label=label,
+                    slug=label.lower().replace(" ", "-"),
+                    location_type="place",
+                    status=status,
+                )
+            )
+        session.commit()
+
+    default = editor_client.get("/v1/stylebooks/default/canonical-locations")
+    inactive = editor_client.get("/v1/stylebooks/default/canonical-locations?status=inactive")
+    everything = editor_client.get("/v1/stylebooks/default/canonical-locations?status=all")
+
+    assert [row["label"] for row in default.json()["canonicals"]] == ["Live Place"]
+    assert [row["label"] for row in inactive.json()["canonicals"]] == ["Retired Place"]
+    assert {row["label"] for row in everything.json()["canonicals"]} == {
+        "Live Place",
+        "Retired Place",
+    }
+
+
+@pytest.mark.parametrize(
+    ("entity_path", "alias_model_name", "old_label", "new_label"),
+    [
+        ("canonical-locations", "StylebookLocationAlias", "Spingfield", "Springfield"),
+        ("canonical-people", "StylebookPersonAlias", "Jane Dow", "Jane Doe"),
+        ("canonical-organizations", "StylebookOrganizationAlias", "Acme Co", "Acme Corporation"),
+    ],
+)
+def test_renaming_a_canonical_keeps_the_old_name_as_a_trusted_alias(
+    editor_client: TestClient,
+    stylebook_test_engine: Engine,
+    entity_path: str,
+    alias_model_name: str,
+    old_label: str,
+    new_label: str,
+) -> None:
+    import backfield_db
+
+    alias_model = getattr(backfield_db, alias_model_name)
+    created = editor_client.post(f"/v1/stylebooks/default/{entity_path}", json={"label": old_label})
+    assert created.status_code == 200
+    cid = str(created.json()["id"])
+
+    renamed = editor_client.patch(
+        f"/v1/stylebooks/default/{entity_path}/{cid}", json={"label": new_label}
+    )
+    blank = editor_client.patch(f"/v1/stylebooks/default/{entity_path}/{cid}", json={"label": " "})
+
+    assert renamed.status_code == 200
+    assert renamed.json()["label"] == new_label
+    assert blank.status_code == 400
+    with Session(stylebook_test_engine) as s:
+        old_name_rows = [
+            row
+            for row in s.exec(select(alias_model)).all()
+            if row.alias_text.lower() == old_label.lower() and not row.suppressed
+        ]
+    assert old_name_rows
+    assert {row.provenance for row in old_name_rows} == {"stylebook_ui_manual"}
 
 
 def test_stats_locations_initial_zeros(client: TestClient) -> None:
@@ -3264,7 +3376,7 @@ def test_delete_location_article_scoped_keeps_link_when_other_stories_mention(
         active = s.exec(
             select(SubstrateLocationMention).where(
                 SubstrateLocationMention.location_id == sid,
-                SubstrateLocationMention.deleted == False,  # noqa: E712
+                SubstrateLocationMention.deleted == false(),
             )
         ).all()
         assert len(active) == 1

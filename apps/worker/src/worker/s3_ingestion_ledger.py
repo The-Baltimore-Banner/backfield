@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -14,15 +13,21 @@ from agate_runtime.s3_batch import (
     listing_metadata_matches_succeeded,
     logical_item_id,
 )
+from agate_runtime.s3_ledger_lookup import (
+    LEDGER_STATUS_PROCESSING as LEDGER_STATUS_PROCESSING,
+)
+from agate_runtime.s3_ledger_lookup import (
+    LEDGER_STATUS_SUCCEEDED,
+    find_row_for_fingerprint,
+    has_live_processing_lease,
+)
 from backfield_db import AgateS3IngestionLedger
 from backfield_entities.ingest.article_external_identity import (
     S3_INGESTION_EXTERNAL_SOURCE as S3_INGESTION_EXTERNAL_SOURCE,
 )
 from sqlalchemy.exc import IntegrityError
-from sqlmodel import Session, col, select, update
+from sqlmodel import Session, select, update
 
-LEDGER_STATUS_PROCESSING = "processing"
-LEDGER_STATUS_SUCCEEDED = "succeeded"
 LEDGER_STATUS_FAILED = "failed"
 LEDGER_STATUS_NEEDS_ATTENTION = "needs_attention"
 
@@ -96,59 +101,6 @@ def find_succeeded_matching_metadata(
     return None
 
 
-def unchanged_object_keys(
-    session: Session,
-    *,
-    project_id: int,
-    source_id: str,
-    bucket: str,
-    listings: Sequence[S3ObjectListing],
-) -> set[str]:
-    """Keys whose current revision already succeeded (same check as one-by-one, in one query)."""
-    listings_by_logical_id = {
-        logical_item_id(bucket=bucket, key=listing.key): listing for listing in listings
-    }
-    if not listings_by_logical_id:
-        return set()
-    rows = session.exec(
-        select(AgateS3IngestionLedger).where(
-            AgateS3IngestionLedger.project_id == project_id,
-            AgateS3IngestionLedger.source_id == source_id,
-            col(AgateS3IngestionLedger.logical_item_id).in_(list(listings_by_logical_id)),
-            AgateS3IngestionLedger.status == LEDGER_STATUS_SUCCEEDED,
-        )
-    ).all()
-    unchanged: set[str] = set()
-    for row in rows:
-        listing = listings_by_logical_id.get(row.logical_item_id)
-        if listing is not None and listing_metadata_matches_succeeded(
-            listing=listing,
-            stored_etag=row.etag,
-            stored_size_bytes=row.size_bytes,
-            stored_last_modified=row.last_modified,
-        ):
-            unchanged.add(listing.key)
-    return unchanged
-
-
-def find_row_for_fingerprint(
-    session: Session,
-    *,
-    project_id: int,
-    source_id: str,
-    item_id: str,
-    content_fingerprint: str,
-) -> AgateS3IngestionLedger | None:
-    return session.exec(
-        select(AgateS3IngestionLedger).where(
-            AgateS3IngestionLedger.project_id == project_id,
-            AgateS3IngestionLedger.source_id == source_id,
-            AgateS3IngestionLedger.logical_item_id == item_id,
-            AgateS3IngestionLedger.content_fingerprint == content_fingerprint,
-        )
-    ).first()
-
-
 def claim_ledger_revision(
     session: Session,
     *,
@@ -212,10 +164,7 @@ def claim_ledger_revision(
     if existing.status == LEDGER_STATUS_NEEDS_ATTENTION and not reclaim_succeeded:
         return None
 
-    lease = existing.lease_expires_at
-    if lease is not None and lease.tzinfo is None:
-        lease = lease.replace(tzinfo=UTC)
-    if existing.status == LEDGER_STATUS_PROCESSING and lease is not None and lease > claimed_at:
+    if has_live_processing_lease(existing, now=claimed_at):
         return None
 
     reclaimable_statuses = (

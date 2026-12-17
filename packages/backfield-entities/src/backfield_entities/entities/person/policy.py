@@ -5,15 +5,19 @@ from __future__ import annotations
 from typing import Any
 
 from backfield_db import StylebookPersonCanonical, SubstratePerson
-from sqlmodel import Session, select
+from sqlmodel import Session, col, select
 
 from backfield_entities.canonical.plan_types import (
     CanonicalPersistDecision,
     CanonicalPersistPlan,
+    other_name_defer_plan,
 )
 from backfield_entities.entities.person.recall import (
     PERSON_RECALL_DEFAULT_LIMIT,
     canonical_ids_from_person_name_keys,
+    person_canonical_ids_for_other_names,
+    person_match_shortlist,
+    person_other_names,
     retrieve_person_canonical_candidates,
 )
 from backfield_entities.entities.person.review import (
@@ -86,25 +90,6 @@ def person_strong_identity_matches_canonical(
     )
 
 
-def person_title_affiliation_match(
-    person: SubstratePerson,
-    canon: StylebookPersonCanonical,
-) -> bool:
-    return normalize_person_text(canon.title) == normalize_person_text(
-        person.title
-    ) and normalize_person_text(canon.affiliation) == normalize_person_text(person.affiliation)
-
-
-def person_identity_matches_canonical(
-    person: SubstratePerson,
-    canon: StylebookPersonCanonical,
-) -> bool:
-    """Full identity including title (used where stricter matching is required)."""
-    if not person_name_matches_canonical(person, canon):
-        return False
-    return person_title_affiliation_match(person, canon)
-
-
 def find_existing_person_canonical_id_by_strong_identity(
     session: Session,
     *,
@@ -158,29 +143,29 @@ def _strong_identity_canonical_ids(
                 seen.add(cid)
                 matches.append(cid)
 
-    # Same rule as ``person_strong_identity_matches_canonical`` (name + affiliation), but the
-    # name check is cheap to skip first and only label/affiliation columns are loaded.
+    # Same rule as ``person_strong_identity_matches_canonical`` (name + affiliation), with
+    # name candidates drawn from the shared matcher instead of scanning every canonical.
     person_name = str(person.normalized_name or person.name or "")
     if not person_match_key(person_name):
         return matches
-    person_affiliation = normalize_person_text(person.affiliation)
-    label_stmt = select(
-        StylebookPersonCanonical.id,
-        StylebookPersonCanonical.label,
-        StylebookPersonCanonical.affiliation,
-    ).where(
-        StylebookPersonCanonical.stylebook_id == stylebook_id,
-        StylebookPersonCanonical.status == "active",
+    shortlist = person_match_shortlist(
+        session,
+        stylebook_id=stylebook_id,
+        person=person,
+        limit=PERSON_RECALL_DEFAULT_LIMIT,
     )
-    for canon_id, label, affiliation in session.exec(label_stmt).all():
-        if canon_id is None:
+    strong_ids = [entry.canonical_id for entry in shortlist.entries if entry.strong]
+    if not strong_ids:
+        return matches
+    rows = session.exec(
+        select(StylebookPersonCanonical).where(col(StylebookPersonCanonical.id).in_(strong_ids))
+    ).all()
+    by_id = {str(row.id): row for row in rows if row.id is not None}
+    for cid in strong_ids:
+        canon = by_id.get(cid)
+        if canon is None or cid in seen:
             continue
-        if normalize_person_text(affiliation) != person_affiliation:
-            continue
-        if not person_names_match(person_name, str(label)):
-            continue
-        cid = str(canon_id)
-        if cid not in seen:
+        if person_strong_identity_matches_canonical(person, canon):
             seen.add(cid)
             matches.append(cid)
     return matches
@@ -200,30 +185,6 @@ def rank_person_canonical_recall_matches(
         person=person,
         limit=limit,
     )
-
-
-def _pick_link_canonical_id(
-    session: Session,
-    *,
-    stylebook_id: int,
-    person: SubstratePerson,
-    candidate_ids: list[str] | None = None,
-) -> str | None:
-    """Best ranked canonical id for a link suggestion, optionally limited to candidates."""
-    allowed = set(candidate_ids) if candidate_ids else None
-    ranked = rank_person_canonical_recall_matches(
-        session,
-        stylebook_id=stylebook_id,
-        person=person,
-        limit=PERSON_RECALL_DEFAULT_LIMIT,
-    )
-    for cid, _label in ranked:
-        if allowed is not None and cid not in allowed:
-            continue
-        return cid
-    if allowed and candidate_ids:
-        return candidate_ids[0]
-    return None
 
 
 def _defer_review_reason_for_person(
@@ -368,6 +329,27 @@ def person_may_materialize_canonical_after_recall(person: SubstratePerson) -> bo
     return True
 
 
+def _person_review_reasons(person: SubstratePerson) -> tuple[dict[str, Any], ...]:
+    _handling, code, message = review_context_from_source_details(person_source_details(person))
+    if not code:
+        return ()
+    return (review_reason_dict(code=code, message=message or default_review_message(code)),)
+
+
+def _other_name_suggestion(
+    person: SubstratePerson,
+    canonical_ids: list[str],
+    *,
+    leading_reasons: tuple[dict[str, Any], ...],
+) -> CanonicalPersistPlan:
+    return other_name_defer_plan(
+        other_names=person_other_names(person),
+        canonical_ids=canonical_ids,
+        kind="person",
+        leading_reasons=leading_reasons,
+    )
+
+
 def decide_person_canonical_persist_plan(
     session: Session,
     *,
@@ -385,6 +367,18 @@ def decide_person_canonical_persist_plan(
     _ = auto_apply_canonicalization
     review_plan = _defer_plan_for_review_only_cases(person)
     if review_plan is not None:
+        handling, _code, _message = review_context_from_source_details(
+            person_source_details(person)
+        )
+        if handling == REVIEW_HANDLING_AUTO_DEFER:
+            return review_plan
+        other_ids = person_canonical_ids_for_other_names(
+            session, stylebook_id=stylebook_id, person=person
+        )
+        if other_ids:
+            return _other_name_suggestion(
+                person, other_ids, leading_reasons=review_plan.resolution_reasons
+            )
         return review_plan
     non_person_plan = _defer_plan_for_non_person_entity(person)
     if non_person_plan is not None:
@@ -421,12 +415,19 @@ def decide_person_canonical_persist_plan(
         recall = [(cid, "") for cid in strong_matches]
         return _ambiguous_person_defer_plan(recall=recall, best_canonical_id=strong_matches[0])
 
-    recall = retrieve_person_canonical_candidates(
+    shortlist = person_match_shortlist(
         session,
         stylebook_id=stylebook_id,
         person=person,
         limit=PERSON_RECALL_DEFAULT_LIMIT,
     )
+    recall = shortlist.as_pairs()
+    if all(entry.channels == ["article_alias"] for entry in shortlist.entries) and recall:
+        return _other_name_suggestion(
+            person,
+            [cid for cid, _label in recall],
+            leading_reasons=_person_review_reasons(person),
+        )
     if not recall:
         if person_review_blocks_auto_materialize(
             reason_code=review_code,

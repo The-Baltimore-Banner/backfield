@@ -183,7 +183,9 @@ def _geocode_city_level_fallback_qa(
                 return True
         if geo.startswith("geocodio"):
             acc = str(conf.get("accuracy_type") or "").strip().lower()
-            if acc in _GEOCODIO_COARSE_ACCURACY_TYPES and not _label_contains_token(label_cf, token):
+            if acc in _GEOCODIO_COARSE_ACCURACY_TYPES and not _label_contains_token(
+                label_cf, token
+            ):
                 return True
         return False
 
@@ -507,10 +509,11 @@ def _attach_router_audit(entry: dict, state: AgentState) -> None:
 
 ########## CONSOLIDATE NODE ##########
 
+
 async def consolidate_node(state: AgentState) -> AgentState:
     """
     Consolidate geocoded results into organized structure with areas and points.
-    
+
     For non-addressable places (where geocoding was skipped), creates a special
     entry without geocode data.
     """
@@ -553,7 +556,11 @@ async def consolidate_node(state: AgentState) -> AgentState:
                 if country_kind is not None:
                     result_payload["geometry_kind"] = country_kind
                 conf = getattr(geocoding_result.result, "confidence", None) or {}
-                if isinstance(conf, dict) and conf.get("canonical_id") and "canonical_id" not in country_entry:
+                if (
+                    isinstance(conf, dict)
+                    and conf.get("canonical_id")
+                    and "canonical_id" not in country_entry
+                ):
                     country_entry["canonical_id"] = str(conf["canonical_id"]).strip()
                 country_entry["geocode"] = {
                     "geocode_type": geocoding_result.geocoder,
@@ -581,7 +588,7 @@ async def consolidate_node(state: AgentState) -> AgentState:
             }
         }
         return state
-    
+
     # Handle non-addressable places (None geocoding result)
     if not geocoding_result:
         _adv_info(
@@ -589,13 +596,13 @@ async def consolidate_node(state: AgentState) -> AgentState:
             "No geocoding result for %s - creating non-geocoded entry",
             location_text,
         )
-        
+
         # Get the failure reason from state
         failure_reason = state.get(
             "geocoding_failure_reason",
             f"Geocoding produced no result for {location_type or 'location'}",
         )
-        
+
         # Create a non-geocoded entry
         non_geocoded_entry = {
             "id": f"non-geocoded:{location_text.lower().replace(' ', '-')}",
@@ -603,12 +610,12 @@ async def consolidate_node(state: AgentState) -> AgentState:
             "location": location_text,
             "type": location_type,
             "geocoded": False,
-            "reason": failure_reason
+            "reason": failure_reason,
         }
         if location_type == "country" and failure_reason == "country_identity_unresolved":
             non_geocoded_entry["reason_code"] = "country_identity_unresolved"
             non_geocoded_entry["geocode_disposition"] = "needs_country_identity_review"
-        
+
         # Preserve all extra fields (including 'mural' and any other custom fields)
         for key, value in extra_fields.items():
             non_geocoded_entry[key] = value
@@ -623,14 +630,14 @@ async def consolidate_node(state: AgentState) -> AgentState:
                     "cities": [],
                     "neighborhoods": [],
                     "regions": [],
-                    "other": []
+                    "other": [],
                 },
                 "points": [],
-                "needs_review": [non_geocoded_entry]
+                "needs_review": [non_geocoded_entry],
             }
         }
         return state
-    
+
     # Create the consolidated structure
     consolidated = {
         "places": {
@@ -640,13 +647,13 @@ async def consolidate_node(state: AgentState) -> AgentState:
                 "cities": [],
                 "neighborhoods": [],
                 "regions": [],
-                "other": []
+                "other": [],
             },
             "points": [],
-            "needs_review": []
+            "needs_review": [],
         }
     }
-    
+
     # Create the location entry
     # Generate ID based on location type
     if location_type == "street_road":
@@ -656,7 +663,7 @@ async def consolidate_node(state: AgentState) -> AgentState:
     else:
         # For other types, use the geocoding result ID
         entry_id = geocoding_result.result.id
-    
+
     # Debug logging for geometry
     geometry_type = geocoding_result.result.geometry.type
     geometry_coords = geocoding_result.result.geometry.coordinates
@@ -671,9 +678,11 @@ async def consolidate_node(state: AgentState) -> AgentState:
     # Preserve canonical identity from a Stylebook match for downstream linking.
     confidence = getattr(geocoding_result.result, "confidence", None) or {}
     canonical_id = confidence.get("canonical_id")
-    if canonical_id is None and geocoding_result.result.id and str(
-        geocoding_result.result.id
-    ).startswith("stylebook:"):
+    if (
+        canonical_id is None
+        and geocoding_result.result.id
+        and str(geocoding_result.result.id).startswith("stylebook:")
+    ):
         tail = str(geocoding_result.result.id).removeprefix("stylebook:").strip()
         canonical_id = tail or None
 
@@ -701,10 +710,7 @@ async def consolidate_node(state: AgentState) -> AgentState:
     result_base = {
         "id": geocoding_result.result.id,
         "formatted_address": formatted_line,
-        "geometry": {
-            "type": geometry_type,
-            "coordinates": geometry_coords
-        },
+        "geometry": {"type": geometry_type, "coordinates": geometry_coords},
     }
     geocode_layer = str(confidence.get("pelias_layer") or "").strip().lower()
     if geocode_layer:
@@ -728,9 +734,9 @@ async def consolidate_node(state: AgentState) -> AgentState:
         "geocode": {
             "geocode_type": geocoding_result.geocoder,
             "result": dict(result_base),
-        }
+        },
     }
-    
+
     # Preserve all extra fields (including 'mural' and any other custom fields)
     for key, value in extra_fields.items():
         if key not in ["description"]:  # Description is already handled above
@@ -820,10 +826,8 @@ async def consolidate_node(state: AgentState) -> AgentState:
             qa_entry = _point_entry_without_geometry(
                 {
                     **location_entry,
-                    "geocode_admin_level_mismatch": qa_code
-                    == "geocode_admin_level_mismatch",
-                    "geocode_subnational_mismatch": qa_code
-                    == "geocode_subnational_mismatch",
+                    "geocode_admin_level_mismatch": qa_code == "geocode_admin_level_mismatch",
+                    "geocode_subnational_mismatch": qa_code == "geocode_subnational_mismatch",
                     "geocode_qa_code": qa_code,
                 }
             )
@@ -868,11 +872,11 @@ async def consolidate_node(state: AgentState) -> AgentState:
         coordinates = geocoding_result.result.geometry.coordinates
         try:
             # H3 expects (lat, lon) but GeoJSON uses [lon, lat]
-            h3_id = 'h3:' + h3_cell(lat=coordinates[1], lon=coordinates[0], res=12)
+            h3_id = "h3:" + h3_cell(lat=coordinates[1], lon=coordinates[0], res=12)
         except Exception as e:
             logger.warning(f"Failed to generate H3 ID for point: {e}, using geocoder ID instead")
             h3_id = geocoding_result.result.id
-        
+
         point_entry = {
             "id": h3_id,
             "original_text": original_text,
@@ -882,9 +886,9 @@ async def consolidate_node(state: AgentState) -> AgentState:
             "geocode": {
                 "geocode_type": geocoding_result.geocoder,
                 "result": dict(result_base),
-            }
+            },
         }
-        
+
         # Preserve all extra fields (including 'mural' and any other custom fields)
         for key, value in extra_fields.items():
             if key not in ["description"]:  # Description is already handled above
@@ -899,23 +903,25 @@ async def consolidate_node(state: AgentState) -> AgentState:
 
         components_qa = state.get("location_components") or {}
         comps_dict = components_qa if isinstance(components_qa, dict) else {}
-        region_mismatch = (
-            location_type in ("address", "place", "point")
-            and _geocode_region_mismatch_qa(
-                comps_dict,
-                formatted_line,
-                geocoding_result,
-            )
+        region_mismatch = location_type in (
+            "address",
+            "place",
+            "point",
+        ) and _geocode_region_mismatch_qa(
+            comps_dict,
+            formatted_line,
+            geocoding_result,
         )
-        city_fallback = (
-            location_type in ("address", "place", "point")
-            and _geocode_city_level_fallback_qa(
-                location_type,
-                formatted_line,
-                comps_dict,
-                geocoding_result,
-                location_text=location_text,
-            )
+        city_fallback = location_type in (
+            "address",
+            "place",
+            "point",
+        ) and _geocode_city_level_fallback_qa(
+            location_type,
+            formatted_line,
+            comps_dict,
+            geocoding_result,
+            location_text=location_text,
         )
         llm_intersection_estimate = (
             location_type in ("intersection_road", "intersection_highway")
@@ -955,6 +961,6 @@ async def consolidate_node(state: AgentState) -> AgentState:
             consolidated["places"]["points"].append(point_entry)
     else:
         consolidated["places"]["areas"]["other"].append(location_entry)
-    
+
     state["final_output"] = consolidated
     return state
