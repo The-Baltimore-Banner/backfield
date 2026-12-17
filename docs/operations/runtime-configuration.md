@@ -161,7 +161,8 @@ To start the stack with the override:
    `docker compose -f infra/docker-compose.yml -f infra/docker-compose.aws.yml --env-file .env up -d --build`.
 
 Always pass `--env-file .env`. Without it, Compose reads `.env` from `infra/` (the project
-directory), not from the repo root, and the override leaves the variables unset in the containers.
+directory), not from the repo root. The override then passes only the values set in your shell, and
+leaves the values that are only in the root `.env` unset in the containers.
 `backfield up` and `make up` accept only one Compose file, so use the `docker compose` command above.
 The project name stays `infra`, so `backfield down`, `backfield logs`, and `make down` still work on
 the stack.
