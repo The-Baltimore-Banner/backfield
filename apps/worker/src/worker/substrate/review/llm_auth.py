@@ -11,11 +11,15 @@ from backfield_ai.credentials import (
     organization_llm_api_keys,
 )
 from backfield_ai.embeddings import EmbeddingConfigurationError
+from backfield_ai.litellm_model import uses_ambient_aws_credentials
 from backfield_ai.model_resolve import (
     resolve_organization_generative_default,
 )
 from backfield_db import BackfieldAiModelConfig
 from sqlmodel import Session
+
+# Overlay entry for a saved Bedrock API key; the name LiteLLM reads from the environment.
+BEDROCK_API_KEY_OVERLAY = "AWS_BEARER_TOKEN_BEDROCK"
 
 
 def overlay_catalog_auth(
@@ -79,9 +83,13 @@ def resolve_review_llm_context(
         raise ReviewSetupError(
             "The selected AI model is not set up completely. Choose another model in AI settings."
         )
-    _lm, catalog_key, api_base = resolve_llm_auth_for_organization_model_config(
+    litellm_model, catalog_key, api_base = resolve_llm_auth_for_organization_model_config(
         session, organization_id=organization_id, model_config_id=str(cfg.id)
     )
+    if uses_ambient_aws_credentials(litellm_model):
+        return _bedrock_review_context(
+            litellm_model, model_config_id=str(cfg.id), saved_key=catalog_key
+        )
     overlay = overlay_catalog_auth(
         organization_llm_api_keys(session, organization_id),
         provider=str(cfg.provider),
@@ -94,6 +102,20 @@ def resolve_review_llm_context(
             "Add AI credentials in organization settings before running this review."
         )
     return ReviewLlmContext(model=model, model_config_id=str(cfg.id), api_key_overlay=overlay)
+
+
+def _bedrock_review_context(
+    litellm_model: str, *, model_config_id: str, saved_key: str | None
+) -> ReviewLlmContext:
+    """A Bedrock model runs on its ``bedrock/`` route with its own saved key or none.
+
+    With no saved key, LiteLLM uses the AWS credential chain. Organization keys for other
+    providers are left out, so a Bedrock review can never send one of them.
+    """
+    overlay = {BEDROCK_API_KEY_OVERLAY: saved_key} if saved_key else {}
+    return ReviewLlmContext(
+        model=litellm_model, model_config_id=model_config_id, api_key_overlay=overlay
+    )
 
 
 def call_llm_kwargs_from_overlay(overlay: dict[str, str]) -> dict[str, str]:
@@ -111,6 +133,8 @@ def call_llm_kwargs_from_overlay(overlay: dict[str, str]) -> dict[str, str]:
         kwargs["azure_api_key"] = overlay["AZURE_API_KEY"]
     if overlay.get("AZURE_API_BASE"):
         kwargs["azure_api_base"] = overlay["AZURE_API_BASE"]
+    if overlay.get(BEDROCK_API_KEY_OVERLAY):
+        kwargs["bedrock_api_key"] = overlay[BEDROCK_API_KEY_OVERLAY]
     return kwargs
 
 

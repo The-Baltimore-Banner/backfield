@@ -14,7 +14,7 @@ from backfield_ai.constants import AI_MODEL_KIND_GENERATIVE
 from backfield_ai.cost_estimate import litellm_estimated_cost_from_tokens
 from backfield_ai.credentials import organization_llm_api_keys
 from backfield_ai.embeddings import EmbeddingConfigurationError
-from backfield_ai.litellm_model import effective_litellm_model_row
+from backfield_ai.litellm_model import effective_litellm_model_row, uses_ambient_aws_credentials
 from backfield_ai.model_resolve import resolve_organization_generative_default
 
 
@@ -125,12 +125,17 @@ def resolve_review_model(
         previous_model_config_id=previous_model_config_id,
     )
     try:
-        _lm, catalog_key, _api_base = resolve_llm_auth_for_organization_model_config(
+        litellm_model, catalog_key, _api_base = resolve_llm_auth_for_organization_model_config(
             session, organization_id=organization_id, model_config_id=str(cfg.id)
         )
     except ValueError as exc:
         raise ReviewModelUnavailableError(str(exc)) from exc
-    if not catalog_key and not organization_llm_api_keys(session, organization_id):
+    # A Bedrock model may run with no key: it then uses the AWS credential chain.
+    if (
+        not catalog_key
+        and not uses_ambient_aws_credentials(litellm_model)
+        and not organization_llm_api_keys(session, organization_id)
+    ):
         raise ReviewModelUnavailableError(
             "No AI credentials are set up for this organization. "
             "Add them in organization settings before running a review."
