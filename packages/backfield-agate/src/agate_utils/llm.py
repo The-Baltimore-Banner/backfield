@@ -42,6 +42,7 @@ def call_llm(
     model_config_id: str | None = None,
     allow_max_tokens_bump: bool = True,
     reasoning_effort: str | None = None,
+    bedrock_api_key: str | None = None,
 ) -> str:
     """Call an LLM through LiteLLM with exponential-backoff retries.
 
@@ -67,6 +68,8 @@ def call_llm(
         model_config_id: Backfield AI catalog row id, resolved for Agate runs and recorded.
         allow_max_tokens_bump: Retry once with a larger budget when output is cut off.
         reasoning_effort: Optional ``reasoning_effort`` override.
+        bedrock_api_key: Bedrock API key for a ``bedrock/`` model. With none, LiteLLM uses
+            the AWS credential chain. Other models ignore it.
 
     Raises:
         ValueError: If the prompt is empty or no API key is available for the model.
@@ -105,4 +108,5 @@ def call_llm(
         model_config_id=model_config_id,
         allow_max_tokens_bump=allow_max_tokens_bump,
         reasoning_effort=reasoning_effort,
+        bedrock_api_key=bedrock_api_key,
     )

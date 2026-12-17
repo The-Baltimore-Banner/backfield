@@ -115,8 +115,8 @@ Amazon Bedrock (optional):
   with `AWS_REGION_NAME` or `AWS_REGION`. The worker and Core API processes must be able to find
   these credentials themselves; the Compose file does not pass them into containers.
 - A saved credential on a Bedrock model is sent as a Bedrock API key.
-- Bedrock models work in flow runs and in the Settings connection test. Stylebook reviews do not
-  support them yet.
+- Bedrock models work in flow runs, in Stylebook reviews, and in the Settings connection test. A
+  Stylebook review with a Bedrock model needs no organization provider key.
 - No other provider is affected. A Bedrock route never uses another provider's key.
 
 ### Stylebook bundles (when used)
