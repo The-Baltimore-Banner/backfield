@@ -1,4 +1,4 @@
-# Boundary containment: why there is no distance tolerance
+# Boundary containment: shares of area, not a distance tolerance
 
 Containment search asks whether a location lies inside a stored boundary, such as a city or a county. This note records a measurement of how two independently drawn boundary maps disagree, and the design decision that follows from it.
 
@@ -7,9 +7,13 @@ Containment search asks whether a location lies inside a stored boundary, such a
 Containment uses no distance tolerance. The boundary store and the polygon containment search are not built yet. This section states the design they follow.
 
 - A point, or a shape with no boundary link, is tested exactly against the stored polygon (`ST_CoveredBy` with no buffer).
-- A boundary is linked to its parent once, at load time. The parent is the unit that holds the largest share of the boundary's area. The boundary row stores how the parent was chosen and that share.
-- A location linked to a stored boundary matches that boundary and each ancestor in its stored parent chain.
-- The loader prints every link whose share is below 100%, worst first, so that a person reviews the cases that the rule decided.
+- At load time, the loader records every pair of boundaries that share area, with the share of each boundary's area inside the other. The store does not assume that one unit type nests inside another. A city can span counties, a county can lie inside a city (the five counties of New York City), and a city can equal its county (Baltimore).
+- Containment comes from those shares:
+  - Same source and same vintage: A is inside B when at least 99.99% of A's area is inside B. A share at or below 0.01% is no overlap. Anything between is a real split.
+  - Different sources, such as a city's neighborhood map against a TIGER city: the loader proposes "inside" for the largest share, and a person confirms it on a review list.
+  - Containment is transitive, so a person reviews only the direct pair from different sources.
+- The parent of a boundary is the smallest boundary that contains it and is not equivalent to it. A city that spans two counties has its state as its parent.
+- A search by a stored boundary returns contained matches. It also returns, separately, locations linked to a boundary that only partly overlaps the search boundary, marked as partial with the share inside.
 
 ## Why not a buffer
 
@@ -33,9 +37,19 @@ A buffer has three problems:
 2. It also moves the line for every point. With a 40 m buffer, an address 35 m outside a city matches a search for that city.
 3. It decides silently at query time. Nobody sees which locations it let in or kept out.
 
-Share of area measures the question that membership asks, which is whether most of the shape is inside. In Salisbury, the largest share outside the city is 1.41% (Tide Mill), whose edge never reaches 20 m out. Distance and area rank the cases differently. Computing the share once at load time keeps that cost out of search, and it gives a reviewable list.
+Share of area measures the question that membership asks, which is how much of the shape is inside. In Salisbury, the largest share outside the city is 1.41% (Tide Mill), whose edge never reaches 20 m out. Distance and area rank the cases differently. Computing the share once at load time keeps that cost out of search, and it gives a reviewable list.
 
-TIGER/Line cities, counties, and states come from one Census database, so they are expected to nest exactly. A city that crosses a county line is linked to the county with the larger share and appears on the review list.
+## Why 99.99% for boundaries from the same source
+
+TIGER/Line cities, counties, and states come from one Census database, so their shared edges use the same vertices. Measured on the 2026 Maryland files (536 places, 24 counties):
+
+- 529 places are inside one county with a share of exactly 1.0. `ST_CoveredBy` agrees for all 529. The result holds after a round trip through WGS84 GeoJSON at 7 decimal places.
+- 7 places are split across counties: Templeville (51.3% / 48.7%), Jessup, Hillandale, Calverton, Millington (89.6% / 10.4%), Queen Anne, and Mount Airy (66.6% Carroll / 33.4% Frederick).
+- Every other contact between a place and a county is a shared line with zero area. The smallest real split is 10.4%.
+
+So the shares cluster at exactly 0, exactly 1, or well inside the range. The 99.99% and 0.01% thresholds guard against floating-point and processing noise, which the measurement did not show. On this data, any "inside" cut-off above 89.6% (Millington's larger share) gives the same result, and so does any "no overlap" cut-off below 10.4%. The value is not tuned to the data. A 30 m buffer, by contrast, sat between 26.6 m and 31.6 m, where a small change in the value changed the answer.
+
+The loader lists any same-source share between 99% and 99.99%, or between 0.01% and 1%. A share in those bands is not expected in one vintage, so it points to a data problem, such as files from different vintages or a processing step that moved vertices.
 
 ## Method
 
@@ -79,3 +93,12 @@ FROM nbhd n, city c ORDER BY 2 DESC;
 ```
 
 The Baltimore figures come from the earlier measurement: the 2020 Neighborhood Statistical Areas (Open Baltimore, `Neighborhood_NSA`, 279 features) against the 2026 TIGER/Line place `Baltimore`, in a local projection. Of the 65 neighborhoods on the city line, 36 have a vertex outside the city. No outside vertex is more than 26.6 m from the line. The median is 5.7 m.
+
+The county measurement used the 2026 TIGER/Line county file (`tl_2026_us_county.zip`, `STATEFP = '24'`) and the place file above, in the same projection:
+
+```sql
+SELECT p.geoid, p.name, c.name AS county,
+       ST_Area(ST_Intersection(p.geom, c.geom)) / ST_Area(p.geom) AS share,
+       ST_CoveredBy(p.geom, c.geom) AS covered
+FROM plc p JOIN cty c ON ST_Intersects(p.geom, c.geom);
+```
