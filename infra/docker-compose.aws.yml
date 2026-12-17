@@ -13,6 +13,8 @@
 # Environment entries are bare names on purpose: Compose passes a value only when the host shell or
 # the --env-file sets it, and leaves the variable unset otherwise. Pass `--env-file .env` so values
 # in the root .env resolve; an entry here takes precedence over the same key from env_file.
+# ~/.aws must exist on the host first (`aws sso login` creates it); Docker Desktop otherwise
+# creates an empty root-owned directory there.
 # Do not use this file on EC2: there the containers use the instance role (see the docs).
 
 x-aws-credential-chain: &aws-credential-chain
@@ -26,9 +28,6 @@ x-aws-credential-chain: &aws-credential-chain
       source: ${HOME}/.aws
       target: /root/.aws
       read_only: true
-      bind:
-        # Fail fast when ~/.aws is missing instead of creating an empty root-owned directory.
-        create_host_path: false
 
 services:
   # Flow runs: LLM nodes, embeddings, S3 Input / S3 Output, Stylebook review jobs.

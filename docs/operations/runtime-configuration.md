@@ -145,7 +145,8 @@ makes model or S3 calls: flow runs, the Settings connection test, semantic searc
 preflight, and Stylebook bundle staging. For each service, the override:
 
 - Mounts the host's `~/.aws` read-only at `/root/.aws`. The dev images run as root, so this is the
-  container user's home. The host directory must exist; Compose does not create it.
+  container user's home. Create `~/.aws` on the host first (`aws sso login` does this). If it is
+  missing, Docker can create it as an empty directory owned by root.
 - Passes `AWS_PROFILE`, `AWS_REGION`, `AWS_REGION_NAME`, and `AWS_DEFAULT_REGION` when the host shell
   or the root `.env` sets them. LiteLLM reads `AWS_REGION_NAME` or `AWS_REGION`; boto3 reads
   `AWS_DEFAULT_REGION` or the profile's `region`.
