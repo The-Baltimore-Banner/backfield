@@ -21,12 +21,40 @@ ROLE_SESSION_NAME = "backfield-s3"
 
 _TRUTHY = frozenset({"1", "true", "yes"})
 
+# Settings the AWS credential chain reads to find an identity. Project and organization secrets
+# reach os.environ through env_overlay; they must not choose the process identity for the chain.
+_CHAIN_STEERING_ENV = frozenset(
+    {
+        "AWS_PROFILE",
+        "AWS_DEFAULT_PROFILE",
+        "AWS_CONFIG_FILE",
+        "AWS_SHARED_CREDENTIALS_FILE",
+        "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
+        "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+        "AWS_CONTAINER_AUTHORIZATION_TOKEN",
+        "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE",
+        "AWS_WEB_IDENTITY_TOKEN_FILE",
+        "AWS_ROLE_ARN",
+        "AWS_ROLE_SESSION_NAME",
+        "AWS_EC2_METADATA_DISABLED",
+        "AWS_EC2_METADATA_SERVICE_ENDPOINT",
+        "AWS_EC2_METADATA_SERVICE_ENDPOINT_MODE",
+    }
+)
+
+# Process values of keys that an active env_overlay replaced: the operator's own environment.
+_values_before_overlay: dict[str, str | None] = {}
+
 
 @contextmanager
 def env_overlay(updates: dict[str, str]) -> Iterator[None]:
     """Temporarily set process env keys from ``updates``, then restore prior values."""
     keys = list(updates.keys())
     previous: dict[str, str | None] = {k: os.environ.get(k) for k in keys}
+    # Record the outermost process value, so operator-only settings can ignore the overlay.
+    recorded = [k for k in keys if k not in _values_before_overlay]
+    for key in recorded:
+        _values_before_overlay[key] = previous[key]
     try:
         for key, value in updates.items():
             os.environ[key] = value
@@ -38,11 +66,21 @@ def env_overlay(updates: dict[str, str]) -> Iterator[None]:
                 os.environ.pop(key, None)
             else:
                 os.environ[key] = prev
+        for key in recorded:
+            _values_before_overlay.pop(key, None)
 
 
 def s3_credential_chain_enabled() -> bool:
-    """True when the operator opted in to the AWS credential chain for flow S3."""
-    return _env(S3_USE_CREDENTIAL_CHAIN_ENV).lower() in _TRUTHY
+    """True when the operator opted in to the AWS credential chain for flow S3.
+
+    Read from the process environment as it was before any env_overlay, so a project or
+    organization secret with this name can neither turn the chain on nor turn it off.
+    """
+    if S3_USE_CREDENTIAL_CHAIN_ENV in _values_before_overlay:
+        value = _values_before_overlay[S3_USE_CREDENTIAL_CHAIN_ENV] or ""
+    else:
+        value = os.environ.get(S3_USE_CREDENTIAL_CHAIN_ENV) or ""
+    return value.strip().lower() in _TRUTHY
 
 
 def s3_client_from_env(*, missing_credentials_message: str) -> Any:
@@ -53,7 +91,7 @@ def s3_client_from_env(*, missing_credentials_message: str) -> Any:
     identity. Temporary credentials stay on the returned client.
 
     With no access keys and ``BACKFIELD_S3_USE_CREDENTIAL_CHAIN`` on, the AWS credential chain
-    (environment, shared profile such as AWS SSO, or instance/task role) is the source identity:
+    (shared profile such as AWS SSO, or instance/task role) is the source identity:
     the client uses it directly, or uses it to assume ``BACKFIELD_S3_ROLE_ARN`` when that is set.
     """
     access_key = _env("AWS_ACCESS_KEY_ID")
@@ -101,9 +139,24 @@ def _env(name: str) -> str:
 
 
 def _credential_chain_session() -> boto3.Session:
-    # A fresh session per client: the boto3 default session caches whatever it resolved first,
-    # which could be another project's keys from an earlier env overlay.
-    return boto3.Session()
+    """Fresh session on the chain without its environment-keys step.
+
+    Fresh: the boto3 default session caches whatever it resolved first, which could be another
+    project's keys from an earlier env overlay. No environment keys: this path runs only when no
+    keys are set, so that step could only pick up keys another overlay set in the meantime.
+    """
+    botocore_session = get_session()
+    botocore_session.get_component("credential_provider").remove("env")
+    return boto3.Session(botocore_session=botocore_session)
+
+
+def _overlaid_chain_settings() -> list[str]:
+    """Chain-steering settings that an active env_overlay changed."""
+    return sorted(
+        key
+        for key in _CHAIN_STEERING_ENV
+        if key in _values_before_overlay and os.environ.get(key) != _values_before_overlay[key]
+    )
 
 
 def _s3_client_from_credential_chain(*, role_arn: str, missing_credentials_message: str) -> Any:
@@ -124,12 +177,20 @@ def _chain_session_with_credentials(*, missing_credentials_message: str) -> boto
 
     Without this, the client is created anyway and the first request raises
     ``NoCredentialsError``, which is not a ``ClientError`` and escapes the callers' handling.
-    A named profile that does not exist (``ProfileNotFound``) fails here too.
+    A named profile that does not exist (``ProfileNotFound``) fails here too. Saved secrets that
+    would steer the chain (for example ``AWS_PROFILE``) are refused.
     """
     chain_hint = (
         f"{S3_USE_CREDENTIAL_CHAIN_ENV} is on, but the AWS credential chain "
-        "(environment, shared profile, or instance role)"
+        "(shared profile or instance role)"
     )
+    steered = _overlaid_chain_settings()
+    if steered:
+        raise ValueError(
+            f"{missing_credentials_message} {S3_USE_CREDENTIAL_CHAIN_ENV} is on, but saved "
+            f"secrets set {', '.join(steered)}. The AWS credential chain uses only the "
+            "process's own AWS settings; remove those secrets or save access keys."
+        )
     try:
         session = _credential_chain_session()
         credentials = session.get_credentials()

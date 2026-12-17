@@ -271,10 +271,11 @@ AWS credential chain for flow S3 (optional):
 - `BACKFIELD_S3_USE_CREDENTIAL_CHAIN` (`1`, `true`, or `yes`) lets S3 Input, S3 Output, and S3
   batch intake run without saved access keys. Set it on the worker, Agate API, and Core API (the
   APIs check the S3 folder before they create a run). It is read from the process environment
-  only; Settings cannot turn it on.
+  only; a project or organization secret with this name does not turn it on or off.
 - With the setting on and no access key or secret saved or set, flow S3 uses the standard AWS
-  credential chain: environment, a shared profile through `AWS_PROFILE` (for example AWS SSO), or
-  an instance or task role. The process must be able to find these credentials itself.
+  credential chain: a shared profile through `AWS_PROFILE` (for example AWS SSO), or an instance
+  or task role. The process must be able to find these credentials itself. A saved secret that
+  would choose the chain identity, such as `AWS_PROFILE`, is refused with an error.
 - Saved or set access keys always take precedence, with or without the setting. A saved key without
   its pair is still an error.
 - A role ARN with no access keys is assumed with the chain identity as the source.
