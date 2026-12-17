@@ -10,8 +10,11 @@ Containment uses no distance tolerance. The boundary store and the polygon conta
 - At load time, the loader records every pair of boundaries that share area, with the share of each boundary's area inside the other. The store does not assume that one unit type nests inside another. A city can span counties, a county can lie inside a city (the five counties of New York City), and a city can equal its county (Baltimore).
 - Containment comes from those shares:
   - Same source and same vintage: A is inside B when at least 99.99% of A's area is inside B. A share at or below 0.01% is no overlap. Anything between is a real split.
-  - Different sources, such as a city's neighborhood map against a TIGER city: the loader proposes "inside" for the largest share, and a person confirms it on a review list.
-  - Containment is transitive, so a person reviews only the direct pair from different sources.
+  - Containment is transitive. If A is inside B and B is inside C, A is inside C.
+- A layer from a different source, such as a city's own neighborhood map, declares its parent: one boundary that contains every shape in the layer. The layer record stores the declared parent, who declared it, and the date. The declaration is the approval, one decision per layer. A city publishes its neighborhoods as parts of the city, so membership comes from the source, not from a comparison of two maps.
+  - Each shape in the layer is inside the declared parent and its ancestors. No overlap is recorded between a shape and the other boundaries of the parent's source, so a drawing sliver over a neighboring boundary causes no partial match.
+  - The geometry is a check. The loader prints the lowest shares inside the declared parent, and it stops if a shape has less than half its area inside. That catches a layer that includes land outside the city, or a declaration that names the wrong city.
+  - A layer that cannot declare one parent, such as a county map that covers several towns, needs a per-shape review step. That step is not designed yet.
 - The parent of a boundary is the smallest boundary that contains it and is not equivalent to it. A city that spans two counties has its state as its parent.
 - A search by a stored boundary returns contained matches. It also returns, separately, locations linked to a boundary that only partly overlaps the search boundary, marked as partial with the share inside.
 
@@ -37,7 +40,9 @@ A buffer has three problems:
 2. It also moves the line for every point. With a 40 m buffer, an address 35 m outside a city matches a search for that city.
 3. It decides silently at query time. Nobody sees which locations it let in or kept out.
 
-Share of area measures the question that membership asks, which is how much of the shape is inside. In Salisbury, the largest share outside the city is 1.41% (Tide Mill), whose edge never reaches 20 m out. Distance and area rank the cases differently. Computing the share once at load time keeps that cost out of search, and it gives a reviewable list.
+Share of area measures the question that membership asks, which is how much of the shape is inside. In Salisbury, the largest share outside the city is 1.41% (Tide Mill), whose edge never reaches 20 m out. Distance and area rank the cases differently. Computing the share once at load time keeps that cost out of search.
+
+Applied to Salisbury, with the layer's declared parent set to Salisbury city: all 105 neighborhoods are inside Salisbury, Wicomico County, and Maryland. The lowest share inside the city is 98.6% (Tide Mill), far from the 50% stop. Every neighborhood lies 100% inside Wicomico County. Two neighborhoods have slivers over the line into Fruitland city (0.11% and 0.003%). Those make no overlap rows and no partial matches. A street address in the part of Tide Mill outside the city line is tested exactly, so it counts as Wicomico County and not Salisbury, while a story tagged with the neighborhood counts as Salisbury.
 
 ## Why 99.99% for boundaries from the same source
 
