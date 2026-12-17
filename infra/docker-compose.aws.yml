@@ -1,0 +1,41 @@
+# Opt-in override: pass the host's AWS credential chain into the Python services.
+# Layer it on top of the default file from the repo root:
+#
+#   docker compose -f infra/docker-compose.yml -f infra/docker-compose.aws.yml --env-file .env up -d --build
+#
+# It mounts the host's ~/.aws read-only and forwards AWS_PROFILE and the region variables, so
+# Amazon Bedrock models with no saved credential and the S3 credential chain work inside the
+# containers. See docs/operations/runtime-configuration.md ("AWS credentials in local Compose").
+#
+# The dev images run as root with HOME=/root, so the mount target is /root/.aws. botocore always
+# reads the SSO token cache from ~/.aws/sso/cache, so the mount must sit under HOME.
+#
+# Environment entries are bare names on purpose: Compose passes a value only when the host shell or
+# the --env-file sets it, and leaves the variable unset otherwise. Pass `--env-file .env` so values
+# in the root .env resolve; an entry here takes precedence over the same key from env_file.
+# Do not use this file on EC2: there the containers use the instance role (see the docs).
+
+x-aws-credential-chain: &aws-credential-chain
+  environment:
+    - AWS_PROFILE
+    - AWS_REGION
+    - AWS_REGION_NAME
+    - AWS_DEFAULT_REGION
+  volumes:
+    - type: bind
+      source: ${HOME}/.aws
+      target: /root/.aws
+      read_only: true
+      bind:
+        # Fail fast when ~/.aws is missing instead of creating an empty root-owned directory.
+        create_host_path: false
+
+services:
+  # Flow runs: LLM nodes, embeddings, S3 Input / S3 Output, Stylebook review jobs.
+  worker: *aws-credential-chain
+  # Settings connection test, public semantic search (HyDE + embeddings), S3 batch preflight.
+  core-api: *aws-credential-chain
+  # S3 batch preflight when a run with an S3 Input node is triggered.
+  agate-api: *aws-credential-chain
+  # Mention semantic search (HyDE + embeddings) and Stylebook bundle S3 staging.
+  stylebook-api: *aws-credential-chain

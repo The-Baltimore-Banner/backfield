@@ -113,7 +113,8 @@ Amazon Bedrock (optional):
   `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` (with `AWS_SESSION_TOKEN` for temporary
   credentials), a shared profile through `AWS_PROFILE`, or an instance or task role. Set the region
   with `AWS_REGION_NAME` or `AWS_REGION`. The worker and Core API processes must be able to find
-  these credentials themselves; the Compose file does not pass them into containers.
+  these credentials themselves; the default Compose file does not pass them into containers (see
+  [AWS credentials in local Compose](#aws-credentials-in-local-compose-optional)).
 - A saved credential on a Bedrock model is sent as a Bedrock API key.
 - Bedrock models work in flow runs and in the Settings connection test. Stylebook reviews do not
   support them yet.
@@ -131,6 +132,48 @@ Amazon Bedrock (optional):
 Set bundle configuration on both Stylebook API and worker. In local Compose, put bundle variables in
 the root `.env`. Do not add an empty `${STYLEBOOK_BUNDLE_S3_BUCKET}` service override: Compose
 environment entries take precedence over `env_file` and would mask the configured value.
+
+### AWS credentials in local Compose (optional)
+
+The default `infra/docker-compose.yml` does not pass AWS credentials into containers. A Bedrock model
+with no saved credential, or S3 on the credential chain, then fails inside the stack. The opt-in
+override `infra/docker-compose.aws.yml` fixes this for a workstation that uses a shared AWS profile,
+for example an AWS IAM Identity Center (SSO) profile.
+
+The override changes the `worker`, `core-api`, `agate-api`, and `stylebook-api` services. Each one
+makes model or S3 calls: flow runs, the Settings connection test, semantic search, the S3 batch
+preflight, and Stylebook bundle staging. For each service, the override:
+
+- Mounts the host's `~/.aws` read-only at `/root/.aws`. The dev images run as root, so this is the
+  container user's home. The host directory must exist; Compose does not create it.
+- Passes `AWS_PROFILE`, `AWS_REGION`, `AWS_REGION_NAME`, and `AWS_DEFAULT_REGION` when the host shell
+  or the root `.env` sets them. LiteLLM reads `AWS_REGION_NAME` or `AWS_REGION`; boto3 reads
+  `AWS_DEFAULT_REGION` or the profile's `region`.
+
+To start the stack with the override:
+
+1. Log in on the host: `aws sso login --profile my-sso-profile`.
+2. Set `AWS_PROFILE=my-sso-profile` and `AWS_REGION=us-east-1` in your shell or in the root `.env`.
+3. From the repo root, run
+   `docker compose -f infra/docker-compose.yml -f infra/docker-compose.aws.yml --env-file .env up -d --build`.
+
+Always pass `--env-file .env`. Without it, Compose does not resolve the variables from the root
+`.env`, and the override leaves them unset in the containers. `backfield up` and `make up` accept
+only one Compose file, so use the `docker compose` command above. The project name stays `infra`, so
+`backfield down`, `backfield logs`, and `make down` still work on the stack.
+
+The containers cannot refresh the SSO token, because the mount is read-only. When less than 15
+minutes of the token remain, a new process in a container fails to get credentials. Run
+`aws sso login` on the host again before that time. The containers read the new token at once.
+
+S3 Input and S3 Output use the credential chain only when you opt in. Set
+`BACKFIELD_S3_USE_CREDENTIAL_CHAIN=1` in the root `.env`; `env_file` already forwards it to these
+services.
+
+On EC2, do not use this override. Leave `AWS_PROFILE` unset and do not mount `~/.aws`. The containers
+then get the instance role from the instance metadata service (IMDSv2). Docker's bridge network adds
+one network hop, so the instance's metadata hop limit (`HttpPutResponseHopLimit`) must be 2 or more.
+With a limit of 1, the containers get no credentials.
 
 ### Local workspace bootstrap
 
