@@ -23,6 +23,7 @@ from backfield_ai.curated_catalog import list_curated_templates
 from backfield_ai.litellm_model import (
     effective_litellm_model_row,
     litellm_model_cost_lookup_keys,
+    uses_ambient_aws_credentials,
 )
 from backfield_db import (
     BackfieldAiCallRecord,
@@ -452,7 +453,9 @@ def create_org_model_config(
                 status_code=400,
                 detail="litellm_model is required for custom models",
             )
-        if cid_in is None:
+        # A Bedrock route may omit the credential: it then uses the AWS credential chain
+        # (environment, shared profile, or instance or task role). Every other route needs one.
+        if cid_in is None and not uses_ambient_aws_credentials(lm_in):
             raise HTTPException(
                 status_code=400,
                 detail="integration_secret_id is required for custom models",
@@ -466,13 +469,14 @@ def create_org_model_config(
             )
         name = body.name.strip()
         litellm_route = lm_in
-        assert_integration_secret_assignable_for_catalog_model(
-            session,
-            organization_id,
-            int(cid_in),
-        )
+        if cid_in is not None:
+            assert_integration_secret_assignable_for_catalog_model(
+                session,
+                organization_id,
+                int(cid_in),
+            )
+            integration_sid = int(cid_in)
         provider, provider_model_id = _split_litellm_route_for_storage(litellm_route)
-        integration_sid = int(cid_in)
         caps_raw = body.capabilities
         model_kind = _validate_model_kind(body.model_kind)
 
@@ -673,6 +677,9 @@ def run_org_model_connection_test(
         elif prov == "azure":
             api_key = keys.get("AZURE_API_KEY")
             api_base = os.getenv("AZURE_API_BASE")
+        elif prov == "bedrock":
+            # No organization default key: Bedrock uses the AWS credential chain.
+            api_key = None
         else:
             api_key = (
                 keys.get("OPENAI_API_KEY")
@@ -682,7 +689,7 @@ def run_org_model_connection_test(
                 or keys.get("AZURE_API_KEY")
             )
 
-    if not api_key:
+    if not api_key and not uses_ambient_aws_credentials(lm):
         raise HTTPException(
             status_code=400,
             detail="No provider credentials configured for this organization",
