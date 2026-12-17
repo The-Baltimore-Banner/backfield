@@ -14,6 +14,7 @@ from backfield_ai.constants import (
     DEFAULT_LLM_MODEL,
 )
 from backfield_ai.json_clean import clean_json_response_text
+from backfield_ai.litellm_model import uses_ambient_aws_credentials
 from backfield_ai.system_messages import merge_system_messages
 from backfield_ai.tracking_context import current_llm_tracking_context, persist_llm_attempt
 
@@ -54,6 +55,9 @@ def _pick_litellm_auth(
     if m.startswith("azure/"):
         base = (azure_api_base or "").strip() or None
         return azure_key, base
+    if uses_ambient_aws_credentials(m):
+        # Bedrock has no organization default key; it uses the AWS credential chain.
+        return None, None
     return openai_key, None
 
 
@@ -124,7 +128,7 @@ def call_llm_tracked_sync(
             azure_api_key,
             azure_api_base,
         )
-    if not api_key:
+    if not api_key and not uses_ambient_aws_credentials(lm_model):
         raise ValueError("No API key available for the selected model.")
     if lm_model.strip().lower().startswith("azure/") and not (api_base or "").strip():
         raise ValueError(

@@ -23,7 +23,26 @@ def litellm_model_id(provider: str, provider_model_id: str) -> str:
         return f"azure/{mid}"
     if p == "openrouter":
         return f"openrouter/{mid}"
+    if p == "bedrock":
+        # Claude on Bedrock needs an inference-profile id such as
+        # ``us.anthropic.claude-haiku-5-5``; the bare model id is refused on-demand.
+        return f"bedrock/{mid}"
     return f"{p}/{mid}"
+
+
+def uses_ambient_aws_credentials(litellm_model: str) -> bool:
+    """True when a call may run with no stored API key.
+
+    Amazon Bedrock is the only such route. With no key, LiteLLM authenticates
+    through the standard AWS credential chain (environment variables, a shared
+    profile, or an instance or task role), and the region comes from
+    ``AWS_REGION_NAME`` or ``AWS_REGION``. A stored key, when present, is sent as
+    a Bedrock API key instead.
+
+    Every other provider still needs a key, and a Bedrock route must never borrow
+    another provider's key.
+    """
+    return litellm_model.strip().lower().startswith("bedrock/")
 
 
 def litellm_model_cost_lookup_keys(provider: str, provider_model_id: str) -> list[str]:

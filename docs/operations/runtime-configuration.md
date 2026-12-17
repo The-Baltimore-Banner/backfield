@@ -104,6 +104,21 @@ fetches that map from GitHub unless `LITELLM_LOCAL_MODEL_COST_MAP=true`, which f
 bundled in the installed package. `STYLEBOOK_API_URL` and `SERVICE_API_TOKEN` enable worker/node
 access to Stylebook caching and APIs.
 
+Amazon Bedrock (optional):
+
+- Add a custom model in **Settings → AI models** with a `bedrock/` route that names an
+  inference profile, for example `bedrock/us.anthropic.claude-haiku-5-5`. Claude refuses the bare
+  model id for on-demand calls; the profile prefix (`us.`, `eu.`, `apac.`) follows your region.
+- A Bedrock model may have no saved credential. It then uses the standard AWS credential chain:
+  `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` (with `AWS_SESSION_TOKEN` for temporary
+  credentials), a shared profile through `AWS_PROFILE`, or an instance or task role. Set the region
+  with `AWS_REGION_NAME` or `AWS_REGION`. The worker and Core API processes must be able to find
+  these credentials themselves; the Compose file does not pass them into containers.
+- A saved credential on a Bedrock model is sent as a Bedrock API key.
+- Bedrock models work in flow runs and in the Settings connection test. Stylebook reviews do not
+  support them yet.
+- No other provider is affected. A Bedrock route never uses another provider's key.
+
 ### Stylebook bundles (when used)
 
 - `STYLEBOOK_BUNDLE_S3_BUCKET`: staging bucket for Stylebook import/export. Bundle job routes return

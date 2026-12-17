@@ -11,7 +11,7 @@ from backfield_ai.completion import LiteLLMCompletionResult, completion_text_syn
 from backfield_ai.constants import AI_MODEL_KIND_GENERATIVE
 from backfield_ai.credentials import organization_llm_api_keys
 from backfield_ai.embeddings import EmbeddingConfigurationError
-from backfield_ai.litellm_model import effective_litellm_model_row
+from backfield_ai.litellm_model import effective_litellm_model_row, uses_ambient_aws_credentials
 from backfield_ai.model_resolve import _load_enabled_org_config
 
 
@@ -41,6 +41,9 @@ def _api_key_for_catalog_provider(
         return keys.get("OPENROUTER_API_KEY")
     if provider_key == "azure":
         return keys.get("AZURE_API_KEY")
+    if provider_key == "bedrock":
+        # No organization default key: Bedrock uses the AWS credential chain.
+        return None
     return (
         keys.get("OPENAI_API_KEY")
         or keys.get("ANTHROPIC_API_KEY")
@@ -93,7 +96,7 @@ def complete_text_for_model_config(
             organization_id=org_id,
             provider=str(cfg.provider),
         )
-    if not api_key:
+    if not api_key and not uses_ambient_aws_credentials(lm):
         raise EmbeddingConfigurationError(
             "No provider credentials configured for this organization.",
         )
