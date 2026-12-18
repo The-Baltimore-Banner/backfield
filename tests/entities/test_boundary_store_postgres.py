@@ -1,7 +1,7 @@
 """PostGIS coverage for the boundary store and the load-time containment decision.
 
 The shapes are synthetic rectangles, not real boundaries. Each test runs inside one outer
-transaction that is rolled back, and uses a source name of its own, so the overlap rules only
+transaction that is rolled back, and uses source names of its own, so the overlap rules only
 ever see the test's own rows and the shared database keeps no data.
 
 These tests need ``BACKFIELD_DATABASE_URL_DIRECT`` pointing at PostgreSQL with PostGIS,
@@ -25,6 +25,7 @@ from backfield_db import (
 )
 from backfield_entities.geo.boundary_overlap import (
     DeclaredParentShareTooLowError,
+    DeclaredParentSourceError,
     record_layer_overlaps,
 )
 from sqlalchemy import func, text
@@ -84,6 +85,7 @@ class _Store:
     def __init__(self, session: Session) -> None:
         self.session = session
         self.source = f"test-tiger-{uuid4().hex[:8]}"
+        self.city_source = f"test-city-gis-{uuid4().hex[:8]}"
         license_row = BackfieldBoundaryLicense(
             key=f"test-license-{uuid4().hex[:8]}", name="Test public domain"
         )
@@ -150,17 +152,6 @@ def _share(session: Session, inner: BackfieldBoundary, outer: BackfieldBoundary)
     row = _overlap(session, inner, outer)
     assert row is not None
     return row.share_a_in_b if row.boundary_a_id == inner.id else row.share_b_in_a
-
-
-def _overlap_count(session: Session, boundary: BackfieldBoundary) -> int:
-    return len(
-        session.exec(
-            select(BackfieldBoundaryOverlap).where(
-                (BackfieldBoundaryOverlap.boundary_a_id == boundary.id)
-                | (BackfieldBoundaryOverlap.boundary_b_id == boundary.id)
-            )
-        ).all()
-    )
 
 
 def _parent_id(session: Session, boundary: BackfieldBoundary) -> int | None:
@@ -268,7 +259,7 @@ def test_a_layer_record_stores_the_declared_parent_who_and_when(session: Session
     store = _Store(session)
     shapes = _tiger_like(store)
     layer = store.layer(
-        "neighborhoods", source="city-gis", vintage_year=2021, declared_parent=shapes["city"]
+        "neighborhoods", source=store.city_source, vintage_year=2021, declared_parent=shapes["city"]
     )
     session.expire(layer)
     assert layer.declared_parent_boundary_id == shapes["city"].id
@@ -327,14 +318,44 @@ def test_a_city_with_the_same_shape_as_its_county_is_equivalent(session: Session
     assert _parent_id(session, county) == state.id
 
 
-def test_a_rerun_replaces_the_layer_rows_without_duplicates(session: Session) -> None:
+def test_a_rerun_removes_rows_that_no_longer_hold(session: Session) -> None:
     store = _Store(session)
     shapes = _tiger_like(store)
-    before = _overlap_count(session, shapes["spanning"])
-    layer_id = shapes["spanning"].layer_id
-    report = record_layer_overlaps(session, layer_id)
-    assert _overlap_count(session, shapes["spanning"]) == before
-    assert report.parents_changed == 0
+    spanning, west, east = shapes["spanning"], shapes["west"], shapes["east"]
+    assert _overlap(session, spanning, east) is not None
+    # The place is redrawn wholly inside the west county, then its layer runs again.
+    session.execute(
+        text("UPDATE backfield_boundary SET geometry = ST_GeomFromText(:wkt, 4326) WHERE id = :id"),
+        {"wkt": _box(-76.7, 39.4, -76.55, 39.45), "id": spanning.id},
+    )
+    report = record_layer_overlaps(session, spanning.layer_id)
+
+    assert _overlap(session, spanning, east) is None
+    assert _inside(session, spanning, west)
+    assert _parent_id(session, spanning) == west.id
+    assert report.parents_changed >= 1
+
+
+def test_same_source_containment_is_transitive(session: Session) -> None:
+    store = _Store(session)
+    outer = store.boundary(store.layer("outer"), "state", "Outer", _box(-77.0, 39.0, -76.0, 40.0))
+    # 0.00005 degrees of 0.90005 stick out of Outer: 99.994% inside, so Middle is inside.
+    middle = store.boundary(
+        store.layer("middle"), "county", "Middle", _box(-76.9, 39.1, -75.99995, 39.2)
+    )
+    # Inner fills the east end of Middle, sliver included: 99.975% inside Outer, below the
+    # threshold on its own, but Inner is inside Middle and Middle is inside Outer.
+    inner = store.boundary(
+        store.layer("inner"), "city", "Inner", _box(-76.2, 39.1, -75.99995, 39.2)
+    )
+    for boundary in (outer, middle, inner):
+        record_layer_overlaps(session, boundary.layer_id)
+
+    assert _share(session, inner, outer) < 0.9999
+    assert _inside(session, inner, middle)
+    assert _inside(session, middle, outer)
+    assert _inside(session, inner, outer)
+    assert _parent_id(session, inner) == middle.id
 
 
 def test_a_near_miss_share_is_reported_as_suspect(session: Session) -> None:
@@ -361,7 +382,9 @@ def test_declared_parent_layer_shapes_are_inside_the_parent_and_its_ancestors(
     store = _Store(session)
     shapes = _tiger_like(store)
     city, neighbor = shapes["city"], shapes["neighbor"]
-    layer = store.layer("neighborhoods", source="city-gis", vintage_year=2021, declared_parent=city)
+    layer = store.layer(
+        "neighborhoods", source=store.city_source, vintage_year=2021, declared_parent=city
+    )
     inside = store.boundary(layer, "neighborhood", "Inner", _box(-76.75, 39.52, -76.7, 39.55))
     # A drawing sliver: 0.001 of 0.051 degrees lies over the neighboring city.
     edge = store.boundary(layer, "neighborhood", "Edge", _box(-76.65, 39.52, -76.599, 39.55))
@@ -391,7 +414,7 @@ def test_the_load_stops_when_a_shape_is_mostly_outside_the_declared_parent(
     store = _Store(session)
     shapes = _tiger_like(store)
     layer = store.layer(
-        "neighborhoods", source="city-gis", vintage_year=2021, declared_parent=shapes["city"]
+        "neighborhoods", source=store.city_source, vintage_year=2021, declared_parent=shapes["city"]
     )
     store.boundary(layer, "neighborhood", "Inner", _box(-76.75, 39.52, -76.7, 39.55))
     # 0.02 of 0.05 degrees inside the city: 40%.
@@ -424,7 +447,9 @@ def test_a_declared_parent_that_equals_its_county_reaches_both(session: Session)
     city = store.boundary(places, "city", "Independent City", _CITY)
     for tiger_layer in (states, counties, places):
         record_layer_overlaps(session, tiger_layer.id)  # type: ignore[arg-type]
-    layer = store.layer("neighborhoods", source="city-gis", vintage_year=2021, declared_parent=city)
+    layer = store.layer(
+        "neighborhoods", source=store.city_source, vintage_year=2021, declared_parent=city
+    )
     shape = store.boundary(layer, "neighborhood", "Inner", _box(-76.75, 39.52, -76.7, 39.55))
 
     report = record_layer_overlaps(session, layer.id)  # type: ignore[arg-type]
@@ -436,3 +461,78 @@ def test_a_declared_parent_that_equals_its_county_reaches_both(session: Session)
     for container in (city, county, state):
         assert _inside(session, shape, container), container.name
     assert _parent_id(session, shape) in {city.id, county.id}
+
+
+def test_rerunning_a_parent_layer_keeps_the_rows_of_a_layer_that_declared_it(
+    session: Session,
+) -> None:
+    store = _Store(session)
+    shapes = _tiger_like(store)
+    city = shapes["city"]
+    districts = store.layer(
+        "districts", source=store.city_source, vintage_year=2021, declared_parent=city
+    )
+    district = store.boundary(districts, "neighborhood", "District", _box(-76.8, 39.5, -76.7, 39.6))
+    record_layer_overlaps(session, districts.id)  # type: ignore[arg-type]
+    blocks = store.layer(
+        "blocks",
+        source=f"test-blocks-{uuid4().hex[:8]}",
+        vintage_year=2022,
+        declared_parent=district,
+    )
+    block = store.boundary(blocks, "neighborhood", "Block", _box(-76.78, 39.52, -76.75, 39.55))
+    record_layer_overlaps(session, blocks.id)  # type: ignore[arg-type]
+
+    record_layer_overlaps(session, districts.id)  # type: ignore[arg-type]
+
+    for container in (district, city, shapes["west"], shapes["state"]):
+        assert _inside(session, block, container), container.name
+    assert _parent_id(session, block) == district.id
+
+
+def test_a_declared_parent_from_the_layers_own_source_is_refused(session: Session) -> None:
+    store = _Store(session)
+    shapes = _tiger_like(store)
+    layer = store.layer("neighborhoods", declared_parent=shapes["city"])  # TIGER source
+    store.boundary(layer, "neighborhood", "Inner", _box(-76.75, 39.52, -76.7, 39.55))
+
+    with pytest.raises(DeclaredParentSourceError):
+        record_layer_overlaps(session, layer.id)  # type: ignore[arg-type]
+    assert _overlap(session, shapes["city"], shapes["west"]) is not None
+
+
+def test_a_share_comparison_never_replaces_a_declared_row(session: Session) -> None:
+    store = _Store(session)
+    shapes = _tiger_like(store)
+    # The city GIS draws its own outline of the city, declared inside the TIGER city.
+    outlines = store.layer(
+        "outlines", source=store.city_source, vintage_year=2021, declared_parent=shapes["city"]
+    )
+    outline = store.boundary(outlines, "city", "City Outline", _CITY)
+    record_layer_overlaps(session, outlines.id)  # type: ignore[arg-type]
+    # A district layer from another source declares the outline's district-sized part...
+    districts = store.layer(
+        "districts",
+        source=f"test-districts-{uuid4().hex[:8]}",
+        vintage_year=2021,
+        declared_parent=outline,
+    )
+    district = store.boundary(
+        districts, "neighborhood", "East District", _box(-76.7, 39.5, -76.6, 39.6)
+    )
+    record_layer_overlaps(session, districts.id)  # type: ignore[arg-type]
+    # ...and a neighborhood layer from the city GIS declares the district. The neighborhood
+    # sticks 2% out of the district and the outline, so a share comparison with the outline,
+    # which has the same source and vintage, would say "not inside".
+    neighborhoods = store.layer(
+        "neighborhoods", source=store.city_source, vintage_year=2021, declared_parent=district
+    )
+    edge = store.boundary(
+        neighborhoods, "neighborhood", "Edge", _box(-76.65, 39.52, -76.599, 39.55)
+    )
+    record_layer_overlaps(session, neighborhoods.id)  # type: ignore[arg-type]
+
+    row = _overlap(session, edge, outline)
+    assert row is not None
+    assert row.method == "declared_parent"
+    assert _inside(session, edge, outline)

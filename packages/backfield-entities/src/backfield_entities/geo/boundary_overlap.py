@@ -34,6 +34,7 @@ from dataclasses import dataclass
 from backfield_db.boundary_models import (
     OVERLAP_METHOD_DECLARED_PARENT,
     OVERLAP_METHOD_SAME_SOURCE,
+    BackfieldBoundary,
     BackfieldBoundaryLayer,
 )
 from pydantic import BaseModel, Field
@@ -92,7 +93,12 @@ class LayerOverlapReport(BaseModel):
     layer_id: int
     same_source: SameSourceReport
     declared_parent: DeclaredParentReport | None = None
+    transitive_flags_set: int
     parents_changed: int
+
+
+class DeclaredParentSourceError(ValueError):
+    """A layer declares a parent from its own source and vintage."""
 
 
 class DeclaredParentShareTooLowError(ValueError):
@@ -174,10 +180,12 @@ _PAIR_SHARES_SQL = text(
     """
 )
 
-_DELETE_LAYER_ROWS_SQL = text(
+# Same-source rows of the layer: every row with one of the layer's boundaries on either side.
+# The same-source step recomputes all of them, against every peer.
+_DELETE_SAME_SOURCE_ROWS_SQL = text(
     """
     DELETE FROM backfield_boundary_overlap o
-    WHERE o.method = :method
+    WHERE o.method = 'same_source'
       AND (
         o.boundary_a_id IN (SELECT id FROM backfield_boundary WHERE layer_id = :layer_id)
         OR o.boundary_b_id IN (SELECT id FROM backfield_boundary WHERE layer_id = :layer_id)
@@ -185,8 +193,23 @@ _DELETE_LAYER_ROWS_SQL = text(
     """
 )
 
-_UPSERT_OVERLAP_SQL = text(
+# Declared-parent rows that this layer wrote: the layer's shape is the inside side. A row where
+# one of the layer's shapes is the container belongs to another layer that declared it as a
+# parent, and stays.
+_DELETE_DECLARED_ROWS_SQL = text(
     """
+    DELETE FROM backfield_boundary_overlap o
+    WHERE o.method = 'declared_parent'
+      AND (
+        (o.a_inside_b AND o.boundary_a_id IN (
+            SELECT id FROM backfield_boundary WHERE layer_id = :layer_id))
+        OR (o.b_inside_a AND o.boundary_b_id IN (
+            SELECT id FROM backfield_boundary WHERE layer_id = :layer_id))
+      )
+    """
+)
+
+_UPSERT_COLUMNS = """
     INSERT INTO backfield_boundary_overlap (
         boundary_a_id, boundary_b_id, share_a_in_b, share_b_in_a, a_inside_b, b_inside_a, method
     )
@@ -198,8 +221,63 @@ _UPSERT_OVERLAP_SQL = text(
         b_inside_a = EXCLUDED.b_inside_a,
         method = EXCLUDED.method,
         computed_at = now()
-    """
+"""
+
+# A declaration is an approval, so a declared-parent row replaces any row for the same pair.
+_UPSERT_DECLARED_SQL = text(_UPSERT_COLUMNS)
+
+# A share comparison never replaces a declared-parent row for the same pair.
+_UPSERT_SAME_SOURCE_SQL = text(
+    _UPSERT_COLUMNS + "    WHERE backfield_boundary_overlap.method = 'same_source'\n"
 )
+
+# Containment is transitive: when A is inside B and B is inside C, set A inside C. Each run
+# extends chains by one step, so the caller repeats it until no row changes. Only rows that
+# touch the listed boundaries are updated.
+_TRANSITIVE_A_IN_B_SQL = text(
+    """
+    WITH edges AS (
+        SELECT boundary_a_id AS child_id, boundary_b_id AS container_id
+        FROM backfield_boundary_overlap WHERE a_inside_b
+        UNION
+        SELECT boundary_b_id, boundary_a_id FROM backfield_boundary_overlap WHERE b_inside_a
+    )
+    UPDATE backfield_boundary_overlap o
+    SET a_inside_b = TRUE, computed_at = now()
+    WHERE NOT o.a_inside_b
+      AND (o.boundary_a_id IN :boundary_ids OR o.boundary_b_id IN :boundary_ids)
+      AND EXISTS (
+        SELECT 1 FROM edges first_step
+        JOIN edges second_step ON second_step.child_id = first_step.container_id
+        WHERE first_step.child_id = o.boundary_a_id
+          AND second_step.container_id = o.boundary_b_id
+      )
+    """
+).bindparams(bindparam("boundary_ids", expanding=True))
+
+_TRANSITIVE_B_IN_A_SQL = text(
+    """
+    WITH edges AS (
+        SELECT boundary_a_id AS child_id, boundary_b_id AS container_id
+        FROM backfield_boundary_overlap WHERE a_inside_b
+        UNION
+        SELECT boundary_b_id, boundary_a_id FROM backfield_boundary_overlap WHERE b_inside_a
+    )
+    UPDATE backfield_boundary_overlap o
+    SET b_inside_a = TRUE, computed_at = now()
+    WHERE NOT o.b_inside_a
+      AND (o.boundary_a_id IN :boundary_ids OR o.boundary_b_id IN :boundary_ids)
+      AND EXISTS (
+        SELECT 1 FROM edges first_step
+        JOIN edges second_step ON second_step.child_id = first_step.container_id
+        WHERE first_step.child_id = o.boundary_b_id
+          AND second_step.container_id = o.boundary_a_id
+      )
+    """
+).bindparams(bindparam("boundary_ids", expanding=True))
+
+#: Upper bound on transitive passes. A chain of boundaries is a few levels deep.
+_MAX_TRANSITIVE_PASSES = 20
 
 # Every boundary that contains the start boundary, following stored inside flags. UNION
 # (not UNION ALL) stops the walk at equivalent pairs, which point at each other.
@@ -313,8 +391,12 @@ def _upsert(
     first_inside_second: bool,
     second_inside_first: bool,
     method: str,
-) -> None:
-    """Write one overlap row, putting the lower boundary id in the ``a`` columns."""
+) -> bool:
+    """Write one overlap row, putting the lower boundary id in the ``a`` columns.
+
+    Returns False when a same-source row was not written because a declared-parent row
+    already holds the pair.
+    """
     if first_id < second_id:
         a_id, b_id = first_id, second_id
         share_a, share_b = share_first_in_second, share_second_in_first
@@ -323,8 +405,13 @@ def _upsert(
         a_id, b_id = second_id, first_id
         share_a, share_b = share_second_in_first, share_first_in_second
         a_inside, b_inside = second_inside_first, first_inside_second
-    session.execute(
-        _UPSERT_OVERLAP_SQL,
+    statement = (
+        _UPSERT_DECLARED_SQL
+        if method == OVERLAP_METHOD_DECLARED_PARENT
+        else _UPSERT_SAME_SOURCE_SQL
+    )
+    result = session.execute(
+        statement,
         {
             "a_id": a_id,
             "b_id": b_id,
@@ -335,6 +422,7 @@ def _upsert(
             "method": method,
         },
     )
+    return bool(result.rowcount)
 
 
 def _record_same_source_overlaps(
@@ -345,9 +433,7 @@ def _record_same_source_overlaps(
         _PAIR_SHARES_SQL,
         {"layer_id": layer.id, "source": layer.source, "vintage_year": layer.vintage_year},
     ).all()
-    session.execute(
-        _DELETE_LAYER_ROWS_SQL, {"layer_id": layer.id, "method": OVERLAP_METHOD_SAME_SOURCE}
-    )
+    session.execute(_DELETE_SAME_SOURCE_ROWS_SQL, {"layer_id": layer.id})
     report = SameSourceReport(pairs_recorded=0)
     for row in rows:
         share_a = float(row.share_a_in_b or 0.0)
@@ -363,7 +449,7 @@ def _record_same_source_overlaps(
                 report.suspect_shares.append(
                     SuspectShare(boundary_id=boundary_id, other_boundary_id=other_id, share=share)
                 )
-        _upsert(
+        written = _upsert(
             session,
             first_id=row.a_id,
             second_id=row.b_id,
@@ -373,7 +459,8 @@ def _record_same_source_overlaps(
             second_inside_first=decision.b_inside_a,
             method=OVERLAP_METHOD_SAME_SOURCE,
         )
-        report.pairs_recorded += 1
+        if written:
+            report.pairs_recorded += 1
     return report
 
 
@@ -419,9 +506,7 @@ def _record_declared_parent_overlaps(
     if too_low:
         raise DeclaredParentShareTooLowError(layer.key, too_low)
 
-    session.execute(
-        _DELETE_LAYER_ROWS_SQL, {"layer_id": layer.id, "method": OVERLAP_METHOD_DECLARED_PARENT}
-    )
+    session.execute(_DELETE_DECLARED_ROWS_SQL, {"layer_id": layer.id})
     for row in rows:
         _upsert(
             session,
@@ -438,6 +523,43 @@ def _record_declared_parent_overlaps(
         container_boundary_ids=container_ids,
         shares=parent_shares,
     )
+
+
+def _check_declared_parent_source(session: Session, layer: BackfieldBoundaryLayer) -> None:
+    """Refuse a declared parent from the layer's own source and vintage.
+
+    Shapes from one source and vintage are compared by share of area, so a declaration there
+    would contradict the share rule. Such a layer needs no declaration.
+    """
+    parent = session.get(BackfieldBoundary, layer.declared_parent_boundary_id)
+    if parent is None:
+        raise ValueError(f"Layer {layer.key!r}: the declared parent does not exist")
+    parent_layer = _load_layer(session, parent.layer_id)
+    if (parent_layer.source, parent_layer.vintage_year) == (layer.source, layer.vintage_year):
+        raise DeclaredParentSourceError(
+            f"Layer {layer.key!r} declares a parent from its own source and vintage "
+            f"({layer.source!r}, {layer.vintage_year}). Same-source shapes are compared by "
+            "share of area; remove the declaration."
+        )
+
+
+def apply_transitive_containment(session: Session, boundary_ids: Iterable[int]) -> int:
+    """Set the inside flags that follow from chains of stored inside flags.
+
+    Returns the number of flags set.
+    """
+    ids = sorted({int(boundary_id) for boundary_id in boundary_ids})
+    if not ids:
+        return 0
+    total = 0
+    for _ in range(_MAX_TRANSITIVE_PASSES):
+        changed = 0
+        for statement in (_TRANSITIVE_A_IN_B_SQL, _TRANSITIVE_B_IN_A_SQL):
+            changed += int(session.execute(statement, {"boundary_ids": ids}).rowcount or 0)
+        total += changed
+        if changed == 0:
+            return total
+    raise RuntimeError("Transitive containment did not settle; check for a malformed chain")
 
 
 def assign_parents(session: Session, boundary_ids: Iterable[int]) -> int:
@@ -457,23 +579,31 @@ def record_layer_overlaps(session: Session, layer_id: int) -> LayerOverlapReport
 
     Run it after the layer's boundaries are inserted and after the layers it depends on (the
     declared parent's layer and its containers) have their own overlaps. It can run again: the
-    layer's rows are replaced. It writes in the caller's transaction and does not commit; on
-    ``DeclaredParentShareTooLowError`` it has written nothing, and the caller should roll back
-    the inserted shapes.
+    layer's rows are replaced.
+
+    A declared-parent layer copies the containers of its parent when it runs. After a layer on
+    that chain is reloaded with different shapes, run the declared-parent layers below it again.
+
+    It writes in the caller's transaction and does not commit. On
+    ``DeclaredParentShareTooLowError`` or ``DeclaredParentSourceError`` it has written nothing,
+    and the caller should roll back the inserted shapes.
     """
     layer = _load_layer(session, layer_id)
     declared: DeclaredParentReport | None = None
     if layer.declared_parent_boundary_id is not None:
-        # The check comes first so that a stopped load writes no overlap row at all.
+        # The checks come first so that a stopped load writes no overlap row at all.
+        _check_declared_parent_source(session, layer)
         declared = _record_declared_parent_overlaps(session, layer)
     same_source = _record_same_source_overlaps(session, layer)
     affected = [
         int(row.id) for row in session.execute(_AFFECTED_BOUNDARIES_SQL, {"layer_id": layer_id})
     ]
+    transitive_flags_set = apply_transitive_containment(session, affected)
     parents_changed = assign_parents(session, affected)
     return LayerOverlapReport(
         layer_id=layer_id,
         same_source=same_source,
         declared_parent=declared,
+        transitive_flags_set=transitive_flags_set,
         parents_changed=parents_changed,
     )

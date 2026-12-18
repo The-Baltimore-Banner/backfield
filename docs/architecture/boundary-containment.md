@@ -32,7 +32,17 @@ The tables are in `packages/backfield-db/src/backfield_db/boundary_models.py`. T
 
 The store is reference data that every organization shares, so its tables have no `organization_id`. Each layer records its own license.
 
-`record_layer_overlaps` runs after a layer's shapes are inserted. It applies the same-source rule to every boundary with the layer's source and vintage, applies the declared-parent rule when the layer names a parent, and then recomputes the parent of each affected boundary. Search reads the stored flags and does not recompute them. `nesting_level` is a label only. Containment and the parent never come from it.
+`record_layer_overlaps` runs after a layer's shapes are inserted. It does these steps in this order:
+
+1. When the layer names a parent, it checks the declaration. It refuses a parent from the layer's own source and vintage, because those shapes are compared by share of area. It stops when a shape has less than half its area inside the parent.
+2. It writes the declared-parent rows: each shape is inside the parent and every boundary that contains the parent.
+3. It applies the same-source rule to every boundary with the layer's source and vintage. A share comparison never replaces a declared-parent row.
+4. It sets the inside flags that follow from chains: A inside B and B inside C makes A inside C.
+5. It recomputes the parent of each affected boundary.
+
+Search reads the stored flags and does not recompute them. `nesting_level` is a label only. Containment and the parent never come from it.
+
+A declared-parent layer copies the containers of its parent when it runs. After a layer on that chain is reloaded with different shapes, run the declared-parent layers below it again.
 
 Shares are areas on the spheroid (`geography`), so they do not depend on a local projection. The measurements below used Maryland State Plane meters. On the 2026 Maryland place and county files, the spheroid shares differ from the State Plane shares by at most 0.0001 percentage points over 652 pairs. No pair changes its decision: 529 places are inside one county, 7 are split, and no share falls in a suspect band.
 
