@@ -19,6 +19,13 @@ from backfield_db.ai_models import (  # noqa: F401
 )
 from backfield_db.article_embedding_models import SubstrateArticleEmbedding  # noqa: F401
 from backfield_db.article_meta_models import SubstrateArticleMeta  # noqa: F401
+from backfield_db.boundary_models import (  # noqa: F401
+    BackfieldBoundary,
+    BackfieldBoundaryLayer,
+    BackfieldBoundaryLicense,
+    BackfieldBoundaryOverlap,
+    BackfieldUnitType,
+)
 from backfield_db.custom_record_models import SubstrateCustomRecord  # noqa: F401
 from backfield_db.image_embedding_models import SubstrateImageEmbedding  # noqa: F401
 from backfield_db.semantic_document_models import (  # noqa: F401

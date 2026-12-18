@@ -4,7 +4,7 @@ Containment search asks whether a location lies inside a stored boundary, such a
 
 ## Decision
 
-Containment uses no distance tolerance. The boundary store and the polygon containment search are not built yet. This section states the design they follow.
+Containment uses no distance tolerance. The boundary store follows this design (see [The store](#the-store)). The polygon containment search is not built yet.
 
 - A point, or a shape with no boundary link, is tested exactly against the stored polygon (`ST_CoveredBy` with no buffer).
 - At load time, the loader records every pair of boundaries that share area, with the share of each boundary's area inside the other. The store does not assume that one unit type nests inside another. A city can span counties, a county can lie inside a city (the five counties of New York City), and a city can equal its county (Baltimore).
@@ -17,6 +17,24 @@ Containment uses no distance tolerance. The boundary store and the polygon conta
   - A layer that cannot declare one parent, such as a county map that covers several towns, needs a per-shape review step. That step is not designed yet.
 - The parent of a boundary is the smallest boundary that contains it and is not equivalent to it. A city that spans two counties has its state as its parent.
 - A search by a stored boundary returns contained matches. It also returns, separately, locations linked to a boundary that only partly overlaps the search boundary, marked as partial with the share inside.
+
+## The store
+
+The tables are in `packages/backfield-db/src/backfield_db/boundary_models.py`. The rules that fill the overlap table are in `packages/backfield-entities/src/backfield_entities/geo/boundary_overlap.py`.
+
+| Table | Holds |
+|---|---|
+| `backfield_unit_type` | The registry of unit types. `is_administrative` separates units of government (`state`, `county`, `city`) from other layers (`cdp`, `neighborhood`). A Census designated place is a statistical area, so it is not administrative. |
+| `backfield_boundary_license` | The license and attribution of a source. |
+| `backfield_boundary_layer` | One loaded file: source, vintage year, license, and an optional declared parent with who declared it and when. |
+| `backfield_boundary` | One MultiPolygon (SRID 4326) with its layer, unit type, source ID, `nesting_level`, `effective_from` and `effective_to`, and the computed parent. A CHECK refuses an invalid or empty shape. |
+| `backfield_boundary_overlap` | One row for each pair of boundaries that share area: the share of each inside the other, the two containment flags, and the method (`same_source` or `declared_parent`). |
+
+The store is reference data that every organization shares, so its tables have no `organization_id`. Each layer records its own license.
+
+`record_layer_overlaps` runs after a layer's shapes are inserted. It applies the same-source rule to every boundary with the layer's source and vintage, applies the declared-parent rule when the layer names a parent, and then recomputes the parent of each affected boundary. Search reads the stored flags and does not recompute them. `nesting_level` is a label only. Containment and the parent never come from it.
+
+Shares are areas on the spheroid (`geography`), so they do not depend on a local projection. The measurements below used Maryland State Plane meters. On the 2026 Maryland place and county files, the spheroid shares differ from the State Plane shares by at most 0.0001 percentage points over 652 pairs. No pair changes its decision: 529 places are inside one county, 7 are split, and no share falls in a suspect band.
 
 ## Why not a buffer
 

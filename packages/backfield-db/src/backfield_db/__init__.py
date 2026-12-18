@@ -15,6 +15,13 @@ from backfield_db.ai_models import (
 )
 from backfield_db.article_embedding_models import SubstrateArticleEmbedding
 from backfield_db.article_meta_models import SubstrateArticleMeta
+from backfield_db.boundary_models import (
+    BackfieldBoundary,
+    BackfieldBoundaryLayer,
+    BackfieldBoundaryLicense,
+    BackfieldBoundaryOverlap,
+    BackfieldUnitType,
+)
 from backfield_db.custom_record_models import SubstrateCustomRecord
 from backfield_db.event_models import (
     BackfieldEvent,
@@ -103,6 +110,11 @@ __all__ = [
     "BackfieldAiDefaultModelRole",
     "BackfieldAiModelConfig",
     "BackfieldAiProjectModelOverride",
+    "BackfieldBoundary",
+    "BackfieldBoundaryLayer",
+    "BackfieldBoundaryLicense",
+    "BackfieldBoundaryOverlap",
+    "BackfieldUnitType",
     "BackfieldApiCredential",
     "BackfieldEvent",
     "BackfieldOrganization",
