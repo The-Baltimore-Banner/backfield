@@ -273,3 +273,86 @@ def test_preflight_turns_s3_access_errors_into_value_errors(
             run_trigger_mod.preflight_s3_batch_has_runnable_files(
                 session, project_id=1, spec=_s3_spec()
             )
+
+
+def test_preflight_turns_botocore_errors_into_value_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Credential-chain failures during listing are a clear error, not a server error."""
+    from agate_runtime import run_trigger as run_trigger_mod
+    from botocore.exceptions import NoCredentialsError
+
+    def _no_credentials(*_a: object, **_k: object) -> None:
+        raise NoCredentialsError()
+
+    monkeypatch.setattr(run_trigger_mod, "merge_project_and_org_llm_api_keys", lambda *_a: {})
+    monkeypatch.setattr(run_trigger_mod, "s3_client_from_env", lambda **_k: object())
+    monkeypatch.setattr(run_trigger_mod, "ensure_s3_prefix_has_new_usable_file", _no_credentials)
+
+    engine = create_engine("sqlite://", connect_args={"check_same_thread": False})
+    SQLModel.metadata.create_all(engine)
+    with Session(engine) as session:
+        with pytest.raises(ValueError, match="Could not read s3://saved-bucket.*credentials"):
+            run_trigger_mod.preflight_s3_batch_has_runnable_files(
+                session, project_id=1, spec=_s3_spec()
+            )
+
+
+def test_preflight_with_chain_opt_in_and_no_credentials_raises_value_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Opted in with an empty chain: the run-create preflight reports a ValueError."""
+    from unittest.mock import MagicMock, patch
+
+    from agate_runtime import run_trigger as run_trigger_mod
+
+    for name in (
+        "AWS_ACCESS_KEY_ID",
+        "AWS_SECRET_ACCESS_KEY",
+        "AWS_SESSION_TOKEN",
+        "BACKFIELD_S3_ROLE_ARN",
+        "AWS_PROFILE",
+        "AWS_DEFAULT_PROFILE",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("BACKFIELD_S3_USE_CREDENTIAL_CHAIN", "1")
+    monkeypatch.setattr(run_trigger_mod, "merge_project_and_org_llm_api_keys", lambda *_a: {})
+    empty_chain = MagicMock()
+    empty_chain.get_credentials.return_value = None
+
+    engine = create_engine("sqlite://", connect_args={"check_same_thread": False})
+    SQLModel.metadata.create_all(engine)
+    with (
+        Session(engine) as session,
+        patch("agate_runtime.s3_credentials.boto3.Session", return_value=empty_chain),
+    ):
+        with pytest.raises(ValueError) as excinfo:
+            run_trigger_mod.preflight_s3_batch_has_runnable_files(
+                session, project_id=1, spec=_s3_spec()
+            )
+
+    message = str(excinfo.value)
+    assert message.startswith(run_trigger_mod._S3_PREFLIGHT_MISSING_CREDENTIALS)
+    assert "BACKFIELD_S3_USE_CREDENTIAL_CHAIN" in message
+
+
+def test_preflight_turns_assume_role_errors_into_value_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """AssumeRole runs while the client is built; its AccessDenied is a clear error too."""
+    from agate_runtime import run_trigger as run_trigger_mod
+    from botocore.exceptions import ClientError
+
+    def _assume_role_denied(**_k: object) -> object:
+        raise ClientError({"Error": {"Code": "AccessDenied"}}, "AssumeRole")
+
+    monkeypatch.setattr(run_trigger_mod, "merge_project_and_org_llm_api_keys", lambda *_a: {})
+    monkeypatch.setattr(run_trigger_mod, "s3_client_from_env", _assume_role_denied)
+
+    engine = create_engine("sqlite://", connect_args={"check_same_thread": False})
+    SQLModel.metadata.create_all(engine)
+    with Session(engine) as session:
+        with pytest.raises(ValueError, match="Could not read s3://saved-bucket.*AccessDenied"):
+            run_trigger_mod.preflight_s3_batch_has_runnable_files(
+                session, project_id=1, spec=_s3_spec()
+            )

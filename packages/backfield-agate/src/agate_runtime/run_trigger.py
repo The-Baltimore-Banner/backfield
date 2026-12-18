@@ -10,7 +10,7 @@ from typing import Any
 
 from backfield_ai.credentials import merge_project_and_org_llm_api_keys
 from backfield_db import AgateGraph, AgateProcessedItem, AgateRun
-from botocore.exceptions import ClientError
+from botocore.exceptions import BotoCoreError, ClientError
 from sqlmodel import Session
 
 from agate_runtime.graph_validation import validate_graph_invariants
@@ -173,16 +173,18 @@ def preflight_s3_batch_has_runnable_files(
 
     Covers an empty or unreadable folder, a folder whose files were all already processed, and
     a folder with no usable documents. Uses project/org integration secrets (same source as the
-    worker). Does not create a run.
+    worker), or the AWS credential chain when this process opts in. Does not create a run.
     """
     params = first_s3_input_params(spec)
     bucket, prefix = s3_input_bucket_and_prefix(params)
     overlay = merge_project_and_org_llm_api_keys(session, int(project_id))
     with env_overlay(overlay):
-        s3_client = s3_client_from_env(
-            missing_credentials_message=_S3_PREFLIGHT_MISSING_CREDENTIALS
-        )
         try:
+            # Inside the try: with a role ARN, building the client already calls sts:AssumeRole.
+            # Missing-credentials ValueErrors pass through unchanged.
+            s3_client = s3_client_from_env(
+                missing_credentials_message=_S3_PREFLIGHT_MISSING_CREDENTIALS
+            )
             ensure_s3_prefix_has_new_usable_file(
                 session,
                 s3_client,
@@ -195,6 +197,9 @@ def preflight_s3_batch_has_runnable_files(
         except ClientError as exc:
             code = str(exc.response.get("Error", {}).get("Code") or "unknown error")
             raise ValueError(f"Could not read s3://{bucket}/{prefix}: {code}") from exc
+        except BotoCoreError as exc:
+            # For example, credential-chain credentials that expire or fail to refresh.
+            raise ValueError(f"Could not read s3://{bucket}/{prefix}: {exc}") from exc
 
 
 def trigger_agate_run(
