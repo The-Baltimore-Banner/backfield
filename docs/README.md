@@ -70,6 +70,7 @@ Boundaries and runtime behavior:
 - [`architecture/canonicalization.md`](architecture/canonicalization.md) — ingest and matching policy
 - [`architecture/knowledge-graph.md`](architecture/knowledge-graph.md) — connection evidence, natures, reinforce writer; deferred storylines note
 - [`architecture/connection-natures.md`](architecture/connection-natures.md) — preferred nature catalog (TAC KBP / FollowTheMoney backbone)
+- [`architecture/boundary-containment.md`](architecture/boundary-containment.md) — why boundary containment uses stored shares of area and no distance tolerance
 
 ## Agent workflows
 
