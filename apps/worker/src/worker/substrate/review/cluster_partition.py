@@ -7,6 +7,7 @@ import logging
 from typing import Any
 
 from agate_utils.llm import call_llm
+from backfield_ai.litellm_model import uses_ambient_aws_credentials
 from backfield_db import (
     BackfieldProject,
     StylebookLocationCanonical,
@@ -342,7 +343,8 @@ def run_cluster_partition_llm(
 ) -> dict[str, Any] | None:
     """Call the partition LLM. Auth/config errors raise; malformed JSON returns None."""
     key_kwargs = call_llm_kwargs_from_overlay(api_key_overlay)
-    if not key_kwargs:
+    # A Bedrock model may run with no key: LiteLLM then uses the AWS credential chain.
+    if not key_kwargs and not uses_ambient_aws_credentials(model):
         raise ValueError(
             "No provider credentials configured for this organization. "
             "Add AI credentials in organization settings before running this review."
@@ -365,5 +367,3 @@ def run_cluster_partition_llm(
     if not isinstance(data, dict):
         return None
     return data
-
-

@@ -43,6 +43,7 @@ def _pick_litellm_auth(
     openrouter_key: str | None,
     azure_key: str | None,
     azure_api_base: str | None,
+    bedrock_key: str | None = None,
 ) -> tuple[str | None, str | None]:
     """Return ``(api_key, api_base)`` for LiteLLM; ``api_base`` is set for Azure OpenAI only."""
     m = litellm_model.strip().lower()
@@ -56,8 +57,9 @@ def _pick_litellm_auth(
         base = (azure_api_base or "").strip() or None
         return azure_key, base
     if uses_ambient_aws_credentials(m):
-        # Bedrock has no organization default key; it uses the AWS credential chain.
-        return None, None
+        # Bedrock has no organization default key. A caller-supplied Bedrock API key is sent
+        # as such; with none, LiteLLM uses the AWS credential chain.
+        return bedrock_key or None, None
     return openai_key, None
 
 
@@ -80,6 +82,7 @@ def call_llm_tracked_sync(
     model_config_id: str | None = None,
     allow_max_tokens_bump: bool = True,
     reasoning_effort: str | None = None,
+    bedrock_api_key: str | None = None,
 ) -> str:
     if not prompt:
         raise ValueError("Prompt cannot be empty")
@@ -127,6 +130,7 @@ def call_llm_tracked_sync(
             openrouter_api_key,
             azure_api_key,
             azure_api_base,
+            bedrock_key=bedrock_api_key,
         )
     if not api_key and not uses_ambient_aws_credentials(lm_model):
         raise ValueError("No API key available for the selected model.")
