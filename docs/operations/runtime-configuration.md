@@ -78,7 +78,10 @@ Local Compose loads public development values for these three keys from `infra/d
 then the root `.env`, so a value in the root `.env` always wins. The development values are in the
 repository and protect nothing. Compose sets none of the three keys under `environment:`, so the
 root `.env` value reaches the containers with or without `--env-file`; a value exported only in your
-shell does not (`backfield up` warns when a shell value differs from the value the containers get).
+shell does not (`backfield up` warns when a shell value differs from the value the containers get;
+a direct `docker compose` command does not warn). To change or rotate one of these keys, edit the
+root `.env` and recreate the services (`docker compose … up -d --force-recreate`); `restart` keeps
+the old values.
 
 Startup check outside development mode (`BACKFIELD_ENV` set to anything but `development`):
 
