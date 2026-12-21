@@ -151,8 +151,9 @@ Embedding models:
 - For a custom model with a `bedrock/` route, the credential is optional in the add form. Choose
   **No saved credential** (or leave the field blank) to use the AWS credential chain. Every other
   route still needs a saved credential. The edit form keeps a model with no saved credential that
-  way, and can add one. The API cannot remove a saved credential, and it cannot change the route
-  of a model with no saved credential; to do either, remove the model and add it again.
+  way, and can add one. The API cannot remove a saved credential; to go back to the credential
+  chain, remove the model and add it again. The API also cannot change the route of a model with
+  no saved credential, so save a credential in one edit and change the route in a second edit.
 - The same settings are available through the Core API as an organization admin:
   `POST /v1/organizations/{org_id}/ai-models` with `name`, `litellm_model`,
   `"model_kind": "embedding"`, `"capabilities": ["embedding"]`, and `config_json`, and

@@ -45,7 +45,7 @@ import {
 } from '@/lib/core-api'
 import { groupCuratedOptionsForPresetUi } from '@/lib/ai-curated-presets'
 import {
-  buildCustomCreateBody,
+  buildCustomCreateFromForm,
   buildEditRoutingPatch,
   buildPresetCreateBody,
   credentialOptionalForRoute,
@@ -59,7 +59,6 @@ import {
   normalizeModelKind,
   parseEmbeddingDimensions,
   resolveCapabilitiesForKind,
-  resolveCredentialChoice,
   resolvePresetCapabilities,
   type AiModelKind,
 } from '@/lib/ai-model-catalog-ui'
@@ -456,14 +455,6 @@ export default function AiModelsSettingsPage() {
     if (orgId == null) return
     setSubmitting(true)
     try {
-      const dims =
-        addModelKind === 'embedding'
-          ? parseEmbeddingDimensions(addEmbeddingDimensions)
-          : ({ ok: true, value: null } as const)
-      if (!dims.ok) {
-        showError(dims.error)
-        return
-      }
       if (addTab === 'preset') {
         if (!presetCuratedId) {
           showError(
@@ -482,6 +473,14 @@ export default function AiModelsSettingsPage() {
         const sid = Number(presetIntegrationSecretId)
         if (!presetIntegrationSecretId.trim() || !Number.isFinite(sid)) {
           showError('Choose an API credential for this preset.')
+          return
+        }
+        const dims =
+          addModelKind === 'embedding'
+            ? parseEmbeddingDimensions(addEmbeddingDimensions)
+            : ({ ok: true, value: null } as const)
+        if (!dims.ok) {
+          showError(dims.error)
           return
         }
         const prices =
@@ -510,11 +509,6 @@ export default function AiModelsSettingsPage() {
           showError('Enter the model routing string for this vendor (for example dashscope/qwen-turbo).')
           return
         }
-        const credential = resolveCredentialChoice(customIntegrationSecretId, lm)
-        if (!credential.ok) {
-          showError(credential.error)
-          return
-        }
         const caps = resolveCapabilitiesForKind(addModelKind, customCaps)
         if (caps.length === 0) {
           showError('Select at least one capability.')
@@ -524,19 +518,21 @@ export default function AiModelsSettingsPage() {
           customPriceIn.trim() === '' && customPriceOut.trim() === ''
             ? {}
             : optionalPricePayload(customPriceIn, customPriceOut)
-        await createOrganizationAiModel(
-          orgId,
-          buildCustomCreateBody({
-            kind: addModelKind,
-            name: customName.trim(),
-            litellmModel: lm,
-            integrationSecretId: credential.integrationSecretId,
-            selectedGenerativeCaps: customCaps,
-            currency: customCurrency.trim().toUpperCase() || 'USD',
-            prices,
-            embeddingDimensions: dims.value,
-          }),
-        )
+        const created = buildCustomCreateFromForm({
+          kind: addModelKind,
+          name: customName.trim(),
+          litellmModel: lm,
+          credential: customIntegrationSecretId,
+          embeddingDimensions: addEmbeddingDimensions,
+          selectedGenerativeCaps: customCaps,
+          currency: customCurrency.trim().toUpperCase() || 'USD',
+          prices,
+        })
+        if (!created.ok) {
+          showError(created.error)
+          return
+        }
+        await createOrganizationAiModel(orgId, created.body)
       }
       await refreshOrgAiData(orgId)
       setAddOpen(false)

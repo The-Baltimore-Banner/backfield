@@ -250,6 +250,46 @@ export function buildCustomCreateBody(input: {
   return body
 }
 
+export type CreateBodyResult =
+  | { ok: true; body: AiModelConfigCreateInput }
+  | { ok: false; error: string }
+
+/**
+ * Credential and output-size checks for the custom tab of the add form, then the create body.
+ * `credential` is the select value; `embeddingDimensions` is the output-size field text.
+ */
+export function buildCustomCreateFromForm(input: {
+  kind: AiModelKind
+  name: string
+  litellmModel: string
+  credential: string
+  embeddingDimensions: string
+  selectedGenerativeCaps: Set<string>
+  currency: string
+  prices?: Pick<AiModelConfigCreateInput, 'input_token_price' | 'output_token_price'>
+}): CreateBodyResult {
+  const credential = resolveCredentialChoice(input.credential, input.litellmModel)
+  if (!credential.ok) return credential
+  const dims =
+    input.kind === 'embedding'
+      ? parseEmbeddingDimensions(input.embeddingDimensions)
+      : ({ ok: true, value: null } as const)
+  if (!dims.ok) return dims
+  return {
+    ok: true,
+    body: buildCustomCreateBody({
+      kind: input.kind,
+      name: input.name,
+      litellmModel: input.litellmModel,
+      integrationSecretId: credential.integrationSecretId,
+      selectedGenerativeCaps: input.selectedGenerativeCaps,
+      currency: input.currency,
+      prices: input.prices,
+      embeddingDimensions: dims.value,
+    }),
+  }
+}
+
 export type EditPatchFields = Pick<
   AiModelConfigPatchInput,
   'litellm_model' | 'integration_secret_id' | 'config_json'
@@ -290,11 +330,15 @@ export function buildEditRoutingPatch(
 
   if (usesLitellmRouting && route !== storedRoute) {
     if (row.integration_secret_id == null) {
+      // The API checks the stored credential before it applies a new one, so the two
+      // changes cannot go in one save.
       return {
         ok: false,
         error:
-          'The routing string of a model with no saved credential cannot be changed. ' +
-          'Remove the model and add it again with the new routing string.',
+          credential.integrationSecretId != null
+            ? 'Save the new credential first, then change the model routing string in a second edit.'
+            : 'To change the model routing string, first choose a saved credential and save, ' +
+              'then change the routing string in a second edit.',
       }
     }
     patch.litellm_model = route

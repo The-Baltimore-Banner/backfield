@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import {
   buildCustomCreateBody,
+  buildCustomCreateFromForm,
   buildEditRoutingPatch,
   buildPresetCreateBody,
   credentialOptionalForRoute,
@@ -191,29 +192,22 @@ describe('modelKindLabel', () => {
 const BEDROCK_CHAT_ROUTE = 'bedrock/us.anthropic.claude-haiku-5-5'
 const BEDROCK_EMBED_ROUTE = 'bedrock/amazon.nova-2-multimodal-embeddings-v1:0'
 
-/** Mirrors the add form: credential choice and output size, then the create body. */
+/** Runs the add form's custom-tab helper with the fields these tests vary. */
 function customCreateFromForm(form: {
   kind: 'generative' | 'embedding'
   route: string
   credential: string
   outputSize?: string
 }) {
-  const credential = resolveCredentialChoice(form.credential, form.route)
-  if (!credential.ok) return credential
-  const dims = parseEmbeddingDimensions(form.outputSize ?? '')
-  if (!dims.ok) return dims
-  return {
-    ok: true as const,
-    body: buildCustomCreateBody({
-      kind: form.kind,
-      name: 'Model',
-      litellmModel: form.route,
-      integrationSecretId: credential.integrationSecretId,
-      selectedGenerativeCaps: new Set(['text', 'json']),
-      currency: 'USD',
-      embeddingDimensions: dims.value,
-    }),
-  }
+  return buildCustomCreateFromForm({
+    kind: form.kind,
+    name: 'Model',
+    litellmModel: form.route,
+    credential: form.credential,
+    embeddingDimensions: form.outputSize ?? '',
+    selectedGenerativeCaps: new Set(['text', 'json']),
+    currency: 'USD',
+  })
 }
 
 describe('credentialOptionalForRoute', () => {
@@ -235,7 +229,7 @@ describe('add form: Bedrock model with no saved credential', () => {
         credential: choice,
       })
       expect(result.ok).toBe(true)
-      if (!result.ok || !('body' in result)) throw new Error('expected a body')
+      if (!result.ok) throw new Error(result.error)
       expect(result.body.litellm_model).toBe(BEDROCK_CHAT_ROUTE)
       expect('integration_secret_id' in result.body).toBe(false)
       expect('config_json' in result.body).toBe(false)
@@ -249,7 +243,7 @@ describe('add form: Bedrock model with no saved credential', () => {
       credential: NO_SAVED_CREDENTIAL,
       outputSize: '1024',
     })
-    if (!result.ok || !('body' in result)) throw new Error('expected a body')
+    if (!result.ok) throw new Error(result.error)
     expect(result.body).toMatchObject({
       litellm_model: BEDROCK_EMBED_ROUTE,
       model_kind: 'embedding',
@@ -265,8 +259,19 @@ describe('add form: Bedrock model with no saved credential', () => {
       route: BEDROCK_CHAT_ROUTE,
       credential: '12',
     })
-    if (!result.ok || !('body' in result)) throw new Error('expected a body')
+    if (!result.ok) throw new Error(result.error)
     expect(result.body.integration_secret_id).toBe(12)
+  })
+
+  it('ignores the output-size field for a generative model', () => {
+    const result = customCreateFromForm({
+      kind: 'generative',
+      route: BEDROCK_CHAT_ROUTE,
+      credential: '',
+      outputSize: 'not a number',
+    })
+    if (!result.ok) throw new Error(result.error)
+    expect('config_json' in result.body).toBe(false)
   })
 
   it('leaves config_json out when the embedding output size is blank', () => {
@@ -276,7 +281,7 @@ describe('add form: Bedrock model with no saved credential', () => {
       credential: '',
       outputSize: '  ',
     })
-    if (!result.ok || !('body' in result)) throw new Error('expected a body')
+    if (!result.ok) throw new Error(result.error)
     expect('config_json' in result.body).toBe(false)
   })
 })
@@ -445,13 +450,44 @@ describe('edit form: Bedrock model with no saved credential', () => {
     expect(result).toEqual({ ok: true, patch: { integration_secret_id: 9 } })
   })
 
-  it('explains that the route of a model with no saved credential cannot change', () => {
+  it('asks for a saved credential before the route of a model with none can change', () => {
     const result = buildEditRoutingPatch(novaRow, {
       litellmModel: 'bedrock/amazon.titan-embed-text-v2:0',
       integrationSecretId: '',
       embeddingDimensions: '1024',
     })
-    expect(result.ok).toBe(false)
+    expect(result).toEqual({
+      ok: false,
+      error:
+        'To change the model routing string, first choose a saved credential and save, ' +
+        'then change the routing string in a second edit.',
+    })
+  })
+
+  it('changes the route in two saves: credential first, then route', () => {
+    const route = 'bedrock/amazon.titan-embed-text-v2:0'
+    const sameSave = buildEditRoutingPatch(novaRow, {
+      litellmModel: route,
+      integrationSecretId: '9',
+      embeddingDimensions: '1024',
+    })
+    expect(sameSave).toEqual({
+      ok: false,
+      error: 'Save the new credential first, then change the model routing string in a second edit.',
+    })
+
+    const first = buildEditRoutingPatch(novaRow, {
+      litellmModel: BEDROCK_EMBED_ROUTE,
+      integrationSecretId: '9',
+      embeddingDimensions: '1024',
+    })
+    expect(first).toEqual({ ok: true, patch: { integration_secret_id: 9 } })
+
+    const second = buildEditRoutingPatch(
+      { ...novaRow, integration_secret_id: 9 },
+      { litellmModel: route, integrationSecretId: '9', embeddingDimensions: '1024' },
+    )
+    expect(second).toEqual({ ok: true, patch: { litellm_model: route } })
   })
 
   it('requires a credential when the route is changed away from Bedrock', () => {
