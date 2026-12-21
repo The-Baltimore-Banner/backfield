@@ -473,7 +473,9 @@ describe('edit form: Bedrock model with no saved credential', () => {
     })
     expect(sameSave).toEqual({
       ok: false,
-      error: 'Save the new credential first, then change the model routing string in a second edit.',
+      error:
+        'Put the model routing string back and save the new credential first. ' +
+        'Then change the routing string in a second edit.',
     })
 
     const first = buildEditRoutingPatch(novaRow, {
