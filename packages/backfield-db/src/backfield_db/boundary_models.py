@@ -1,8 +1,10 @@
 """Boundary store tables (``backfield_boundary*``, ``backfield_unit_type``).
 
 Real administrative and operator-supplied boundaries, kept apart from the geometries that
-locations store. The store is reference data shared by every organization: a TIGER county is
-the same shape for every newsroom. Each layer records its own source and license.
+locations store. Each layer records its own source and license, and its owner. A layer with no
+``organization_id`` is shared reference data, such as a TIGER county, which is the same shape
+for every newsroom. A layer with an ``organization_id`` belongs to that organization, such as
+its neighborhood map, and other organizations do not see it.
 
 Containment between boundaries is decided once, when a layer is loaded, and stored in
 ``backfield_boundary_overlap``. Search reads the stored decision; it does not recompute it and
@@ -28,6 +30,7 @@ from sqlalchemy import (
     Text,
     UniqueConstraint,
     func,
+    text,
 )
 from sqlmodel import Field, SQLModel
 
@@ -82,6 +85,11 @@ class BackfieldBoundaryLayer(SQLModel, table=True):
     own neighborhood map, names a ``declared_parent_boundary_id`` instead: one boundary that
     contains every shape in the layer. ``declared_by`` and ``declared_on`` record who made that
     decision and when; the three fields are set together or not at all.
+
+    ``organization_id`` is the owner. ``NULL`` makes a shared reference layer that every
+    organization sees; a value makes a layer that only that organization sees. The key is unique
+    for each owner. Overlaps are only recorded between layers that one organization can see
+    together (``docs/architecture/boundary-containment.md``).
     """
 
     model_config = ConfigDict(arbitrary_types_allowed=True)
@@ -95,10 +103,34 @@ class BackfieldBoundaryLayer(SQLModel, table=True):
             name="ck_backfield_boundary_layer_declared_parent_complete",
         ),
         Index("ix_backfield_boundary_layer_source_vintage", "source", "vintage_year"),
+        Index(
+            "uq_backfield_boundary_layer_shared_key",
+            "key",
+            unique=True,
+            postgresql_where=text("organization_id IS NULL"),
+            sqlite_where=text("organization_id IS NULL"),
+        ),
+        Index(
+            "uq_backfield_boundary_layer_organization_key",
+            "organization_id",
+            "key",
+            unique=True,
+            postgresql_where=text("organization_id IS NOT NULL"),
+            sqlite_where=text("organization_id IS NOT NULL"),
+        ),
     )
 
     id: int | None = Field(default=None, primary_key=True)
-    key: str = Field(sa_column=Column(Text, nullable=False, unique=True))
+    organization_id: int | None = Field(
+        default=None,
+        sa_column=Column(
+            Integer,
+            ForeignKey("backfield_organization.id", ondelete="CASCADE"),
+            nullable=True,
+            index=True,
+        ),
+    )
+    key: str = Field(sa_column=Column(Text, nullable=False))
     name: str = Field(sa_column=Column(Text, nullable=False))
     source: str = Field(sa_column=Column(Text, nullable=False))
     source_url: str | None = Field(default=None, sa_column=Column(Text, nullable=True))
