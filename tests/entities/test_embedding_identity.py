@@ -142,7 +142,7 @@ def _person_doc(
         session.commit()
         session.refresh(extra)
         article_id = int(extra.id)  # type: ignore[arg-type]
-    mention =SubstratePersonMention(article_id=article_id, person_id=person_id)
+    mention = SubstratePersonMention(article_id=article_id, person_id=person_id)
     session.add(mention)
     session.commit()
     session.refresh(mention)
@@ -313,6 +313,44 @@ def test_matching_reads_current_model_rows_behind_newer_rows_of_an_old_model() -
                 canonical_id="c-same",
                 model=TITAN,
                 vector=[1.0, 0.0],
+                person_id=candidate,
+            )
+
+        scores = _match(session, probe, model=NOVA)
+
+    assert set(scores) == {"c-same"}
+    assert abs(scores["c-same"] - 0.6) < 1e-9
+
+
+def test_matching_reads_comparable_rows_behind_newer_rows_at_another_length() -> None:
+    # The same model after an output-size change: newer rows at another length must not
+    # take the per-entity slots of the rows the probe can be compared with.
+    with _session() as session:
+        project_id, article_id = _matching_setup(session)
+        probe = _person_doc(
+            session,
+            project_id=project_id,
+            article_id=article_id,
+            canonical_id=None,
+            model=NOVA,
+            vector=[1.0, 0.0],
+        )
+        candidate = _person_doc(
+            session,
+            project_id=project_id,
+            article_id=article_id,
+            canonical_id="c-same",
+            model=NOVA,
+            vector=[0.6, 0.8],
+        )
+        for _ in range(4):
+            _person_doc(
+                session,
+                project_id=project_id,
+                article_id=article_id,
+                canonical_id="c-same",
+                model=NOVA,
+                vector=[1.0, 0.0, 0.0],
                 person_id=candidate,
             )
 
@@ -561,3 +599,42 @@ def test_fixture_writes_the_model_and_length_with_the_vector() -> None:
         ).one()
 
     assert (model, dims) == (NOVA, 5)
+
+
+def test_article_writer_replaces_a_row_whose_recorded_length_is_wrong() -> None:
+    # The skip check uses the stored vector's real length, not the recorded number.
+    with _session() as session:
+        project_id = _bootstrap_project(session, org_slug="org-art-r", project_slug="proj-art-r")
+        article = SubstrateArticle(project_id=project_id, headline="H", text="B")
+        session.add(article)
+        session.commit()
+        session.refresh(article)
+        session.add(
+            SubstrateArticleEmbedding(
+                article_id=int(article.id),  # type: ignore[arg-type]
+                embedded_text="H\n\nB",
+                embedding_model="m",
+                embedding_dimensions=2,  # wrong: the stored vector has 3 values
+                embedding_ai_model_config_id="cfg-1",
+                embedding=json.dumps([0.1, 0.2, 0.3]),
+            )
+        )
+        session.commit()
+        summary = persist_article_embedding_after_db_output(
+            session,
+            article_id=int(article.id),  # type: ignore[arg-type]
+            consolidated={
+                "article_embedding": {
+                    "embedded_text": "H\n\nB",
+                    "embedding": [0.5, 0.5],
+                    "embedding_model": "m",
+                    "embedding_ai_model_config_id": "cfg-1",
+                }
+            },
+            policy="smart_merge",
+        )
+        row = session.exec(select(SubstrateArticleEmbedding)).one()
+
+    assert summary["status"] == "succeeded"
+    assert json.loads(str(row.embedding)) == [0.5, 0.5]
+    assert row.embedding_dimensions == 2

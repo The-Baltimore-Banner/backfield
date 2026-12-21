@@ -101,6 +101,7 @@ def _canonical_vectors(
     canonical_ids: Sequence[str],
     exclude_substrate_id: int,
     embedding_model: str,
+    lengths: set[int],
 ) -> dict[str, list[list[float]]]:
     doc = tables.doc_model
     substrate = tables.substrate_model
@@ -120,6 +121,9 @@ def _canonical_vectors(
             col(tables.substrate_canonical_column).in_(list(canonical_ids)),
             substrate.id != exclude_substrate_id,  # type: ignore[attr-defined]
             *_ready_filters(doc, embedding_model=embedding_model),
+            # Only the probes' lengths, before the per-entity limit, so rows at another output
+            # size never crowd out comparable ones. The scores below check the real length too.
+            col(doc.embedding_dimensions).in_(sorted(lengths)),  # type: ignore[attr-defined]
         )
         .subquery()
     )
@@ -163,6 +167,7 @@ def semantic_similarity_by_canonical(
         canonical_ids=canonical_ids,
         exclude_substrate_id=substrate_id,
         embedding_model=embedding_model,
+        lengths={len(probe) for probe in probes},
     )
     scores: dict[str, float] = {}
     for canonical_id, vectors in by_canonical.items():
