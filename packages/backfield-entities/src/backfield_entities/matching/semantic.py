@@ -117,7 +117,9 @@ def _canonical_vectors(
             doc.embedding.label("embedding"),  # type: ignore[attr-defined]
             func.row_number()
             .over(
-                partition_by=tables.substrate_canonical_column,
+                # Up to the limit per canonical and per length, so each probe length keeps its
+                # own comparable rows even when the probes themselves mix lengths.
+                partition_by=[tables.substrate_canonical_column, length_expr],
                 order_by=col(doc.id).desc(),  # type: ignore[attr-defined]
             )
             .label("rn"),

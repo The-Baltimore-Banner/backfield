@@ -360,6 +360,52 @@ def test_matching_reads_comparable_rows_behind_newer_rows_at_another_length() ->
     assert abs(scores["c-same"] - 0.6) < 1e-9
 
 
+def test_matching_keeps_comparable_rows_for_each_probe_length() -> None:
+    # During an output-size change the mention's own documents can mix lengths. Newer rows at
+    # one probe length must not take the slots of comparable rows at the other.
+    with _session() as session:
+        project_id, article_id = _matching_setup(session)
+        probe = _person_doc(
+            session,
+            project_id=project_id,
+            article_id=article_id,
+            canonical_id=None,
+            model=NOVA,
+            vector=[1.0, 0.0],
+        )
+        _person_doc(
+            session,
+            project_id=project_id,
+            article_id=article_id,
+            canonical_id=None,
+            model=NOVA,
+            vector=[1.0, 0.0, 0.0],
+            person_id=probe,
+        )
+        candidate = _person_doc(
+            session,
+            project_id=project_id,
+            article_id=article_id,
+            canonical_id="c-same",
+            model=NOVA,
+            vector=[0.6, 0.8],
+        )
+        for _ in range(3):
+            _person_doc(
+                session,
+                project_id=project_id,
+                article_id=article_id,
+                canonical_id="c-same",
+                model=NOVA,
+                vector=[0.0, 1.0, 0.0],
+                person_id=candidate,
+            )
+
+        scores = _match(session, probe, model=NOVA)
+
+    assert abs(scores["c-same"] - 0.6) < 1e-9
+
+
 # --- Article semantic search ------------------------------------------------------------
 
 
