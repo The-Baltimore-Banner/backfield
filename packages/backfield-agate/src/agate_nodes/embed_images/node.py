@@ -91,19 +91,27 @@ def _load_image_for_model(image_obj: dict[str, Any]) -> tuple[ModelImage | None,
 
 
 _MAX_REASON_CHARS = 200
-# Long base64 runs (inline image data) never belong in a warning.
-_BASE64_RUN = re.compile(r"[A-Za-z0-9+/=]{80,}")
+_REDACTED = "[redacted]"
+# Patterns removed from a warning: credentials after "Bearer", URL query strings (signed URLs),
+# and any long unbroken token (API keys, session tokens, base64 image data).
+_REDACTIONS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"(?i)bearer\s+\S+"),
+    re.compile(r"\?[^\s\"']+"),
+    re.compile(r"[A-Za-z0-9_\-+/=.:]{24,}"),
+)
 
 
 def _short_reason(exc: BaseException) -> str:
     """Name the failure for a warning: the underlying exception class and a short message.
 
     ``call_llm`` wraps the provider error ("LLM call failed after N attempts: ..."), so the class
-    of the original error comes from ``__cause__`` when there is one.
+    of the original error comes from ``__cause__`` when there is one. Anything that can carry a
+    secret or image data (long tokens, URL query strings, bearer credentials) is redacted.
     """
     root = exc.__cause__ if exc.__cause__ is not None else exc
     message = " ".join(str(root).split())
-    message = _BASE64_RUN.sub("[data omitted]", message)
+    for pattern in _REDACTIONS:
+        message = pattern.sub(_REDACTED, message)
     if len(message) > _MAX_REASON_CHARS:
         message = message[:_MAX_REASON_CHARS].rstrip() + "..."
     return f"{type(root).__name__}: {message}" if message else type(root).__name__
@@ -141,28 +149,40 @@ def _describe_with_text_fallback(
     it wrote before images were sent. When no image could be attached, there is one text-only
     call and no retry. When every call fails, the error text is the description, as before.
     """
-    warnings: list[str] = []
+    image_failure: str | None = None
     if model_image is not None:
         try:
             text = _call_description_model(
                 image_prompt, model=model, model_config_id=model_config_id, image=model_image
             )
-            return text, True, warnings
+            return text, True, []
         except Exception as exc:
-            warnings.append(
-                f"Image at index {index}: image description failed ({_short_reason(exc)}); "
-                "described from text only."
-            )
+            image_failure = _short_reason(exc)
     try:
         text = _call_description_model(
             text_prompt, model=model, model_config_id=model_config_id, image=None
         )
-        return text, False, warnings
     except Exception as exc:
+        warnings: list[str] = []
+        if image_failure is not None:
+            warnings.append(
+                f"Image at index {index}: image description failed ({image_failure}); "
+                "the text-only retry failed too."
+            )
         warnings.append(
             f"Image at index {index}: the description model call failed: {_short_reason(exc)}"
         )
         return f"Error generating description: {exc}", False, warnings
+    if image_failure is not None:
+        return (
+            text,
+            False,
+            [
+                f"Image at index {index}: image description failed ({image_failure}); "
+                "described from text only."
+            ],
+        )
+    return text, False, []
 
 
 def run_embed_images(params: dict[str, Any], inputs: dict[str, Any]) -> dict[str, Any]:

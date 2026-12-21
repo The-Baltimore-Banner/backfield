@@ -262,18 +262,29 @@ def test_text_only_fallback_keeps_a_custom_prompt(monkeypatch: pytest.MonkeyPatc
     ]
 
 
-def test_fallback_warning_omits_inline_image_data(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_fallback_warning_omits_image_data_and_secrets(monkeypatch: pytest.MonkeyPatch) -> None:
     _patch_node_dependencies(monkeypatch, load_image=lambda **_kwargs: _SENT_IMAGE)
-    leaked = "data:image/jpeg;base64," + "QUJD" * 100
-    monkeypatch.setattr(
-        node_module, "call_llm", _ImageRefusingLLM(RuntimeError(f"bad request body {leaked}"))
+    leaks = [
+        "QUJD" * 100,  # inline base64 image data
+        "sk-proj-AbCdEf0123456789AbCdEf0123456789",  # API key
+        "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.c2lnbmF0dXJl",  # session token
+        "X-Amz-Signature=0123456789abcdef",  # signed URL query
+        "Bearer abc.def.ghi",
+    ]
+    message = (
+        f"bad request body data:image/jpeg;base64,{leaks[0]} key={leaks[1]} token {leaks[2]} "
+        f"url https://bucket.example.com/a.jpg?{leaks[3]} header Authorization: {leaks[4]}"
     )
+    monkeypatch.setattr(node_module, "call_llm", _ImageRefusingLLM(RuntimeError(message)))
 
     output = run_embed_images({}, {"node-2": dict(_IMAGE_INPUT)})
 
     warning = output["warnings"][0]
-    assert "QUJDQUJD" not in warning
-    assert "[data omitted]" in warning
+    for leak in leaks:
+        assert leak not in warning, leak
+    assert "abc.def.ghi" not in warning
+    assert warning.startswith("Image at index 0: image description failed (RuntimeError: ")
+    assert "[redacted]" in warning
     assert len(warning) < 400
 
 
@@ -295,7 +306,7 @@ def test_node_keeps_the_error_text_when_both_calls_fail(monkeypatch: pytest.Monk
     assert row["vision_input"] is False
     assert output["warnings"] == [
         "Image at index 0: image description failed (RuntimeError: model unavailable); "
-        "described from text only.",
+        "the text-only retry failed too.",
         "Image at index 0: the description model call failed: RuntimeError: model unavailable",
     ]
 
