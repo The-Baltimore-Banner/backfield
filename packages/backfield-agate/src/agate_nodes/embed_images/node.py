@@ -92,26 +92,47 @@ def _load_image_for_model(image_obj: dict[str, Any]) -> tuple[ModelImage | None,
 
 _MAX_REASON_CHARS = 200
 _REDACTED = "[redacted]"
-# Patterns removed from a warning: credentials after "Bearer", URL query strings (signed URLs),
-# and any long unbroken token (API keys, session tokens, base64 image data).
-_REDACTIONS: tuple[re.Pattern[str], ...] = (
-    re.compile(r"(?i)bearer\s+\S+"),
-    re.compile(r"\?[^\s\"']+"),
-    re.compile(r"[A-Za-z0-9_\-+/=.:]{24,}"),
+# A warning quotes only plain words from an error message. Anything else (numbers, keys, tokens,
+# URLs, base64 image data) is replaced, so a provider message cannot leak a secret.
+_PLAIN_WORD = re.compile(r"[A-Za-z]{1,30}")
+_EDGE_PUNCTUATION = "\"'()[]{}<>,.;:!?"
+# The word after one of these is a credential, even when it looks like a plain word.
+_CREDENTIAL_WORDS = frozenset(
+    {"bearer", "basic", "key", "token", "secret", "password", "passwd", "signature", "credential"}
 )
+_CASE_CHANGE = re.compile(r"[a-z][A-Z]")
+
+
+def _plain_word(word: str) -> bool:
+    core = word.strip(_EDGE_PUNCTUATION)
+    if not core or _PLAIN_WORD.fullmatch(core) is None:
+        return False
+    # Random-looking strings (base64, keys) switch case often; words and class names do not.
+    return len(_CASE_CHANGE.findall(core)) < 2
+
+
+def _safe_message(message: str) -> str:
+    words: list[str] = []
+    after_credential_word = False
+    for word in message.split():
+        core = word.strip(_EDGE_PUNCTUATION).lower()
+        safe = _plain_word(word) and not after_credential_word
+        replacement = word if safe else _REDACTED
+        if not (replacement == _REDACTED and words and words[-1] == _REDACTED):
+            words.append(replacement)
+        after_credential_word = any(core.startswith(name) for name in _CREDENTIAL_WORDS)
+    return " ".join(words)
 
 
 def _short_reason(exc: BaseException) -> str:
     """Name the failure for a warning: the underlying exception class and a short message.
 
     ``call_llm`` wraps the provider error ("LLM call failed after N attempts: ..."), so the class
-    of the original error comes from ``__cause__`` when there is one. Anything that can carry a
-    secret or image data (long tokens, URL query strings, bearer credentials) is redacted.
+    of the original error comes from ``__cause__`` when there is one. Only plain words of the
+    message are kept; numbers, keys, tokens, URLs, and image data become ``[redacted]``.
     """
     root = exc.__cause__ if exc.__cause__ is not None else exc
-    message = " ".join(str(root).split())
-    for pattern in _REDACTIONS:
-        message = pattern.sub(_REDACTED, message)
+    message = _safe_message(str(root))
     if len(message) > _MAX_REASON_CHARS:
         message = message[:_MAX_REASON_CHARS].rstrip() + "..."
     return f"{type(root).__name__}: {message}" if message else type(root).__name__

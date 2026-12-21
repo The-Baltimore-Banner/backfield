@@ -270,10 +270,14 @@ def test_fallback_warning_omits_image_data_and_secrets(monkeypatch: pytest.Monke
         "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.c2lnbmF0dXJl",  # session token
         "X-Amz-Signature=0123456789abcdef",  # signed URL query
         "Bearer abc.def.ghi",
+        "api_key=secret123",
+        "dXNlcjpwYXNz",  # Basic credentials
+        "hunter",  # a plain word that follows a credential word
     ]
     message = (
         f"bad request body data:image/jpeg;base64,{leaks[0]} key={leaks[1]} token {leaks[2]} "
-        f"url https://bucket.example.com/a.jpg?{leaks[3]} header Authorization: {leaks[4]}"
+        f"url https://bucket.example.com/a.jpg?{leaks[3]} header Authorization: {leaks[4]} "
+        f"{leaks[5]} Authorization: Basic {leaks[6]} password {leaks[7]}"
     )
     monkeypatch.setattr(node_module, "call_llm", _ImageRefusingLLM(RuntimeError(message)))
 
@@ -328,3 +332,10 @@ def test_no_retry_when_no_image_was_attached(monkeypatch: pytest.MonkeyPatch) ->
 
     assert [call["images"] for call in calls] == [None]
     assert output["image_embeddings"][0]["vision_input"] is False
+
+
+def test_short_reason_keeps_a_plain_provider_message() -> None:
+    cause = BadRequestError("The model does not support image input.")
+    assert node_module._short_reason(_wrapped(cause)) == (
+        "BadRequestError: The model does not support image input."
+    )
