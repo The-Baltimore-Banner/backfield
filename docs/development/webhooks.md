@@ -10,8 +10,9 @@ policy, and operations.
 
 Everything below is gated by `BACKFIELD_WEBHOOKS_ENABLED` (off by default in
 production until the scheduled recovery pass and delivery alerts are deployed).
-The local Compose stack enables it, together with
-`BACKFIELD_WEBHOOK_ALLOW_PRIVATE_DESTINATIONS=1` so local receivers work.
+The local Compose stack enables it, and sets
+`BACKFIELD_WEBHOOK_ALLOW_PRIVATE_DESTINATIONS=development` so local receivers work in development
+mode (see [Destination policy](#destination-policy-ssrf)).
 When the gate is off, no events or deliveries are recorded; run-attempt article
 snapshots are still materialized because the public run-articles endpoint
 depends on them.
@@ -175,6 +176,17 @@ Enforced at save time and re-checked on **every** delivery attempt
 - HTTPS only outside local development; no embedded credentials or fragments.
 - Hostnames are re-resolved per attempt; private, loopback, link-local,
   multicast, reserved, and metadata-service addresses are rejected.
+- `BACKFIELD_WEBHOOK_ALLOW_PRIVATE_DESTINATIONS` relaxes the two rules above
+  (it allows `http` and private addresses):
+  - unset or `0`: off (the application default).
+  - `development`: on only in development mode (`BACKFIELD_ENV` unset, blank,
+    or `development`). Local Compose sets this value, so the stack refuses
+    private destinations when `BACKFIELD_ENV` names a deployment.
+  - `1`: on in every environment. To turn private destinations on outside
+    development, set `BACKFIELD_WEBHOOK_ALLOW_PRIVATE_DESTINATIONS=1` in the
+    root `.env` (or the service environment) of the Core API and the worker.
+    Do this only for a controlled receiver: a private address can reach
+    internal services, such as a cloud instance metadata endpoint.
 - Redirects are never followed; connection/read/total timeouts and response
   size are bounded (`apps/worker/src/worker/webhooks/sender.py`).
 - Logs and stored failure summaries never contain secrets, raw bodies, or

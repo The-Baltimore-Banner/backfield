@@ -18,7 +18,11 @@ working code defaults—override when diagnosing capacity, rate limits, or soft-
 - `BACKFIELD_CLIENT`: trusted deployment slug used as the EMF `Client` dimension. Required when
   application metrics are enabled; see [`observability.md`](observability.md).
 - `BACKFIELD_ENV`: deployment label on structured log lines; defaults to `development`. Core API
-  also uses `BACKFIELD_ENV=production` to apply production cookie behavior.
+  also uses `BACKFIELD_ENV=production` to apply production cookie behavior. Unset, blank, or
+  `development` is **development mode**; every other label (`production`, `staging`, `test`, …) is a
+  deployment. Outside development mode, the APIs and the worker refuse to start without their
+  secrets or with a public development value (see
+  [Authentication and encryption](#authentication-and-encryption)). Set it in every deployment.
 - `BACKFIELD_HTTP_PATH_PREFIX`: optional prefix stripped before API routing, such as `/api/agate`
   or `/api/stylebook`.
 - `APP_VERSION`, `GIT_SHA`, `BUILD_TIME`: build identity returned by API `/version` and emitted at
@@ -61,9 +65,8 @@ traffic directly to PostgreSQL.
   It protects project and organization integration secrets.
 - `SESSION_SECRET`: **required** signing key shared by every service that verifies the session
   cookie. There is no built-in application default; unset or empty values fail when creating or
-  verifying session tokens (not at package import). Local Compose may inject a development default
-  when the variable is absent from the host environment; `backfield init` generates a value into
-  `.env`. Never reuse Compose development defaults outside local development.
+  verifying session tokens (not at package import). `backfield init` generates a value into
+  `.env`.
 - `SESSION_COOKIE_DOMAIN`: **optional**. When unset or blank, Core API omits the cookie `Domain`
   attribute (host-only cookies). Set it only when sibling hosts must share a session (for example
   a production cookie domain consumed by a separate deployment system). The tenant Playground
@@ -71,8 +74,25 @@ traffic directly to PostgreSQL.
   Stylebook APIs include the signed-in session.
 - `SERVICE_API_TOKEN`: Bearer token for service-to-service access (comma-separated for multiple).
 
-Never use Compose development defaults in a deployed environment. An empty environment value is not
-equivalent to an unset value and can mask a safe local default with an unusable secret.
+Local Compose loads public development values for these three keys from `infra/development.env`,
+then the root `.env`, so a value in the root `.env` always wins. The development values are in the
+repository and protect nothing. Compose sets none of the three keys under `environment:`, so the
+root `.env` value reaches the containers with or without `--env-file`; a value exported only in your
+shell does not.
+
+Startup check outside development mode (`BACKFIELD_ENV` set to anything but `development`):
+
+- Agate API, Core API, and Stylebook API need all three keys. The worker needs
+  `MASTER_ENCRYPTION_KEY` and `SERVICE_API_TOKEN`.
+- A service stops at startup when a key it needs is unset or blank, or when any of the three keys
+  has a public development value from `infra/development.env` (for `SERVICE_API_TOKEN`, any token in
+  the list). The error names each key and never prints a value.
+- In local Compose, a key missing from the root `.env` falls back to the development value, so the
+  error then says the key has the public development value. Put a private value in the root `.env`.
+- Run the same check by hand with `python -m backfield_auth.deployment_secrets <service>`.
+
+An empty environment value is not equivalent to an unset value: a blank line in the root `.env`
+overrides the development value with an unusable secret.
 
 ### Redis and Celery (core)
 
@@ -234,8 +254,13 @@ This flag does **not** create users or administrators. Provision the first admin
   Defaults to `1` in Compose; set `0` for sequential topological execution.
 - `BACKFIELD_STRICT_CANONICAL_GATES`: deterministic autolink safeguards are enabled when unset or
   set to `1`. Set `0` only for diagnosis.
-- `BACKFIELD_WEBHOOKS_ENABLED` / `BACKFIELD_WEBHOOK_ALLOW_PRIVATE_DESTINATIONS`: webhook delivery
-  controls (local Compose enables both; keep private destinations off outside local testing).
+- `BACKFIELD_WEBHOOKS_ENABLED`: webhook delivery gate (local Compose enables it).
+- `BACKFIELD_WEBHOOK_ALLOW_PRIVATE_DESTINATIONS`: allows `http`, localhost, and private webhook
+  destinations. Unset or `0` refuses them. `development` allows them only in development mode;
+  local Compose sets this value in `infra/development.env`, so private destinations are off when
+  `BACKFIELD_ENV` names a deployment. `1` allows them in any environment; set it in the root `.env`
+  only for a controlled receiver on a private network (see
+  [`webhooks.md`](../development/webhooks.md#destination-policy-ssrf)).
 
 ## Advanced
 

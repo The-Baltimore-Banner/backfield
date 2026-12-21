@@ -97,7 +97,8 @@ The webhook smoke starts a local HTTP callback receiver, creates and verifies a
 webhook endpoint, runs a subscribed flow, checks the signed delivery, retry
 classification against a failing receiver, the public event feed, and the
 run-articles endpoint. It needs the local Compose defaults
-(`BACKFIELD_WEBHOOKS_ENABLED=1`, `BACKFIELD_WEBHOOK_ALLOW_PRIVATE_DESTINATIONS=1`)
+(`BACKFIELD_WEBHOOKS_ENABLED=1`, and private destinations allowed: Compose sets
+`BACKFIELD_WEBHOOK_ALLOW_PRIVATE_DESTINATIONS=development`, so leave `BACKFIELD_ENV` unset)
 and containers that can reach the host via `host.docker.internal` (override with
 `SMOKE_WEBHOOK_CALLBACK_HOST`). See
 [`webhooks.md`](webhooks.md) for the delivery contract. It is deterministic —

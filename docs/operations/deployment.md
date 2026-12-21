@@ -182,7 +182,9 @@ or validated SemVer alias backed by a complete manifest.
 For an external deployment system only (not supported as in-repo self-hosting):
 
 1. fetch and validate the selected artifact manifest
-2. provision runtime secrets and connectivity (`SESSION_SECRET` required; no built-in default)
+2. provision runtime secrets and connectivity: set `BACKFIELD_ENV` to the deployment label and
+   private `MASTER_ENCRYPTION_KEY`, `SESSION_SECRET`, and `SERVICE_API_TOKEN` values (services refuse
+   to start without them outside development mode)
 3. run `backfield-migrate` with `BACKFIELD_DATABASE_URL_DIRECT`
 4. run `backfield-seed --admin-email … --admin-password-file …`
 5. run `backfield organization create …` once for each additional explicitly configured tenant

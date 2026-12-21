@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 
 from api.routers import graphs, health, nodes, projects, runs, templates
+from backfield_auth.deployment_secrets import require_deployment_secrets
 from backfield_auth.path_prefix import install_path_prefix
 from backfield_auth.request_logging_middleware import RequestLoggingMiddleware
 from backfield_auth.structured_logging import configure_structured_logging
@@ -12,6 +13,8 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 configure_structured_logging("agate-api")
+# Outside development mode, refuse missing or public development secrets.
+require_deployment_secrets("agate-api")
 
 UI_ORIGIN = os.getenv("UI_ORIGIN", "http://localhost:5173")
 if UI_ORIGIN.startswith("http://localhost") or UI_ORIGIN.startswith("http://127.0.0.1"):

@@ -27,8 +27,20 @@ def _env_first(*names: str, default: str | None = None) -> str | None:
     return default
 
 
+DEVELOPMENT_ENVIRONMENT = "development"
+
+
 def read_environment() -> str:
-    return _env_first("BACKFIELD_ENV", default="development") or "development"
+    return _env_first("BACKFIELD_ENV", default=DEVELOPMENT_ENVIRONMENT) or DEVELOPMENT_ENVIRONMENT
+
+
+def is_development_environment() -> bool:
+    """Whether this process runs in local development mode.
+
+    Development mode is ``BACKFIELD_ENV`` unset, blank, or ``development`` (any letter case).
+    Every other label, such as ``production`` or ``staging``, is a deployment.
+    """
+    return read_environment().lower() == DEVELOPMENT_ENVIRONMENT
 
 
 def read_runtime_identity(service_name: str) -> RuntimeIdentity:

@@ -135,10 +135,12 @@ Configure model credentials in **Settings → AI models** and geocoding, search,
 object-storage credentials in **Settings → Integrations** rather than adding provider API keys to
 `.env`.
 
-Local Compose may supply development defaults for `MASTER_ENCRYPTION_KEY`, `SESSION_SECRET`, and
-`SERVICE_API_TOKEN` when they are absent. Application code requires a non-empty `SESSION_SECRET`
-when services start without that Compose default path. Do not reuse Compose defaults outside local
-development. An explicitly blank value in `.env` overrides a Compose default.
+Local Compose loads public development values for `MASTER_ENCRYPTION_KEY`, `SESSION_SECRET`, and
+`SERVICE_API_TOKEN` from `infra/development.env`; a value in the root `.env` wins. Local development
+needs no extra step: leave `BACKFIELD_ENV` unset. When `BACKFIELD_ENV` names a deployment (anything
+but `development`), the APIs and the worker refuse to start with a missing key or a development
+value; see [runtime configuration](../operations/runtime-configuration.md#authentication-and-encryption).
+An explicitly blank value in `.env` overrides a development value.
 
 ## Stack commands
 
