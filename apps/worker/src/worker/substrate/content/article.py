@@ -370,6 +370,8 @@ def _sync_images(session: Session, *, article_id: int, consolidated: dict[str, A
         caption_str = str(caption).strip() if isinstance(caption, str) else None
         if caption_str == "":
             caption_str = None
+        credit = raw.get("credit")
+        credit_str = (credit.strip() or None) if isinstance(credit, str) else None
 
         row = session.exec(
             select(SubstrateImage).where(
@@ -384,11 +386,13 @@ def _sync_images(session: Session, *, article_id: int, consolidated: dict[str, A
                     image_id=image_id_str,
                     url=url_str,
                     caption=caption_str,
+                    credit=credit_str,
                 )
             )
         else:
             row.url = url_str
             row.caption = caption_str
+            row.credit = credit_str
             session.add(row)
 
     session.flush()

@@ -85,6 +85,7 @@ class SubstrateImage(SQLModel, table=True):
     image_id: str = Field(sa_column=Column(Text, nullable=False, index=True))
     url: str = Field(sa_column=Column(Text, nullable=False))
     caption: str | None = Field(default=None, sa_column=Column(Text, nullable=True))
+    credit: str | None = Field(default=None, sa_column=Column(Text, nullable=True))
     created_at: datetime = Field(
         sa_column=Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
     )

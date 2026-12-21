@@ -1,4 +1,4 @@
-"""EmbedImages node — text description + embedding per image (no vision input)."""
+"""EmbedImages node — a description of each image from a vision model, then an embedding."""
 
 from __future__ import annotations
 
@@ -6,17 +6,19 @@ from typing import Any
 
 from agate_utils.llm import call_llm
 from backfield_ai.embeddings import EmbeddingConfigurationError, embed_texts_for_model_config
+from backfield_ai.image_input import ImageInputError, ModelImage, load_model_image
 from sqlmodel import Session
 
 from agate_nodes.embed_images.descriptions import (
-    DEFAULT_PROMPT,
     build_description_prompt,
     image_text_fields,
+    resolve_prompt,
 )
 from agate_nodes.embed_images.images import (
     extract_images,
     find_article_text,
     flatten_input,
+    image_credit,
     resolve_image_id,
 )
 
@@ -73,11 +75,24 @@ def _resolve_embedding_model_config_id(params: dict[str, Any], project_id: int) 
         return resolve_semantic_embedding_model_config_id(session, project_id)
 
 
+def _load_image_for_model(image_obj: dict[str, Any]) -> tuple[ModelImage | None, str | None]:
+    """Return the size-bounded image to send to the model, or None and the reason it failed."""
+    url = image_obj.get("url")
+    base64_data = image_obj.get("base64")
+    try:
+        model_image = load_model_image(
+            url=url if isinstance(url, str) else None,
+            base64_data=base64_data if isinstance(base64_data, str) else None,
+        )
+    except ImageInputError as exc:
+        return None, str(exc)
+    return model_image, None
+
+
 def run_embed_images(params: dict[str, Any], inputs: dict[str, Any]) -> dict[str, Any]:
     flattened = flatten_input(inputs if isinstance(inputs, dict) else {})
     images = extract_images(flattened)
 
-    prompt = str(params.get("prompt") or DEFAULT_PROMPT).strip() or DEFAULT_PROMPT
     article_text = find_article_text(flattened)
 
     if not images:
@@ -105,6 +120,7 @@ def run_embed_images(params: dict[str, Any], inputs: dict[str, Any]) -> dict[str
 
     descriptions: list[str] = []
     prepared: list[dict[str, Any]] = []
+    warnings: list[str] = []
 
     for index, image_obj in enumerate(images):
         if not isinstance(image_obj, dict):
@@ -113,9 +129,15 @@ def run_embed_images(params: dict[str, Any], inputs: dict[str, Any]) -> dict[str
         if not isinstance(image_input, str) or not image_input.strip():
             raise ValueError(f"Image at index {index} must have a url or base64 field.")
 
+        model_image, image_error = _load_image_for_model(image_obj)
+        if image_error:
+            warnings.append(
+                f"Image at index {index} was described from its text only: {image_error}"
+            )
+
         caption, alt, existing_description = image_text_fields(image_obj)
         description_prompt = build_description_prompt(
-            prompt,
+            resolve_prompt(params.get("prompt"), image_attached=model_image is not None),
             caption=caption,
             alt=alt,
             description=existing_description,
@@ -128,6 +150,7 @@ def run_embed_images(params: dict[str, Any], inputs: dict[str, Any]) -> dict[str
                 model=description_model,
                 force_json=False,
                 model_config_id=description_config_id,
+                images=[model_image] if model_image is not None else None,
             )
         except Exception as exc:
             generated_text = f"Error generating description: {exc}"
@@ -138,6 +161,10 @@ def run_embed_images(params: dict[str, Any], inputs: dict[str, Any]) -> dict[str
         result_data["image_id"] = image_id
         result_data["generated_text"] = generated_text.strip()
         result_data["description_model"] = description_model
+        result_data["vision_input"] = model_image is not None
+        credit = image_credit(image_obj)
+        if credit:
+            result_data["credit"] = credit
         if description_config_id:
             result_data["description_ai_model_config_id"] = description_config_id
         prepared.append(result_data)
@@ -187,6 +214,7 @@ def run_embed_images(params: dict[str, Any], inputs: dict[str, Any]) -> dict[str
             "id": row.get("id") or row.get("image_id"),
             "url": row.get("url"),
             "caption": row.get("caption"),
+            "credit": row.get("credit"),
         }
         for row in results
         if isinstance(row.get("url"), str) and row["url"].strip()
@@ -195,4 +223,6 @@ def run_embed_images(params: dict[str, Any], inputs: dict[str, Any]) -> dict[str
     output: dict[str, Any] = {"image_embeddings": results}
     if substrate_images:
         output["images"] = substrate_images
+    if warnings:
+        output["warnings"] = warnings
     return output

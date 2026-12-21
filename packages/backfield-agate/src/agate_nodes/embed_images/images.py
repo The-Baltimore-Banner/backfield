@@ -7,6 +7,26 @@ from typing import Any
 
 from agate_runtime.upstream_input import flatten_upstream_inputs
 
+# Keys that mark a dict as an article or document, not an image. An article usually has a
+# ``url`` (its page), so a ``url`` key alone does not make a dict an image.
+ARTICLE_MARKER_KEYS: tuple[str, ...] = (
+    "headline",
+    "article_text",
+    "articleBody",
+    "article_body",
+    "richTextBody",
+    "rich_text",
+    "body",
+    "content",
+    "story",
+    "full_text",
+    "html",
+)
+
+# Keys that only an image object carries. A bare dict with a ``url`` is taken as an image only
+# when it also has one of these.
+IMAGE_METADATA_KEYS: tuple[str, ...] = ("caption", "alt", "credit")
+
 
 def resolve_image_id(image_obj: dict[str, Any]) -> str:
     """Stable substrate image key (matches worker ``_sync_images``)."""
@@ -24,6 +44,29 @@ def resolve_image_id(image_obj: dict[str, Any]) -> str:
 
 def is_valid_image_object(obj: Any) -> bool:
     return isinstance(obj, dict) and ("url" in obj or "base64" in obj)
+
+
+def is_bare_image_object(obj: dict[str, Any]) -> bool:
+    """Whether a dict outside an ``image`` / ``images`` key is itself an image.
+
+    It must have ``base64``, or a ``url`` plus image metadata (caption, alt, or credit). A dict
+    with article fields (headline, body) is never an image: its ``url`` is the article page.
+    """
+    if "image" in obj or "images" in obj:
+        return False
+    if any(key in obj for key in ARTICLE_MARKER_KEYS):
+        return False
+    if "base64" in obj:
+        return True
+    return "url" in obj and any(key in obj for key in IMAGE_METADATA_KEYS)
+
+
+def image_credit(image_obj: dict[str, Any]) -> str | None:
+    """Return the image credit (photographer or source) when the input has one."""
+    credit = image_obj.get("credit")
+    if isinstance(credit, str) and credit.strip():
+        return credit.strip()
+    return None
 
 
 def get_image_key(image_obj: dict[str, Any]) -> str:
@@ -59,7 +102,7 @@ def _extract_images_recursive(
                         seen_keys.add(img_key)
                         images.append(image_data)
 
-        if ("url" in obj or "base64" in obj) and "image" not in obj and "images" not in obj:
+        if is_bare_image_object(obj):
             img_key = get_image_key(obj)
             if img_key not in seen_keys:
                 seen_keys.add(img_key)

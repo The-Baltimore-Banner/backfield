@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import logging
 import time
+from collections.abc import Sequence
 from decimal import Decimal
+from typing import Any
 
 from backfield_ai.catalog_runtime import resolve_llm_auth_for_model_config
 from backfield_ai.completion import LiteLLMCompletionRejectedError, completion_text_sync
@@ -13,6 +15,7 @@ from backfield_ai.constants import (
     DEFAULT_AI_CURRENCY,
     DEFAULT_LLM_MODEL,
 )
+from backfield_ai.image_input import ModelImage
 from backfield_ai.json_clean import clean_json_response_text
 from backfield_ai.litellm_model import uses_ambient_aws_credentials
 from backfield_ai.system_messages import merge_system_messages
@@ -63,6 +66,22 @@ def _pick_litellm_auth(
     return openai_key, None
 
 
+def build_user_content(
+    prompt: str, images: Sequence[ModelImage] | None
+) -> str | list[dict[str, Any]]:
+    """Return the user message content: the prompt alone, or the prompt then one part per image.
+
+    Images go as inline base64 ``image_url`` parts. LiteLLM maps that shape to every provider it
+    routes to, including the Bedrock Converse ``image`` block, which takes bytes and not a URL.
+    """
+    if not images:
+        return prompt
+    parts: list[dict[str, Any]] = [{"type": "text", "text": prompt}]
+    for image in images:
+        parts.append({"type": "image_url", "image_url": {"url": image.data_url()}})
+    return parts
+
+
 def call_llm_tracked_sync(
     prompt: str,
     model: str | None,
@@ -83,6 +102,7 @@ def call_llm_tracked_sync(
     allow_max_tokens_bump: bool = True,
     reasoning_effort: str | None = None,
     bedrock_api_key: str | None = None,
+    images: Sequence[ModelImage] | None = None,
 ) -> str:
     if not prompt:
         raise ValueError("Prompt cannot be empty")
@@ -114,9 +134,9 @@ def call_llm_tracked_sync(
         system_message, project_system_prompt, force_json=force_json
     )
 
-    messages: list[dict[str, str]] = [
+    messages: list[dict[str, Any]] = [
         {"role": "system", "content": system_message},
-        {"role": "user", "content": prompt},
+        {"role": "user", "content": build_user_content(prompt, images)},
     ]
 
     if catalog_api_key:
@@ -146,13 +166,14 @@ def call_llm_tracked_sync(
     for attempt_idx in range(max_retries):
         try:
             logger.info(
-                "LiteLLM attempt %s/%s model=%s prompt_chars=%d system_chars=%d "
+                "LiteLLM attempt %s/%s model=%s prompt_chars=%d system_chars=%d images=%d "
                 "max_tokens=%s force_json=%s timeout_s=%s model_config_id=%s",
                 attempt_idx + 1,
                 max_retries,
                 lm_model,
                 prompt_chars,
                 sys_chars,
+                len(images or ()),
                 max_tokens,
                 force_json,
                 timeout,

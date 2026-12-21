@@ -32,7 +32,7 @@ NODE_CONTRIBUTION_KEYS: dict[str, frozenset[str]] = {
     "ArticleMetadata": frozenset({"article_metadata"}),
     "CustomExtract": frozenset({"custom_records", "extraction_diagnostics"}),
     "DocumentChunker": frozenset({"chunking_summary"}),
-    "EmbedImages": frozenset({"image_embeddings"}),
+    "EmbedImages": frozenset({"image_embeddings", "warnings"}),
     "EmbedText": frozenset({"article_embedding"}),
     "PlaceExtract": frozenset({"locations", "extraction_diagnostics"}),
     "ProcessingGuard": frozenset({"processing_guard"}),

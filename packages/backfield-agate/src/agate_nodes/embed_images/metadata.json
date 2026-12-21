@@ -1,7 +1,7 @@
 {
   "type": "EmbedImages",
   "label": "Embed Images",
-  "description": "Write a text description for each image from caption and article context, then embed those descriptions for search and analysis.",
+  "description": "Look at each image and write a description of it, using its caption and the article for names and context, then embed those descriptions for search and analysis. Choose a description model that can read images.",
   "category": "embedding",
   "icon": "Image",
   "color": "bg-orange-500",
@@ -24,7 +24,7 @@
     }
   ],
   "defaultParams": {
-    "prompt": "Write a clear, detailed description of the image using only the caption and article context provided. Do not invent visual details that are not supported by the context.",
+    "prompt": "Write a clear, detailed description of the attached image. Describe what is visible: people, setting, objects, actions, and any text in the image. Use the caption and article context to name people, places, and events, but do not state as visible anything that you cannot see in the image.",
     "descriptionModel": "",
     "descriptionAiModelConfigId": null,
     "embeddingModel": "",

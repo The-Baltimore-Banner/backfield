@@ -12,6 +12,7 @@ dependencies = [
     "litellm>=1.93.0",
     "backfield-db",
     "backfield-observability",
+    "pillow>=11.0.0",
 ]
 
 [project.urls]
