@@ -338,8 +338,8 @@ export function buildEditRoutingPatch(
           credential.integrationSecretId != null
             ? 'Put the model routing string back and save the new credential first. ' +
               'Then change the routing string in a second edit.'
-            : 'To change the model routing string, first choose a saved credential and save, ' +
-              'then change the routing string in a second edit.',
+            : 'Put the model routing string back, choose a saved credential, and save first. ' +
+              'Then change the routing string in a second edit.',
       }
     }
     patch.litellm_model = route

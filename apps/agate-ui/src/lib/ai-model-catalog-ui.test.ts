@@ -459,8 +459,8 @@ describe('edit form: Bedrock model with no saved credential', () => {
     expect(result).toEqual({
       ok: false,
       error:
-        'To change the model routing string, first choose a saved credential and save, ' +
-        'then change the routing string in a second edit.',
+        'Put the model routing string back, choose a saved credential, and save first. ' +
+        'Then change the routing string in a second edit.',
     })
   })
 
