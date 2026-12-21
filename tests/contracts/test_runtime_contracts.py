@@ -8,8 +8,13 @@ from backfield_db import (
     AgateProcessedItem,
     AgateRun,
     AgateTemplate,
+    BackfieldBoundary,
+    BackfieldBoundaryLayer,
+    BackfieldBoundaryLicense,
+    BackfieldBoundaryOverlap,
     BackfieldProject,
     BackfieldProjectSecret,
+    BackfieldUnitType,
     SubstrateArticle,
     SubstrateLocation,
 )
@@ -37,6 +42,17 @@ def test_backfield_project_tables_use_prefix():
 def test_substrate_tables_use_prefix():
     assert SubstrateArticle.__tablename__ == "substrate_article"
     assert SubstrateLocation.__tablename__ == "substrate_location"
+
+
+def test_boundary_store_tables_use_prefix():
+    tables = {
+        BackfieldBoundary.__tablename__,
+        BackfieldBoundaryLayer.__tablename__,
+        BackfieldBoundaryLicense.__tablename__,
+        BackfieldBoundaryOverlap.__tablename__,
+        BackfieldUnitType.__tablename__,
+    }
+    assert all(name.startswith("backfield_") for name in tables)
 
 
 def test_expected_indexes_exist():

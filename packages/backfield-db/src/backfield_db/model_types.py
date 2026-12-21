@@ -29,3 +29,17 @@ class PostgresGeometry(TypeDecorator):
                 Geometry(geometry_type="GEOMETRY", srid=4326, spatial_index=False)
             )
         return dialect.type_descriptor(Text())
+
+
+class PostgresMultiPolygon(TypeDecorator):
+    """Render a PostGIS ``MultiPolygon`` (SRID 4326) on Postgres and plain text elsewhere."""
+
+    impl = Text
+    cache_ok = True
+
+    def load_dialect_impl(self, dialect):
+        if dialect.name == "postgresql":
+            return dialect.type_descriptor(
+                Geometry(geometry_type="MULTIPOLYGON", srid=4326, spatial_index=False)
+            )
+        return dialect.type_descriptor(Text())
