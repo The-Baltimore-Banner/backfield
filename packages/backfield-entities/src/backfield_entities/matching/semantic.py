@@ -105,6 +105,12 @@ def _canonical_vectors(
 ) -> dict[str, list[list[float]]]:
     doc = tables.doc_model
     substrate = tables.substrate_model
+    # The real length on Postgres; elsewhere (SQLite tests) the recorded length, which every
+    # writer sets to the vector's own length. The scores below check the real length too.
+    if session.get_bind().dialect.name == "postgresql":
+        length_expr = func.vector_dims(doc.embedding)  # type: ignore[attr-defined]
+    else:
+        length_expr = col(doc.embedding_dimensions)  # type: ignore[attr-defined]
     ranked = (
         select(
             tables.substrate_canonical_column.label("canonical_id"),  # type: ignore[attr-defined]
@@ -122,8 +128,8 @@ def _canonical_vectors(
             substrate.id != exclude_substrate_id,  # type: ignore[attr-defined]
             *_ready_filters(doc, embedding_model=embedding_model),
             # Only the probes' lengths, before the per-entity limit, so rows at another output
-            # size never crowd out comparable ones. The scores below check the real length too.
-            col(doc.embedding_dimensions).in_(sorted(lengths)),  # type: ignore[attr-defined]
+            # size never crowd out comparable ones.
+            length_expr.in_(sorted(lengths)),
         )
         .subquery()
     )

@@ -155,6 +155,7 @@ def persist_image_embeddings_after_db_output(
             and existing is not None
             and existing.generated_text == generated_text
             and existing.embedding_model == model
+            and existing.embedding_dimensions == dimensions
             and _stored_length(existing.embedding) == dimensions
             and existing.embedding_ai_model_config_id == embedding_config_id
         ):

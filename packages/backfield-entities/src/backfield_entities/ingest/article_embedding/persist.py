@@ -92,6 +92,7 @@ def persist_article_embedding_after_db_output(
         and existing is not None
         and existing.embedded_text == embedded_text
         and existing.embedding_model == model
+        and existing.embedding_dimensions == dimensions
         and _stored_length(existing.embedding) == dimensions
         and existing.embedding_ai_model_config_id == config_id
     ):
