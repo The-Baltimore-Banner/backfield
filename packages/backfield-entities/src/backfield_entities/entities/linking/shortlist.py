@@ -19,16 +19,21 @@ def substrate_match_shortlist(
     stylebook_id: int,
     row: SubstrateMatchRow,
     limit: int,
-    include_semantic: bool = False,
+    semantic_embedding_model: str | None = None,
 ) -> MatchShortlist:
-    """Ranked canonical candidates for one mention, identical for ingest, UI, and review."""
+    """Ranked canonical candidates for one mention, identical for ingest, UI, and review.
+
+    The semantic channel runs only when ``semantic_embedding_model`` names the LiteLLM route of
+    the project's current semantic embedding model; it then compares only vectors from that
+    model.
+    """
     if isinstance(row, SubstrateLocation):
         return location_match_shortlist(
             session,
             stylebook_id=stylebook_id,
             location=row,
             limit=limit,
-            include_semantic=include_semantic,
+            semantic_embedding_model=semantic_embedding_model,
         )
     if isinstance(row, SubstratePerson):
         return person_match_shortlist(
@@ -36,12 +41,12 @@ def substrate_match_shortlist(
             stylebook_id=stylebook_id,
             person=row,
             limit=limit,
-            include_semantic=include_semantic,
+            semantic_embedding_model=semantic_embedding_model,
         )
     return organization_match_shortlist(
         session,
         stylebook_id=stylebook_id,
         organization=row,
         limit=limit,
-        include_semantic=include_semantic,
+        semantic_embedding_model=semantic_embedding_model,
     )

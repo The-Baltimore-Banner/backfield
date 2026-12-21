@@ -2,6 +2,13 @@
 
 from __future__ import annotations
 
+from typing import Any
+
+# ``config_json`` key on an embedding model row: the output size sent to LiteLLM as
+# ``dimensions`` (OpenAI ``text-embedding-3-*``, Amazon Nova and others accept it). Leave it
+# unset to use the model's default size.
+EMBEDDING_DIMENSIONS_CONFIG_KEY = "embedding_dimensions"
+
 
 def litellm_model_id(provider: str, provider_model_id: str) -> str:
     p = provider.strip().lower()
@@ -43,6 +50,23 @@ def uses_ambient_aws_credentials(litellm_model: str) -> bool:
     another provider's key.
     """
     return litellm_model.strip().lower().startswith("bedrock/")
+
+
+def embedding_dimensions_from_config(config_json: Any) -> int | None:
+    """Return the configured embedding output size, or ``None`` when the model default applies.
+
+    Raises ``ValueError`` when the value is set but is not a positive integer.
+    """
+    if not isinstance(config_json, dict):
+        return None
+    raw = config_json.get(EMBEDDING_DIMENSIONS_CONFIG_KEY)
+    if raw is None:
+        return None
+    if isinstance(raw, bool) or not isinstance(raw, int) or raw <= 0:
+        raise ValueError(
+            f"{EMBEDDING_DIMENSIONS_CONFIG_KEY} must be a positive integer, got {raw!r}.",
+        )
+    return raw
 
 
 def litellm_model_cost_lookup_keys(provider: str, provider_model_id: str) -> list[str]:

@@ -22,6 +22,8 @@ from sqlmodel import Session, select
 
 from tests.project_helpers import project_ownership_fields
 
+DEFAULT_TEST_EMBEDDING_ROUTE = "openai/text-embedding-3-small"
+
 
 def set_person_semantic_doc_embedding(
     session: Session,
@@ -29,17 +31,24 @@ def set_person_semantic_doc_embedding(
     document_id: int,
     vector: list[float],
     embedding_status: str = SEMANTIC_EMBEDDING_STATUS_READY,
+    embedding_model: str = DEFAULT_TEST_EMBEDDING_ROUTE,
 ) -> None:
-    """SQLite cannot persist list embeddings via ORM; write JSON via raw SQL."""
+    """SQLite cannot persist list embeddings via ORM; write JSON via raw SQL.
+
+    Like the indexer, record the embedding route and the vector's own length with the vector.
+    """
     session.connection().execute(
         text(
             "UPDATE substrate_person_semantic_document "
-            "SET embedding = :emb, embedding_status = :status "
+            "SET embedding = :emb, embedding_status = :status, "
+            "embedding_model = :model, embedding_dimensions = :dims "
             "WHERE id = :id"
         ),
         {
             "emb": json.dumps(vector),
             "status": embedding_status,
+            "model": embedding_model,
+            "dims": len(vector),
             "id": document_id,
         },
     )

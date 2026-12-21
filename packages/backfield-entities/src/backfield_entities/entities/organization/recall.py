@@ -327,7 +327,7 @@ def organization_match_shortlist(
     organization: SubstrateOrganization,
     limit: int = ORGANIZATION_RECALL_DEFAULT_LIMIT,
     extra_lookup_names: tuple[str, ...] = (),
-    include_semantic: bool = False,
+    semantic_embedding_model: str | None = None,
 ) -> MatchShortlist:
     """Shared matcher for a substrate organization: exact alias, label token, fuzzy text."""
     shortlist = MatchShortlist(entity_type="organization")
@@ -377,8 +377,9 @@ def organization_match_shortlist(
             entity_type="organization",
             substrate_id=int(organization.id),
             canonical_ids=sorted(candidate_rows),
+            embedding_model=semantic_embedding_model,
         )
-        if include_semantic and organization.id is not None
+        if semantic_embedding_model and organization.id is not None
         else {}
     )
 

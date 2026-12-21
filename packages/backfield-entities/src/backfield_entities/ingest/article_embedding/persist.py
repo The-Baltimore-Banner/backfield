@@ -10,6 +10,7 @@ from backfield_db import SubstrateArticleEmbedding
 from sqlmodel import Session, select
 
 from backfield_entities.ingest.db_output_settings import ReconciliationPolicy
+from backfield_entities.ingest.semantic_indexing.search import _coerce_embedding_vector
 
 ArticleEmbeddingPersistStatus = Literal["not_present", "skipped", "succeeded", "failed"]
 
@@ -64,8 +65,8 @@ def persist_article_embedding_after_db_output(
             "error": "article_embedding.embedding_model is required",
         }
 
-    dimensions_raw = block.get("embedding_dimensions")
-    dimensions = int(dimensions_raw) if dimensions_raw is not None else len(vector)
+    # The stored length is the vector's own length, whatever the provider reported.
+    dimensions = len(vector)
     config_id_raw = block.get("embedding_ai_model_config_id")
     config_id = (
         config_id_raw.strip()
@@ -91,6 +92,9 @@ def persist_article_embedding_after_db_output(
         and existing is not None
         and existing.embedded_text == embedded_text
         and existing.embedding_model == model
+        and existing.embedding_dimensions == dimensions
+        and _stored_length(existing.embedding) == dimensions
+        and existing.embedding_ai_model_config_id == config_id
     ):
         return {
             "status": "skipped",
@@ -138,3 +142,9 @@ def persist_article_embedding_after_db_output(
         "embedding_model": model,
         "embedding_dimensions": dimensions,
     }
+
+
+def _stored_length(raw: object | None) -> int | None:
+    """Real length of a stored vector (a list or array on Postgres, JSON text elsewhere)."""
+    vector = _coerce_embedding_vector(raw)
+    return len(vector) if vector is not None else None

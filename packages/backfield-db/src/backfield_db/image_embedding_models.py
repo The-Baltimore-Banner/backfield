@@ -7,7 +7,7 @@ from datetime import datetime
 from sqlalchemy import Column, DateTime, Text
 from sqlmodel import Field, SQLModel, UniqueConstraint, func
 
-from backfield_db.pgvector import DEFAULT_SEMANTIC_EMBEDDING_DIMENSIONS, _PostgresVector
+from backfield_db.pgvector import _PostgresVector
 
 
 class SubstrateImageEmbedding(SQLModel, table=True):
@@ -34,7 +34,7 @@ class SubstrateImageEmbedding(SQLModel, table=True):
     )
     embedding: object | None = Field(
         default=None,
-        sa_column=Column(_PostgresVector(DEFAULT_SEMANTIC_EMBEDDING_DIMENSIONS), nullable=True),
+        sa_column=Column(_PostgresVector(), nullable=True),
     )
     created_at: datetime = Field(
         sa_column=Column(DateTime(timezone=True), server_default=func.now(), nullable=False)

@@ -3,6 +3,11 @@
 The semantic document tables have no vector index, so this channel does not search the
 whole catalog. It scores a bounded pool (usually the widened fuzzy pool) and promotes
 candidates whose mention contexts read like the same entity.
+
+Only vectors from the project's current semantic embedding model are compared. The caller
+passes that model's LiteLLM route (``backfield_ai.query_embedding.resolve_semantic_embedding_route``
+returns it), which is the value the indexer stores in ``embedding_model``. A probe and a
+candidate vector are compared only when their lengths also match.
 """
 
 from __future__ import annotations
@@ -62,21 +67,26 @@ _TABLES: dict[MatchEntityType, _SemanticTables] = {
 }
 
 
-def _ready_filters(doc_model: type) -> tuple[object, ...]:
+def _ready_filters(doc_model: type, *, embedding_model: str) -> tuple[object, ...]:
     return (
         doc_model.embedding_status == SEMANTIC_EMBEDDING_STATUS_READY,  # type: ignore[attr-defined]
         col(doc_model.embedding).isnot(None),  # type: ignore[attr-defined]
         doc_model.active.is_(True),  # type: ignore[attr-defined]
+        # Applied before the per-entity limit, so old-model rows never crowd out current ones.
+        doc_model.embedding_model == embedding_model,  # type: ignore[attr-defined]
     )
 
 
 def _probe_vectors(
-    session: Session, *, tables: _SemanticTables, substrate_id: int
+    session: Session, *, tables: _SemanticTables, substrate_id: int, embedding_model: str
 ) -> list[list[float]]:
     doc = tables.doc_model
     rows = session.exec(
         select(doc.embedding)  # type: ignore[attr-defined]
-        .where(tables.doc_entity_column == substrate_id, *_ready_filters(doc))
+        .where(
+            tables.doc_entity_column == substrate_id,
+            *_ready_filters(doc, embedding_model=embedding_model),
+        )
         .order_by(col(doc.id).desc())  # type: ignore[attr-defined]
         .limit(_DOCS_PER_ENTITY)
     ).all()
@@ -90,16 +100,26 @@ def _canonical_vectors(
     tables: _SemanticTables,
     canonical_ids: Sequence[str],
     exclude_substrate_id: int,
+    embedding_model: str,
+    lengths: set[int],
 ) -> dict[str, list[list[float]]]:
     doc = tables.doc_model
     substrate = tables.substrate_model
+    # The real length on Postgres; elsewhere (SQLite tests) the recorded length, which every
+    # writer sets to the vector's own length. The scores below check the real length too.
+    if session.get_bind().dialect.name == "postgresql":
+        length_expr = func.vector_dims(doc.embedding)  # type: ignore[attr-defined]
+    else:
+        length_expr = col(doc.embedding_dimensions)  # type: ignore[attr-defined]
     ranked = (
         select(
             tables.substrate_canonical_column.label("canonical_id"),  # type: ignore[attr-defined]
             doc.embedding.label("embedding"),  # type: ignore[attr-defined]
             func.row_number()
             .over(
-                partition_by=tables.substrate_canonical_column,
+                # Up to the limit per canonical and per length, so each probe length keeps its
+                # own comparable rows even when the probes themselves mix lengths.
+                partition_by=[tables.substrate_canonical_column, length_expr],
                 order_by=col(doc.id).desc(),  # type: ignore[attr-defined]
             )
             .label("rn"),
@@ -108,7 +128,10 @@ def _canonical_vectors(
         .where(
             col(tables.substrate_canonical_column).in_(list(canonical_ids)),
             substrate.id != exclude_substrate_id,  # type: ignore[attr-defined]
-            *_ready_filters(doc),
+            *_ready_filters(doc, embedding_model=embedding_model),
+            # Only the probes' lengths, before the per-entity limit, so rows at another output
+            # size never crowd out comparable ones.
+            length_expr.in_(sorted(lengths)),
         )
         .subquery()
     )
@@ -129,15 +152,21 @@ def semantic_similarity_by_canonical(
     entity_type: MatchEntityType,
     substrate_id: int,
     canonical_ids: Sequence[str],
+    embedding_model: str,
 ) -> dict[str, float]:
     """Best cosine similarity between the mention's documents and each canonical's documents.
 
-    Returns an empty map when the mention has no ready embeddings.
+    ``embedding_model`` is the LiteLLM route of the project's current semantic embedding model.
+    Only documents with that route are read, and a probe is compared only with candidate
+    vectors of its own length. A canonical with no comparable vector is left out of the map.
+    Returns an empty map when the mention has no ready embeddings from that model.
     """
     if not canonical_ids:
         return {}
     tables = _TABLES[entity_type]
-    probes = _probe_vectors(session, tables=tables, substrate_id=substrate_id)
+    probes = _probe_vectors(
+        session, tables=tables, substrate_id=substrate_id, embedding_model=embedding_model
+    )
     if not probes:
         return {}
     by_canonical = _canonical_vectors(
@@ -145,10 +174,17 @@ def semantic_similarity_by_canonical(
         tables=tables,
         canonical_ids=canonical_ids,
         exclude_substrate_id=substrate_id,
+        embedding_model=embedding_model,
+        lengths={len(probe) for probe in probes},
     )
     scores: dict[str, float] = {}
     for canonical_id, vectors in by_canonical.items():
-        scores[canonical_id] = max(
-            cosine_similarity(probe, vector) for probe in probes for vector in vectors
-        )
+        comparable = [
+            cosine_similarity(probe, vector)
+            for probe in probes
+            for vector in vectors
+            if len(probe) == len(vector)
+        ]
+        if comparable:
+            scores[canonical_id] = max(comparable)
     return scores

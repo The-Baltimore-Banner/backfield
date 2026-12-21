@@ -4,16 +4,30 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from backfield_db import BackfieldProject
 from sqlmodel import Session
 
-from backfield_ai.embeddings import EmbeddingConfigurationError, embed_texts_for_model_config
+from backfield_ai.embeddings import (
+    EmbeddingConfigurationError,
+    _provider_fields,
+    embed_texts_for_model_config,
+)
 from backfield_ai.hyde import generate_hypothetical_document
-from backfield_ai.model_resolve import resolve_semantic_embedding_model_config_id
+from backfield_ai.litellm_model import effective_litellm_model_row
+from backfield_ai.model_resolve import (
+    _load_enabled_org_config,
+    resolve_semantic_embedding_model_config_id,
+)
 
 
 @dataclass(frozen=True)
 class SemanticQueryEmbedding:
-    """One query vector plus model metadata for search ranking."""
+    """One query vector plus model metadata for search ranking.
+
+    ``embedding_model`` is the LiteLLM route (what semantic documents store) and
+    ``provider_model_id`` is the provider model id (what article and image rows store). Readers
+    compare the stored field with the matching value here, plus the vector length.
+    """
 
     vector: list[float]
     model_config_id: str
@@ -23,6 +37,11 @@ class SemanticQueryEmbedding:
     hypothetical_document: str | None = None
     hyde_model_config_id: str | None = None
     hyde_model: str | None = None
+
+    @property
+    def provider_model_id(self) -> str:
+        """Provider model id derived from the route, as the embed path derives it for writers."""
+        return _provider_fields(self.embedding_model)[1]
 
 
 def embed_semantic_search_query(
@@ -64,9 +83,32 @@ def embed_semantic_search_query(
         vector=list(result.items[0].vector),
         model_config_id=model_config_id,
         embedding_model=result.litellm_model,
-        embedding_dimensions=result.dimensions,
+        embedding_dimensions=len(result.items[0].vector),
         hyde_used=use_hyde,
         hypothetical_document=hypothetical_document,
         hyde_model_config_id=hyde_model_config_id,
         hyde_model=hyde_model,
+    )
+
+
+def resolve_semantic_embedding_route(session: Session, project_id: int) -> str:
+    """LiteLLM route of the project's current semantic embedding model.
+
+    This is the value the semantic indexer stores in ``embedding_model`` on semantic documents,
+    so semantic matching can compare only vectors from the current model.
+    """
+    model_config_id = resolve_semantic_embedding_model_config_id(session, project_id)
+    project = session.get(BackfieldProject, project_id)
+    if project is None:
+        raise EmbeddingConfigurationError("Project not found.")
+    cfg = _load_enabled_org_config(
+        session,
+        organization_id=int(project.organization_id),
+        project_id=project_id,
+        config_id=model_config_id,
+    )
+    return effective_litellm_model_row(
+        litellm_model=cfg.litellm_model,
+        provider=str(cfg.provider),
+        provider_model_id=str(cfg.provider_model_id),
     )

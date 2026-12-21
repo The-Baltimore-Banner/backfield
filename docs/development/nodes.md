@@ -398,7 +398,8 @@ Extract, add the fingerprint of the version it replaces (`prompt_fingerprint` in
 
 Embed Text input limit: the embedding model (`text-embedding-3-small`) rejects inputs over 8,192
 tokens, so the composed input (headline, body, then metadata) is capped at 8,000 real tokens
-(`cl100k_base`, counted through LiteLLM's bundled tokenizer, no network needed). Only the article
+(`cl100k_base`, counted through LiteLLM's bundled tokenizer, no network needed) and at 50,000
+characters, because Amazon Nova Multimodal Embeddings refuses longer text outright. Only the article
 body is shortened, so very long articles are embedded from their opening text and the vector
 does not reflect the tail. The output sets `truncated: true` when this happens. This is a
 deliberate short-term choice; chunked or averaged embeddings would be a future change.

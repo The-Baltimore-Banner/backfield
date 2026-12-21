@@ -82,4 +82,5 @@ def test_semantic_document_foreign_keys_to_substrate_chain() -> None:
 def test_embedding_column_uses_pgvector_on_postgres() -> None:
     col = SubstratePersonSemanticDocument.__table__.c.embedding
     assert isinstance(col.type, _PostgresVector)
-    assert col.type.dimensions == 1536  # type: ignore[attr-defined]
+    # Dimensionless: each row records its own model and length.
+    assert col.type.dimensions is None  # type: ignore[attr-defined]

@@ -16,7 +16,7 @@ from pydantic import ConfigDict
 from sqlalchemy import Boolean, Column, DateTime, Index, Text, UniqueConstraint, func
 from sqlmodel import Field, SQLModel
 
-from backfield_db.pgvector import DEFAULT_SEMANTIC_EMBEDDING_DIMENSIONS, _PostgresVector
+from backfield_db.pgvector import _PostgresVector
 from backfield_db.semantic_indexing import (
     SEMANTIC_DOCUMENT_KIND_MENTION_OCCURRENCE,
     SEMANTIC_EMBEDDING_STATUS_PENDING,
@@ -102,7 +102,7 @@ class SubstratePersonSemanticDocument(SQLModel, table=True):
     embedding_error: str | None = Field(default=None, sa_column=Column(Text, nullable=True))
     embedding: object | None = Field(
         default=None,
-        sa_column=Column(_PostgresVector(DEFAULT_SEMANTIC_EMBEDDING_DIMENSIONS), nullable=True),
+        sa_column=Column(_PostgresVector(), nullable=True),
     )
     embedded_at: datetime | None = Field(
         default=None,
@@ -196,7 +196,7 @@ class SubstrateOrganizationSemanticDocument(SQLModel, table=True):
     embedding_error: str | None = Field(default=None, sa_column=Column(Text, nullable=True))
     embedding: object | None = Field(
         default=None,
-        sa_column=Column(_PostgresVector(DEFAULT_SEMANTIC_EMBEDDING_DIMENSIONS), nullable=True),
+        sa_column=Column(_PostgresVector(), nullable=True),
     )
     embedded_at: datetime | None = Field(
         default=None,
@@ -289,7 +289,7 @@ class SubstrateLocationSemanticDocument(SQLModel, table=True):
     embedding_error: str | None = Field(default=None, sa_column=Column(Text, nullable=True))
     embedding: object | None = Field(
         default=None,
-        sa_column=Column(_PostgresVector(DEFAULT_SEMANTIC_EMBEDDING_DIMENSIONS), nullable=True),
+        sa_column=Column(_PostgresVector(), nullable=True),
     )
     embedded_at: datetime | None = Field(
         default=None,

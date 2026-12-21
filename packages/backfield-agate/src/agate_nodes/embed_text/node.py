@@ -56,7 +56,7 @@ def run_embed_text(params: dict[str, Any], inputs: dict[str, Any]) -> dict[str, 
         raise EmbeddingConfigurationError(message or "Embedding failed.")
 
     vector = list(batch.items[0].vector)
-    dimensions = batch.dimensions if batch.dimensions is not None else len(vector)
+    dimensions = len(vector)
 
     return {
         "article_embedding": {

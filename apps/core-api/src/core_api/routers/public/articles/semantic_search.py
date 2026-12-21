@@ -62,13 +62,6 @@ def _embedding_http_error(exc: EmbeddingConfigurationError) -> HTTPException:
     return HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc))
 
 
-def _provider_model_id(litellm_model: str) -> str:
-    if "/" in litellm_model:
-        _, _, rest = litellm_model.partition("/")
-        return rest or litellm_model
-    return litellm_model
-
-
 @router.post("/semantic-search", response_model=PublicArticleSemanticSearchOut)
 def search_project_articles_semantic(
     body: PublicArticleSemanticSearchIn,
@@ -100,7 +93,7 @@ def search_project_articles_semantic(
         project_id=int(project.id),  # type: ignore[arg-type]
         query_vector=embedding.vector,
         embedding_model_config_id=embedding.model_config_id,
-        embedding_provider_model_id=_provider_model_id(embedding.embedding_model),
+        embedding_provider_model_id=embedding.provider_model_id,
         params=params,
     )
     apply_public_article_list_includes(session, items, includes)

@@ -89,7 +89,6 @@ def embed_pending_semantic_documents(
                 session,
                 outcomes=outcomes,
                 embedding_model=model_config_id,
-                embedding_dimensions=None,
             )
             summary.indexed += apply_summary.indexed
             summary.failed += apply_summary.failed
@@ -116,7 +115,6 @@ def embed_pending_semantic_documents(
             session,
             outcomes=outcomes,
             embedding_model=result.litellm_model,
-            embedding_dimensions=result.dimensions,
         )
         summary.indexed += apply_summary.indexed
         summary.failed += apply_summary.failed

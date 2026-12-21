@@ -20,7 +20,11 @@ from backfield_ai.constants import (
 )
 from backfield_ai.cost_estimate import litellm_estimated_cost_from_response
 from backfield_ai.credentials import organization_llm_api_keys
-from backfield_ai.litellm_model import effective_litellm_model_row
+from backfield_ai.litellm_model import (
+    effective_litellm_model_row,
+    embedding_dimensions_from_config,
+    uses_ambient_aws_credentials,
+)
 from backfield_ai.tracking_context import persist_llm_attempt
 
 logger = logging.getLogger(__name__)
@@ -198,8 +202,13 @@ def embed_texts_sync(
     timeout: float = 120.0,
     model_config_id: str | None = None,
     track_attempt: bool = True,
+    dimensions: int | None = None,
 ) -> LiteLLMEmbeddingBatchResult:
-    """Embed a batch of strings via LiteLLM (no Backfield-level retries)."""
+    """Embed a batch of strings via LiteLLM (no Backfield-level retries).
+
+    ``dimensions`` is sent to LiteLLM only when set, so a model without a configured output
+    size gets exactly the request it got before.
+    """
     if not texts:
         raise EmbeddingConfigurationError("At least one text is required for embedding.")
 
@@ -220,6 +229,8 @@ def embed_texts_sync(
         kwargs["api_key"] = api_key
     if api_base and str(api_base).strip():
         kwargs["api_base"] = str(api_base).strip()
+    if dimensions is not None:
+        kwargs["dimensions"] = int(dimensions)
 
     try:
         resp = litellm.embedding(**kwargs)
@@ -362,6 +373,9 @@ def _api_key_for_catalog_provider(
         return keys.get("OPENROUTER_API_KEY")
     if prov == "azure":
         return keys.get("AZURE_API_KEY")
+    if prov == "bedrock":
+        # No organization default key: Bedrock uses the AWS credential chain.
+        return None
     return (
         keys.get("OPENAI_API_KEY")
         or keys.get("ANTHROPIC_API_KEY")
@@ -376,9 +390,12 @@ class EmbeddingModelAuth:
     """Resolved LiteLLM routing for one catalog embedding model (no live DB session)."""
 
     litellm_model: str
-    api_key: str
+    # ``None`` only for a Bedrock route with no saved credential (AWS credential chain).
+    api_key: str | None
     api_base: str | None
     model_config_id: str
+    # Output size sent to LiteLLM as ``dimensions``; ``None`` keeps the model default.
+    dimensions: int | None = None
 
 
 def resolve_embedding_auth_for_model_config(
@@ -415,13 +432,15 @@ def resolve_embedding_auth_for_model_config(
             provider_model_id=str(cfg.provider_model_id),
         ),
     )
-    if not api_key:
+    if not api_key and not uses_ambient_aws_credentials(lm):
         api_key = _api_key_for_catalog_provider(
             session=session,
             organization_id=org_id,
             provider=str(cfg.provider),
         )
-    if not api_key:
+    # A Bedrock route with no saved credential sends no key: LiteLLM then uses the AWS
+    # credential chain, and never another provider's key.
+    if not api_key and not uses_ambient_aws_credentials(lm):
         raise EmbeddingConfigurationError(
             "No provider credentials configured for this organization.",
         )
@@ -432,11 +451,16 @@ def resolve_embedding_auth_for_model_config(
         raise EmbeddingConfigurationError(
             "Azure OpenAI embeddings require an API base URL on the credential or host env.",
         )
+    try:
+        dimensions = embedding_dimensions_from_config(cfg.config_json)
+    except ValueError as exc:
+        raise EmbeddingConfigurationError(str(exc)) from None
     return EmbeddingModelAuth(
         litellm_model=lm,
         api_key=api_key,
         api_base=api_base,
         model_config_id=config_id,
+        dimensions=dimensions,
     )
 
 
@@ -476,11 +500,15 @@ def embed_texts_for_model_config(
         project_id=project_id,
         model_config_id=model_config_id,
     )
-    return embed_texts_sync(
-        litellm_model=auth.litellm_model,
-        texts=texts,
-        api_key=auth.api_key,
-        api_base=auth.api_base,
-        timeout=timeout,
-        model_config_id=auth.model_config_id,
-    )
+    call_kwargs: dict[str, Any] = {
+        "litellm_model": auth.litellm_model,
+        "texts": texts,
+        "api_key": auth.api_key,
+        "api_base": auth.api_base,
+        "timeout": timeout,
+        "model_config_id": auth.model_config_id,
+    }
+    if auth.dimensions is not None:
+        # Only a model with a configured output size changes the call.
+        call_kwargs["dimensions"] = auth.dimensions
+    return embed_texts_sync(**call_kwargs)

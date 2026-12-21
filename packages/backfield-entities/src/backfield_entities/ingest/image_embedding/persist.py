@@ -10,6 +10,7 @@ from backfield_db import SubstrateImage, SubstrateImageEmbedding
 from sqlmodel import Session, col, select
 
 from backfield_entities.ingest.db_output_settings import ReconciliationPolicy
+from backfield_entities.ingest.semantic_indexing.search import _coerce_embedding_vector
 
 ImageEmbeddingPersistStatus = Literal["not_present", "skipped", "succeeded", "failed"]
 
@@ -116,8 +117,8 @@ def persist_image_embeddings_after_db_output(
             errors.append(f"image_embeddings[{image_id}].embedding_model is required")
             continue
 
-        dimensions_raw = block.get("embedding_dimensions")
-        dimensions = int(dimensions_raw) if dimensions_raw is not None else len(vector)
+        # The stored length is the vector's own length, whatever the provider reported.
+        dimensions = len(vector)
         embedding_config_id_raw = block.get("embedding_ai_model_config_id")
         embedding_config_id = (
             embedding_config_id_raw.strip()
@@ -154,6 +155,9 @@ def persist_image_embeddings_after_db_output(
             and existing is not None
             and existing.generated_text == generated_text
             and existing.embedding_model == model
+            and existing.embedding_dimensions == dimensions
+            and _stored_length(existing.embedding) == dimensions
+            and existing.embedding_ai_model_config_id == embedding_config_id
         ):
             skipped += 1
             continue
@@ -211,3 +215,9 @@ def persist_image_embeddings_after_db_output(
     if errors:
         result["warnings"] = errors
     return result
+
+
+def _stored_length(raw: object | None) -> int | None:
+    """Real length of a stored vector (a list or array on Postgres, JSON text elsewhere)."""
+    vector = _coerce_embedding_vector(raw)
+    return len(vector) if vector is not None else None
