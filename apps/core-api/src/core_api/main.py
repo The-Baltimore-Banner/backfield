@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 
+from backfield_auth.deployment_secrets import require_deployment_secrets
 from backfield_auth.health_router import create_health_router
 from backfield_auth.request_logging_middleware import RequestLoggingMiddleware
 from backfield_auth.structured_logging import configure_structured_logging
@@ -34,6 +35,8 @@ from core_api.routers.public.openapi import (
 )
 
 configure_structured_logging("core-api")
+# Outside development mode, refuse missing or public development secrets.
+require_deployment_secrets("core-api")
 
 
 app = FastAPI(title="Backfield Core API", version="0.1.0")

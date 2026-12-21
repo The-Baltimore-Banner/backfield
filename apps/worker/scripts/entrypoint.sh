@@ -19,6 +19,8 @@ LOGLEVEL="${CELERY_LOG_LEVEL:-info}"
 QUEUE="${CELERY_QUEUE:-agate}"
 
 python -c "from worker.startup import log_worker_startup; log_worker_startup()"
+# Outside development mode, refuse missing or public development secrets.
+python -m backfield_auth.deployment_secrets worker
 
 exec celery -A worker.tasks worker \
   --loglevel="${LOGLEVEL}" \

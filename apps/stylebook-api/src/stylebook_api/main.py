@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 
+from backfield_auth.deployment_secrets import require_deployment_secrets
 from backfield_auth.path_prefix import install_path_prefix
 from backfield_auth.request_logging_middleware import RequestLoggingMiddleware
 from backfield_auth.structured_logging import configure_structured_logging
@@ -38,6 +39,8 @@ from stylebook_api.routers import (
 )
 
 configure_structured_logging("stylebook-api")
+# Outside development mode, refuse missing or public development secrets.
+require_deployment_secrets("stylebook-api")
 
 UI_ORIGIN = os.getenv("UI_ORIGIN", "http://localhost:5175")
 PLAYGROUND_ORIGIN = os.getenv(

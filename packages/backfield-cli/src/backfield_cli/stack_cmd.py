@@ -15,6 +15,7 @@ from backfield_cli.stack import (
     ComposeContext,
     compose_command_for_context,
     resolve_compose_context,
+    shell_secrets_ignored_by_compose,
     wait_for_api_readiness,
 )
 
@@ -147,8 +148,18 @@ def _run_compose(context: ComposeContext, *args: str) -> int:
     return int(result.returncode)
 
 
+def _warn_about_ignored_shell_secrets(context: ComposeContext) -> None:
+    for key in shell_secrets_ignored_by_compose(context):
+        CONSOLE.print(
+            f"[yellow]Warning: {key} is set in your shell, but the containers do not get the "
+            f"shell value. They read {key} only from {context.env_file} (or the development "
+            f"value). Put the value in that file.[/yellow]"
+        )
+
+
 def _run_up(args: argparse.Namespace) -> int:
     context = _resolve_context(args)
+    _warn_about_ignored_shell_secrets(context)
     compose_args = ["up"]
     if args.detached:
         compose_args.append("-d")

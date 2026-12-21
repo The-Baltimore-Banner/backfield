@@ -1,14 +1,13 @@
 # Local-only Compose defaults. Ports bind to 127.0.0.1.
-# Prefer secrets generated into repo-root `.env` by `backfield init`.
-# Override SERVICE_API_TOKEN / SESSION_SECRET via `.env` or the environment when needed.
+# MASTER_ENCRYPTION_KEY, SESSION_SECRET, and SERVICE_API_TOKEN come only from env files:
+# `development.env` (public development values), then the repo-root `.env`, which wins.
+# Do not add them under `environment:`; an `environment:` entry beats every env file.
+# `backfield init` generates MASTER_ENCRYPTION_KEY and SESSION_SECRET into the root `.env`.
 x-shared-env: &shared-env
-  SERVICE_API_TOKEN: ${SERVICE_API_TOKEN:-backfield-dev}
-  SESSION_SECRET: ${SESSION_SECRET:-dev-session-secret}
   # Local dev: webhooks enabled; production stays gated off until the recovery
   # schedule and delivery alerts are deployed (see docs/development/webhooks.md).
+  # Private webhook destinations: `development.env` allows them in development mode only.
   BACKFIELD_WEBHOOKS_ENABLED: ${BACKFIELD_WEBHOOKS_ENABLED:-1}
-  # Allow localhost/private receivers for local webhook testing only.
-  BACKFIELD_WEBHOOK_ALLOW_PRIVATE_DESTINATIONS: ${BACKFIELD_WEBHOOK_ALLOW_PRIVATE_DESTINATIONS:-1}
 
 # Runtime DB traffic goes through PgBouncer; migrations/admin use BACKFIELD_DATABASE_URL_DIRECT.
 x-pooled-database-env: &pooled-database-env
@@ -94,6 +93,7 @@ services:
       dockerfile: apps/stylebook-api/Dockerfile
       target: dev
     env_file:
+      - path: development.env
       - path: ../.env
         required: false
     ports:
@@ -106,8 +106,6 @@ services:
       BACKFIELD_SQLALCHEMY_MAX_OVERFLOW: ${BACKFIELD_SQLALCHEMY_MAX_OVERFLOW:-2}
       BACKFIELD_PG_STATEMENT_TIMEOUT_MS: ${BACKFIELD_PG_STATEMENT_TIMEOUT_MS:-30000}
       BACKFIELD_PG_LOCK_TIMEOUT_MS: ${BACKFIELD_PG_LOCK_TIMEOUT_MS:-5000}
-      # Same Fernet key as agate-api/worker/core-api (semantic search + catalog credential decrypt).
-      MASTER_ENCRYPTION_KEY: ${MASTER_ENCRYPTION_KEY:-qhgUjRZ2WpPE9rP3viewNrKOmKQDvXbXzHCPxgrrZyI=}
       # STYLEBOOK_BUNDLE_* comes from env_file (../.env); do not set empty ${...} here or it
       # overrides env_file when host-side interpolation is unset.
     depends_on:
@@ -126,6 +124,7 @@ services:
       dockerfile: apps/core-api/Dockerfile
       target: dev
     env_file:
+      - path: development.env
       - path: ../.env
         required: false
     ports:
@@ -139,8 +138,6 @@ services:
       BACKFIELD_SQLALCHEMY_MAX_OVERFLOW: ${BACKFIELD_SQLALCHEMY_MAX_OVERFLOW:-2}
       BACKFIELD_PG_STATEMENT_TIMEOUT_MS: ${BACKFIELD_PG_STATEMENT_TIMEOUT_MS:-30000}
       BACKFIELD_PG_LOCK_TIMEOUT_MS: ${BACKFIELD_PG_LOCK_TIMEOUT_MS:-5000}
-      # Same Fernet key as agate-api/worker for org integration secrets + project secrets (must match across services).
-      MASTER_ENCRYPTION_KEY: ${MASTER_ENCRYPTION_KEY:-qhgUjRZ2WpPE9rP3viewNrKOmKQDvXbXzHCPxgrrZyI=}
     healthcheck:
       test:
         [
@@ -171,6 +168,7 @@ services:
       dockerfile: apps/agate-api/Dockerfile
       target: dev
     env_file:
+      - path: development.env
       - path: ../.env
         required: false
     ports:
@@ -184,7 +182,6 @@ services:
       BACKFIELD_PG_STATEMENT_TIMEOUT_MS: ${BACKFIELD_PG_STATEMENT_TIMEOUT_MS:-30000}
       BACKFIELD_PG_LOCK_TIMEOUT_MS: ${BACKFIELD_PG_LOCK_TIMEOUT_MS:-5000}
       STYLEBOOK_API_URL: http://stylebook-api:8003
-      MASTER_ENCRYPTION_KEY: ${MASTER_ENCRYPTION_KEY:-qhgUjRZ2WpPE9rP3viewNrKOmKQDvXbXzHCPxgrrZyI=}
       # After migrations: ensure the default local workspace/project. Credentials stay in Settings
       # (or worker process env for unattended CI)—bootstrap does not sync provider keys.
       BACKFIELD_LOCAL_BOOTSTRAP: ${BACKFIELD_LOCAL_BOOTSTRAP:-1}
@@ -212,6 +209,7 @@ services:
       dockerfile: apps/worker/Dockerfile
       target: dev
     env_file:
+      - path: development.env
       - path: ../.env
         required: false
     environment:
@@ -223,7 +221,6 @@ services:
       BACKFIELD_SQLALCHEMY_POOL_SIZE: ${WORKER_BACKFIELD_SQLALCHEMY_POOL_SIZE:-2}
       BACKFIELD_SQLALCHEMY_MAX_OVERFLOW: ${WORKER_BACKFIELD_SQLALCHEMY_MAX_OVERFLOW:-1}
       STYLEBOOK_API_URL: http://stylebook-api:8003
-      MASTER_ENCRYPTION_KEY: ${MASTER_ENCRYPTION_KEY:-qhgUjRZ2WpPE9rP3viewNrKOmKQDvXbXzHCPxgrrZyI=}
       # STYLEBOOK_BUNDLE_* from env_file (../.env); avoid empty compose override (see stylebook-api).
       # Settings → AI models / Integrations supply credentials per run; worker process env is CI fallback.
       BACKFIELD_PARALLEL_GRAPH_LEVELS: ${BACKFIELD_PARALLEL_GRAPH_LEVELS:-1}

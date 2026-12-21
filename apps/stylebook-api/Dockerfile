@@ -87,4 +87,6 @@ ENV PYTHONPATH=/app/apps/stylebook-api/src
 
 WORKDIR /app/apps/stylebook-api
 EXPOSE 8003
-CMD ["uvicorn", "stylebook_api.main:app", "--host", "0.0.0.0", "--port", "8003", "--reload"]
+# Check secrets before uvicorn --reload: outside development mode, a missing or public secret
+# then stops the container instead of leaving the reloader up with no server.
+CMD ["sh", "-c", "python -m backfield_auth.deployment_secrets stylebook-api && exec uvicorn stylebook_api.main:app --host 0.0.0.0 --port 8003 --reload"]

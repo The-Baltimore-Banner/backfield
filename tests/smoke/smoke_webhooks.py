@@ -14,7 +14,7 @@ Covers the golden webhook path end to end:
    created, and the event appears in the feed under the ``type`` filter.
 
 The stack must run with ``BACKFIELD_WEBHOOKS_ENABLED=1`` and
-``BACKFIELD_WEBHOOK_ALLOW_PRIVATE_DESTINATIONS=1`` (local Compose defaults).
+private webhook destinations allowed (local Compose defaults in development mode).
 The containers reach this host through ``SMOKE_WEBHOOK_CALLBACK_HOST``
 (default ``host.docker.internal``).
 """
