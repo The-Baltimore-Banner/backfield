@@ -7,13 +7,10 @@ from typing import Any
 
 from agate_runtime.upstream_input import flatten_upstream_inputs
 
-# Keys that mark a dict as an article or document, not an image. An article usually has a
+# Keys that mark a dict as an article or document, never an image. An article usually has a
 # ``url`` (its page), so a ``url`` key alone does not make a dict an image.
 ARTICLE_MARKER_KEYS: tuple[str, ...] = (
     "headline",
-    "title",
-    "author",
-    "byline",
     "pub_date",
     "published_at",
     "entry_id",
@@ -29,9 +26,14 @@ ARTICLE_MARKER_KEYS: tuple[str, ...] = (
     "html",
 )
 
+# Keys that an article and an image can both carry. With one of these, a dict is an image only
+# when it also has a caption or alt text; a credit alone does not decide it.
+SHARED_METADATA_KEYS: tuple[str, ...] = ("title", "author", "byline")
+
 # Keys that only an image object carries. A bare dict with a ``url`` is taken as an image only
 # when it also has one of these.
 IMAGE_METADATA_KEYS: tuple[str, ...] = ("caption", "alt", "credit")
+IMAGE_DESCRIPTION_KEYS: tuple[str, ...] = ("caption", "alt")
 
 
 def resolve_image_id(image_obj: dict[str, Any]) -> str:
@@ -56,12 +58,18 @@ def is_bare_image_object(obj: dict[str, Any]) -> bool:
     """Whether a dict outside an ``image`` / ``images`` key is itself an image.
 
     It must have ``base64``, or a ``url`` plus image metadata (caption, alt, or credit). A dict
-    with article fields (headline, title, author, publication date, body) is never an image: its
-    ``url`` is the article page. Inside an ``image`` / ``images`` key, a ``url`` alone is enough.
+    with article fields (headline, publication date, entry id, body) is never an image: its
+    ``url`` is the article page. A dict with a title, author, or byline is an image only when it
+    also has a caption or alt text. Inside an ``image`` / ``images`` key, a ``url`` alone is
+    enough.
     """
     if "image" in obj or "images" in obj:
         return False
     if any(key in obj for key in ARTICLE_MARKER_KEYS):
+        return False
+    if any(key in obj for key in SHARED_METADATA_KEYS) and not any(
+        key in obj for key in IMAGE_DESCRIPTION_KEYS
+    ):
         return False
     if "base64" in obj:
         return True

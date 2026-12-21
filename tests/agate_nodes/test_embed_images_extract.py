@@ -121,8 +121,10 @@ def test_article_shapes_without_a_headline_are_not_taken_as_images() -> None:
             "text": "Body.",
             "credit": "Staff",
         },
-        {"url": "https://news.example.com/story/", "author": "A. Reporter", "caption": "Lead"},
+        {"url": "https://news.example.com/story/", "author": "A. Reporter", "credit": "Staff"},
+        {"url": "https://news.example.com/story/", "byline": "A. Reporter", "text": "Body."},
         {"url": "https://news.example.com/story/", "pub_date": "2026-06-01", "alt": "Lead"},
+        {"url": "https://news.example.com/story/", "entry_id": "ABC", "caption": "Lead"},
         {"url": "https://news.example.com/story/", "body": "Body.", "caption": "Lead"},
     ]
     for shape in shapes:
@@ -131,3 +133,13 @@ def test_article_shapes_without_a_headline_are_not_taken_as_images() -> None:
 
 def test_url_only_object_outside_an_images_list_is_not_an_image() -> None:
     assert extract_images({"node-1": {"url": "https://images.example.com/a.jpg"}}) == []
+
+
+def test_top_level_image_with_title_or_author_and_a_caption_is_found() -> None:
+    shapes = [
+        {"url": "https://images.example.com/a.jpg", "caption": "Lead", "title": "Harbor"},
+        {"url": "https://images.example.com/b.jpg", "alt": "Pier", "author": "Jane Doe"},
+    ]
+    for shape in shapes:
+        rows = extract_images(flatten_input({**shape, "text": "Story body."}))
+        assert [row["url"] for row in rows] == [shape["url"]], shape

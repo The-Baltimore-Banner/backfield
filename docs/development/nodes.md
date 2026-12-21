@@ -345,9 +345,12 @@ project embedding model. It reads images from an `image` object or an `images` l
 the upstream payload. Each image needs a `url` or `base64` field; `id` (or `image_id`),
 `caption`, `alt`, `description`, and `credit` are optional. A dict outside an `image` /
 `images` key counts as an image only when it has `base64`, or a `url` plus a `caption`, `alt`,
-or `credit`, and has no article fields (`headline`, `title`, `author`, `byline`, `pub_date`,
-`published_at`, `entry_id`, or a body field such as `body` or `content`). An article object's
-`url` is its page, so an article with no images returns the "No images found" warning.
+or `credit`, and has no article fields (`headline`, `pub_date`, `published_at`, `entry_id`, or
+a body field such as `body` or `content`). A dict with a `title`, `author`, or `byline` counts
+only when it also has a `caption` or `alt`. An article object's `url` is its page, so an article
+with no images returns the "No images found" warning. Without an `images` list, an article and
+an image can look alike; these rules are a heuristic, and an `images` list is the reliable
+input.
 
 The node sends each image to the description model as an inline image part, after the text
 prompt, through `call_llm(..., images=[...])`. `backfield_ai.image_input` downloads a `url`
