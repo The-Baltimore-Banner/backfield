@@ -9,7 +9,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
-from backfield_cli.env_file import find_repo_root
+from backfield_cli.env_file import find_repo_root, read_env_values
 
 logger = logging.getLogger(__name__)
 
@@ -25,6 +25,15 @@ API_READINESS: tuple[tuple[str, int], ...] = (
 HOST_DATABASE_URL = "postgresql+psycopg://postgres:postgres@localhost:5433/backfield"
 
 COMPOSE_FILE_ENV = "BACKFIELD_COMPOSE_FILE"
+
+# Compose passes these keys to the containers only from env files (`infra/development.env`, then
+# the root `.env`), never from the shell. See shell_secrets_ignored_by_compose().
+ENV_FILE_ONLY_KEYS: tuple[str, ...] = (
+    "MASTER_ENCRYPTION_KEY",
+    "SESSION_SECRET",
+    "SERVICE_API_TOKEN",
+)
+DEVELOPMENT_ENV_FILE_NAME = "development.env"
 
 
 @dataclass(frozen=True)
@@ -87,6 +96,29 @@ def compose_command(repo_root: Path, *args: str) -> list[str]:
         repo_root=repo_root,
     )
     return compose_command_for_context(context, *args)
+
+
+def shell_secrets_ignored_by_compose(
+    context: ComposeContext, environ: dict[str, str] | None = None
+) -> list[str]:
+    """Return the env-file-only keys whose shell value differs from what the containers get.
+
+    The containers get the root `.env` value, or else the `infra/development.env` value. A
+    shell export of the same key does not reach them, so a different shell value is a mistake
+    worth reporting. Returns key names only, never values.
+    """
+    env = os.environ if environ is None else environ
+    root_values = read_env_values(context.env_file)
+    development_values = read_env_values(context.compose_file.parent / DEVELOPMENT_ENV_FILE_NAME)
+    ignored: list[str] = []
+    for key in ENV_FILE_ONLY_KEYS:
+        shell_value = env.get(key)
+        if shell_value is None:
+            continue
+        container_value = root_values.get(key, development_values.get(key))
+        if shell_value != container_value:
+            ignored.append(key)
+    return ignored
 
 
 def compose_command_for_context(context: ComposeContext, *args: str) -> list[str]:

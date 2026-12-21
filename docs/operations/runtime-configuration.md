@@ -78,7 +78,7 @@ Local Compose loads public development values for these three keys from `infra/d
 then the root `.env`, so a value in the root `.env` always wins. The development values are in the
 repository and protect nothing. Compose sets none of the three keys under `environment:`, so the
 root `.env` value reaches the containers with or without `--env-file`; a value exported only in your
-shell does not.
+shell does not (`backfield up` warns when a shell value differs from the value the containers get).
 
 Startup check outside development mode (`BACKFIELD_ENV` set to anything but `development`):
 
