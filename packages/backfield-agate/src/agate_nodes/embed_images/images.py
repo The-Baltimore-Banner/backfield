@@ -59,20 +59,21 @@ def is_bare_image_object(obj: dict[str, Any]) -> bool:
 
     It must have ``base64``, or a ``url`` plus image metadata (caption, alt, or credit). A dict
     with article fields (headline, publication date, entry id, body) is never an image: its
-    ``url`` is the article page. A dict with a title, author, or byline is an image only when it
-    also has a caption or alt text. Inside an ``image`` / ``images`` key, a ``url`` alone is
+    ``url`` is the article page. A ``url`` dict with a title, author, or byline is an image only
+    when it also has a caption or alt text. Inside an ``image`` / ``images`` key, a ``url`` alone is
     enough.
     """
     if "image" in obj or "images" in obj:
         return False
     if any(key in obj for key in ARTICLE_MARKER_KEYS):
         return False
+    if "base64" in obj:
+        # Inline image data is an image whatever metadata comes with it.
+        return True
     if any(key in obj for key in SHARED_METADATA_KEYS) and not any(
         key in obj for key in IMAGE_DESCRIPTION_KEYS
     ):
         return False
-    if "base64" in obj:
-        return True
     return "url" in obj and any(key in obj for key in IMAGE_METADATA_KEYS)
 
 

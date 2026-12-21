@@ -143,3 +143,8 @@ def test_top_level_image_with_title_or_author_and_a_caption_is_found() -> None:
     for shape in shapes:
         rows = extract_images(flatten_input({**shape, "text": "Story body."}))
         assert [row["url"] for row in rows] == [shape["url"]], shape
+
+
+def test_base64_image_with_a_title_or_author_and_no_caption_is_found() -> None:
+    assert len(extract_images({"base64": "aGVsbG8=", "title": "Portrait"})) == 1
+    assert len(extract_images({"base64": "aGVsbG8=", "author": "Jane Doe"})) == 1

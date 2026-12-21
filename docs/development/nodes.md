@@ -346,7 +346,7 @@ the upstream payload. Each image needs a `url` or `base64` field; `id` (or `imag
 `caption`, `alt`, `description`, and `credit` are optional. A dict outside an `image` /
 `images` key counts as an image only when it has `base64`, or a `url` plus a `caption`, `alt`,
 or `credit`, and has no article fields (`headline`, `pub_date`, `published_at`, `entry_id`, or
-a body field such as `body` or `content`). A dict with a `title`, `author`, or `byline` counts
+a body field such as `body` or `content`). A `url` dict with a `title`, `author`, or `byline` counts
 only when it also has a `caption` or `alt`. An article object's `url` is its page, so an article
 with no images returns the "No images found" warning. Without an `images` list, an article and
 an image can look alike; these rules are a heuristic, and an `images` list is the reliable
