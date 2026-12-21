@@ -35,8 +35,9 @@ MAX_IMAGE_BYTES: Final = 3_000_000
 
 # Largest source file Backfield downloads or decodes before it scales the image down.
 MAX_SOURCE_IMAGE_BYTES: Final = 25 * 1024 * 1024
-# Largest source image, in pixels, that Backfield decodes (guards against decompression bombs).
-MAX_SOURCE_IMAGE_PIXELS: Final = 100_000_000
+# Largest source image, in pixels, that Backfield decodes. It bounds worker memory and guards
+# against decompression bombs; 8,000 x 6,250 is larger than common camera output.
+MAX_SOURCE_IMAGE_PIXELS: Final = 50_000_000
 
 IMAGE_FETCH_TIMEOUT_SECONDS: Final = 30.0
 
@@ -103,6 +104,8 @@ def fit_image_for_model(raw: bytes) -> ModelImage:
         )
     try:
         image = Image.open(io.BytesIO(raw))
+    except Image.DecompressionBombError as exc:
+        raise ImageInputError("The image has too many pixels to decode safely.") from exc
     except (UnidentifiedImageError, OSError) as exc:
         raise ImageInputError("The data is not an image in a supported format.") from exc
 
@@ -114,13 +117,19 @@ def fit_image_for_model(raw: bytes) -> ModelImage:
                 f"{MAX_SOURCE_IMAGE_PIXELS} pixels."
             )
         media_type = _PASS_THROUGH_FORMATS.get(image.format or "")
-        if (
-            media_type is not None
-            and max(width, height) <= MAX_IMAGE_EDGE_PIXELS
-            and len(raw) <= MAX_IMAGE_BYTES
-        ):
+        fits = max(width, height) <= MAX_IMAGE_EDGE_PIXELS and len(raw) <= MAX_IMAGE_BYTES
+        if media_type is not None and fits:
+            # Decode it once, so that truncated or corrupt data fails here and not at the model.
+            _decode(image)
             return ModelImage(media_type=media_type, data=raw, width=width, height=height)
         return _scale_and_encode(image)
+
+
+def _decode(image: Image.Image) -> None:
+    try:
+        image.load()
+    except (OSError, SyntaxError, ValueError, Image.DecompressionBombError) as exc:
+        raise ImageInputError("The image data could not be decoded.") from exc
 
 
 def _scale_and_encode(image: Image.Image) -> ModelImage:
@@ -132,19 +141,17 @@ def _scale_and_encode(image: Image.Image) -> ModelImage:
     if image.format == "JPEG":
         # Decode at a reduced scale when the source is much larger than the target.
         image.draft("RGB", (edge, edge))
-    try:
-        image.load()
-    except (OSError, Image.DecompressionBombError) as exc:
-        raise ImageInputError("The image data could not be decoded.") from exc
+    _decode(image)
 
-    source = image.convert("RGBA" if has_alpha else "RGB")
+    # Scale in place before converting, so that no full-size copy is made.
+    image.thumbnail((edge, edge), Image.Resampling.LANCZOS)
+    scaled = image.convert("RGBA" if has_alpha else "RGB")
     while edge >= 64:
-        scaled = source.copy()
-        scaled.thumbnail((edge, edge), Image.Resampling.LANCZOS)
         encoded = _encode_within_budget(scaled, has_alpha=has_alpha)
         if encoded is not None:
             return encoded
         edge = int(edge * _SHRINK_FACTOR)
+        scaled.thumbnail((edge, edge), Image.Resampling.LANCZOS)
     raise ImageInputError("The image could not be made small enough for the model.")
 
 
@@ -172,6 +179,12 @@ def _decode_base64_image(value: str) -> bytes:
         header, separator, payload = value.partition(",")
         if not separator or ";base64" not in header:
             raise ImageInputError("The data URL is not base64 encoded.")
+    # Check the size before decoding, so that an oversized payload is not decoded at all.
+    if len(payload) * 3 // 4 > MAX_SOURCE_IMAGE_BYTES:
+        raise ImageInputError(
+            f"The base64 image is larger than the largest accepted source of "
+            f"{MAX_SOURCE_IMAGE_BYTES} bytes."
+        )
     try:
         return base64.b64decode(payload, validate=True)
     except (binascii.Error, ValueError) as exc:

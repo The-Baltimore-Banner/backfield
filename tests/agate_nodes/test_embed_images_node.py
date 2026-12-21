@@ -195,3 +195,19 @@ def test_node_metadata_default_prompt_matches_the_code() -> None:
     metadata_path = Path(node_module.__file__).with_name("metadata.json")
     metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
     assert metadata["defaultParams"]["prompt"] == DEFAULT_PROMPT
+
+
+def test_node_warns_when_the_description_call_fails(monkeypatch: pytest.MonkeyPatch) -> None:
+    sent_image = ModelImage(media_type="image/jpeg", data=b"\xff\xd8jpeg", width=10, height=10)
+    _patch_node_dependencies(monkeypatch, load_image=lambda **_kwargs: sent_image)
+
+    def _failing_llm(**_kwargs: Any) -> str:
+        raise RuntimeError("model does not accept image input")
+
+    monkeypatch.setattr(node_module, "call_llm", _failing_llm)
+
+    output = run_embed_images({}, {"node-2": dict(_IMAGE_INPUT)})
+
+    assert output["warnings"] == [
+        "Image at index 0: the description model call failed: model does not accept image input"
+    ]

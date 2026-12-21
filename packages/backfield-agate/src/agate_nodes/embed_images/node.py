@@ -154,6 +154,7 @@ def run_embed_images(params: dict[str, Any], inputs: dict[str, Any]) -> dict[str
             )
         except Exception as exc:
             generated_text = f"Error generating description: {exc}"
+            warnings.append(f"Image at index {index}: the description model call failed: {exc}")
 
         result_data = dict(image_obj)
         image_id = resolve_image_id(image_obj)

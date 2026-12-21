@@ -111,3 +111,23 @@ def test_image_credit_is_read_when_present() -> None:
     assert image_credit({"credit": " Jane Doe / Example Wire "}) == "Jane Doe / Example Wire"
     assert image_credit({"credit": "   "}) is None
     assert image_credit({"url": "https://images.example.com/a.jpg"}) is None
+
+
+def test_article_shapes_without_a_headline_are_not_taken_as_images() -> None:
+    shapes = [
+        {
+            "url": "https://news.example.com/story/",
+            "title": "Council vote",
+            "text": "Body.",
+            "credit": "Staff",
+        },
+        {"url": "https://news.example.com/story/", "author": "A. Reporter", "caption": "Lead"},
+        {"url": "https://news.example.com/story/", "pub_date": "2026-06-01", "alt": "Lead"},
+        {"url": "https://news.example.com/story/", "body": "Body.", "caption": "Lead"},
+    ]
+    for shape in shapes:
+        assert extract_images(flatten_input(dict(shape))) == [], shape
+
+
+def test_url_only_object_outside_an_images_list_is_not_an_image() -> None:
+    assert extract_images({"node-1": {"url": "https://images.example.com/a.jpg"}}) == []

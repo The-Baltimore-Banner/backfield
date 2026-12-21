@@ -243,3 +243,33 @@ def test_litellm_turns_the_inline_image_into_a_bedrock_converse_image_block() ->
     image_block = converse[0]["content"][1]["image"]
     assert image_block["format"] == "jpeg"
     assert base64.b64decode(image_block["source"]["bytes"]) == image.data
+
+
+def test_truncated_image_is_rejected_before_it_reaches_the_model() -> None:
+    raw = _jpeg(400, 300)
+    with pytest.raises(ImageInputError, match="could not be decoded"):
+        fit_image_for_model(raw[: len(raw) // 2])
+
+
+def test_image_with_too_many_pixels_is_rejected(monkeypatch: pytest.MonkeyPatch) -> None:
+    raw = _jpeg(800, 800)
+    monkeypatch.setattr(image_input, "MAX_SOURCE_IMAGE_PIXELS", 500_000)
+    with pytest.raises(ImageInputError, match="pixels"):
+        fit_image_for_model(raw)
+
+
+def test_decompression_bomb_is_rejected(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Pillow raises at open time above twice MAX_IMAGE_PIXELS.
+    monkeypatch.setattr(Image, "MAX_IMAGE_PIXELS", 10_000)
+    with pytest.raises(ImageInputError, match="too many pixels"):
+        fit_image_for_model(_jpeg(400, 300))
+
+
+def test_oversized_base64_is_rejected_before_decoding(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(image_input, "MAX_SOURCE_IMAGE_BYTES", 1_000)
+    payload = base64.b64encode(b"\x00" * 2_000).decode("ascii")
+    with (
+        patch.object(image_input.base64, "b64decode", side_effect=AssertionError("decoded")),
+        pytest.raises(ImageInputError, match="larger than"),
+    ):
+        load_model_image(base64_data=payload)

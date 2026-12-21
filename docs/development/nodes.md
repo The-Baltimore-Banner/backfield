@@ -345,18 +345,20 @@ project embedding model. It reads images from an `image` object or an `images` l
 the upstream payload. Each image needs a `url` or `base64` field; `id` (or `image_id`),
 `caption`, `alt`, `description`, and `credit` are optional. A dict outside an `image` /
 `images` key counts as an image only when it has `base64`, or a `url` plus a `caption`, `alt`,
-or `credit`, and has no article fields (`headline` or a body field such as `body` or
-`content`). An article object's `url` is its page, so an article with no images returns the
-"No images found" warning.
+or `credit`, and has no article fields (`headline`, `title`, `author`, `byline`, `pub_date`,
+`published_at`, `entry_id`, or a body field such as `body` or `content`). An article object's
+`url` is its page, so an article with no images returns the "No images found" warning.
 
 The node sends each image to the description model as an inline image part, after the text
 prompt, through `call_llm(..., images=[...])`. `backfield_ai.image_input` downloads a `url`
 through LiteLLM's fetcher, which refuses private and internal addresses and stops at 25 MB. It
 then scales the image so its longest side is at most 1,568 pixels and its size at most 3 MB,
 inside the Bedrock Converse limits of 3.75 MB and 8,000 x 8,000 pixels. Small JPEG, PNG, GIF,
-and WebP images go through unchanged. When an image cannot be fetched or decoded, the node
-describes it from its text alone, sets `vision_input: false` on its row, and adds a warning.
-The description model must accept image input.
+and WebP images go through unchanged; sources over 50 million pixels are refused. When an image
+cannot be fetched or decoded, the node describes it from its text alone, sets
+`vision_input: false` on its row, and adds a warning. `vision_input: true` means the image was
+attached to the request. The description model must accept image input; when the call fails,
+the node adds a warning and, as before, records the error text as the description.
 
 The default prompt asks for what is visible. A saved flow that still holds the earlier
 text-only default prompt gets the new default when the image is attached. `credit` is stored on

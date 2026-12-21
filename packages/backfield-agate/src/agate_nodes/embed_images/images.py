@@ -11,6 +11,12 @@ from agate_runtime.upstream_input import flatten_upstream_inputs
 # ``url`` (its page), so a ``url`` key alone does not make a dict an image.
 ARTICLE_MARKER_KEYS: tuple[str, ...] = (
     "headline",
+    "title",
+    "author",
+    "byline",
+    "pub_date",
+    "published_at",
+    "entry_id",
     "article_text",
     "articleBody",
     "article_body",
@@ -50,7 +56,8 @@ def is_bare_image_object(obj: dict[str, Any]) -> bool:
     """Whether a dict outside an ``image`` / ``images`` key is itself an image.
 
     It must have ``base64``, or a ``url`` plus image metadata (caption, alt, or credit). A dict
-    with article fields (headline, body) is never an image: its ``url`` is the article page.
+    with article fields (headline, title, author, publication date, body) is never an image: its
+    ``url`` is the article page. Inside an ``image`` / ``images`` key, a ``url`` alone is enough.
     """
     if "image" in obj or "images" in obj:
         return False
