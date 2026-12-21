@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 from agate_utils.llm import call_llm
@@ -89,6 +90,81 @@ def _load_image_for_model(image_obj: dict[str, Any]) -> tuple[ModelImage | None,
     return model_image, None
 
 
+_MAX_REASON_CHARS = 200
+# Long base64 runs (inline image data) never belong in a warning.
+_BASE64_RUN = re.compile(r"[A-Za-z0-9+/=]{80,}")
+
+
+def _short_reason(exc: BaseException) -> str:
+    """Name the failure for a warning: the underlying exception class and a short message.
+
+    ``call_llm`` wraps the provider error ("LLM call failed after N attempts: ..."), so the class
+    of the original error comes from ``__cause__`` when there is one.
+    """
+    root = exc.__cause__ if exc.__cause__ is not None else exc
+    message = " ".join(str(root).split())
+    message = _BASE64_RUN.sub("[data omitted]", message)
+    if len(message) > _MAX_REASON_CHARS:
+        message = message[:_MAX_REASON_CHARS].rstrip() + "..."
+    return f"{type(root).__name__}: {message}" if message else type(root).__name__
+
+
+def _call_description_model(
+    prompt: str,
+    *,
+    model: str,
+    model_config_id: str | None,
+    image: ModelImage | None,
+) -> str:
+    return call_llm(
+        prompt=prompt,
+        model=model,
+        force_json=False,
+        model_config_id=model_config_id,
+        images=[image] if image is not None else None,
+    )
+
+
+def _describe_with_text_fallback(
+    *,
+    image_prompt: str,
+    text_prompt: str,
+    model_image: ModelImage | None,
+    model: str,
+    model_config_id: str | None,
+    index: int,
+) -> tuple[str, bool, list[str]]:
+    """Describe one image; when the call with the image fails, describe it from text once more.
+
+    Returns the description, whether the image was part of the request that produced it, and
+    any warnings. A model that cannot read images then still gets the caption-based description
+    it wrote before images were sent. When no image could be attached, there is one text-only
+    call and no retry. When every call fails, the error text is the description, as before.
+    """
+    warnings: list[str] = []
+    if model_image is not None:
+        try:
+            text = _call_description_model(
+                image_prompt, model=model, model_config_id=model_config_id, image=model_image
+            )
+            return text, True, warnings
+        except Exception as exc:
+            warnings.append(
+                f"Image at index {index}: image description failed ({_short_reason(exc)}); "
+                "described from text only."
+            )
+    try:
+        text = _call_description_model(
+            text_prompt, model=model, model_config_id=model_config_id, image=None
+        )
+        return text, False, warnings
+    except Exception as exc:
+        warnings.append(
+            f"Image at index {index}: the description model call failed: {_short_reason(exc)}"
+        )
+        return f"Error generating description: {exc}", False, warnings
+
+
 def run_embed_images(params: dict[str, Any], inputs: dict[str, Any]) -> dict[str, Any]:
     flattened = flatten_input(inputs if isinstance(inputs, dict) else {})
     images = extract_images(flattened)
@@ -136,25 +212,29 @@ def run_embed_images(params: dict[str, Any], inputs: dict[str, Any]) -> dict[str
             )
 
         caption, alt, existing_description = image_text_fields(image_obj)
-        description_prompt = build_description_prompt(
-            resolve_prompt(params.get("prompt"), image_attached=model_image is not None),
-            caption=caption,
-            alt=alt,
-            description=existing_description,
-            article_text=article_text,
+
+        prompt_inputs: dict[str, Any] = {
+            "caption": caption,
+            "alt": alt,
+            "description": existing_description,
+            "article_text": article_text,
+        }
+        image_prompt = build_description_prompt(
+            resolve_prompt(params.get("prompt"), image_attached=True), **prompt_inputs
+        )
+        text_prompt = build_description_prompt(
+            resolve_prompt(params.get("prompt"), image_attached=False), **prompt_inputs
         )
 
-        try:
-            generated_text = call_llm(
-                prompt=description_prompt,
-                model=description_model,
-                force_json=False,
-                model_config_id=description_config_id,
-                images=[model_image] if model_image is not None else None,
-            )
-        except Exception as exc:
-            generated_text = f"Error generating description: {exc}"
-            warnings.append(f"Image at index {index}: the description model call failed: {exc}")
+        generated_text, vision_used, call_warnings = _describe_with_text_fallback(
+            image_prompt=image_prompt,
+            text_prompt=text_prompt,
+            model_image=model_image,
+            model=description_model,
+            model_config_id=description_config_id,
+            index=index,
+        )
+        warnings.extend(call_warnings)
 
         result_data = dict(image_obj)
         image_id = resolve_image_id(image_obj)
@@ -162,7 +242,7 @@ def run_embed_images(params: dict[str, Any], inputs: dict[str, Any]) -> dict[str
         result_data["image_id"] = image_id
         result_data["generated_text"] = generated_text.strip()
         result_data["description_model"] = description_model
-        result_data["vision_input"] = model_image is not None
+        result_data["vision_input"] = vision_used
         credit = image_credit(image_obj)
         if credit:
             result_data["credit"] = credit

@@ -359,9 +359,12 @@ then scales the image so its longest side is at most 1,568 pixels and its size a
 inside the Bedrock Converse limits of 3.75 MB and 8,000 x 8,000 pixels. Small JPEG, PNG, GIF,
 and WebP images go through unchanged; sources over 50 million pixels are refused. When an image
 cannot be fetched or decoded, the node describes it from its text alone, sets
-`vision_input: false` on its row, and adds a warning. `vision_input: true` means the image was
-attached to the request. The description model must accept image input; when the call fails,
-the node adds a warning and, as before, records the error text as the description.
+`vision_input: false` on its row, and adds a warning. When the call with the image fails (for
+example, the model cannot read images), the node makes one more call without the image, with the
+text-only prompt (a custom prompt stays as written), sets `vision_input: false`, and adds a
+warning that names the error. `vision_input: true` means the description came from a request
+that carried the image. When the text-only call also fails, the node adds a warning and, as
+before, records the error text as the description.
 
 The default prompt asks for what is visible. A saved flow that still holds the earlier
 text-only default prompt gets the new default when the image is attached. `credit` is stored on

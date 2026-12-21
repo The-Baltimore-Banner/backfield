@@ -173,6 +173,7 @@ def test_node_falls_back_to_text_with_a_warning_when_the_image_cannot_load(
 
     output = run_embed_images({}, {"node-2": dict(_IMAGE_INPUT)})
 
+    assert len(recorder.calls) == 1
     call = recorder.calls[0]
     assert call["images"] is None
     assert call["prompt"].startswith(TEXT_ONLY_PROMPT)
@@ -197,17 +198,122 @@ def test_node_metadata_default_prompt_matches_the_code() -> None:
     assert metadata["defaultParams"]["prompt"] == DEFAULT_PROMPT
 
 
-def test_node_warns_when_the_description_call_fails(monkeypatch: pytest.MonkeyPatch) -> None:
-    sent_image = ModelImage(media_type="image/jpeg", data=b"\xff\xd8jpeg", width=10, height=10)
-    _patch_node_dependencies(monkeypatch, load_image=lambda **_kwargs: sent_image)
+class _ImageRefusingLLM(_RecordingLLM):
+    """Fails every call that carries an image; answers text-only calls."""
 
-    def _failing_llm(**_kwargs: Any) -> str:
-        raise RuntimeError("model does not accept image input")
+    def __init__(self, error: Exception) -> None:
+        super().__init__()
+        self.error = error
+
+    def __call__(self, **kwargs: Any) -> str:
+        self.calls.append(kwargs)
+        if kwargs.get("images"):
+            raise self.error
+        return "A caption-based description."
+
+
+def _wrapped(error: Exception) -> Exception:
+    """The shape ``call_llm`` raises: a wrapper whose cause is the provider error."""
+    try:
+        raise Exception(f"LLM call failed after 3 attempts: {error}") from error
+    except Exception as wrapped:
+        return wrapped
+
+
+class BadRequestError(Exception):
+    """Stands in for a provider error class."""
+
+
+_SENT_IMAGE = ModelImage(media_type="image/jpeg", data=b"\xff\xd8jpeg", width=10, height=10)
+
+
+def test_failed_image_call_falls_back_to_one_text_only_call(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_node_dependencies(monkeypatch, load_image=lambda **_kwargs: _SENT_IMAGE)
+    recorder = _ImageRefusingLLM(_wrapped(BadRequestError("model does not accept image input")))
+    monkeypatch.setattr(node_module, "call_llm", recorder)
+
+    output = run_embed_images({}, {"node-2": dict(_IMAGE_INPUT)})
+
+    assert [call["images"] for call in recorder.calls] == [[_SENT_IMAGE], None]
+    assert recorder.calls[0]["prompt"].startswith(DEFAULT_PROMPT)
+    assert recorder.calls[1]["prompt"].startswith(TEXT_ONLY_PROMPT)
+    assert "Caption: A player reacts during the review." in recorder.calls[1]["prompt"]
+    row = output["image_embeddings"][0]
+    assert row["generated_text"] == "A caption-based description."
+    assert row["vision_input"] is False
+    assert output["warnings"] == [
+        "Image at index 0: image description failed "
+        "(BadRequestError: model does not accept image input); described from text only."
+    ]
+
+
+def test_text_only_fallback_keeps_a_custom_prompt(monkeypatch: pytest.MonkeyPatch) -> None:
+    _patch_node_dependencies(monkeypatch, load_image=lambda **_kwargs: _SENT_IMAGE)
+    recorder = _ImageRefusingLLM(RuntimeError("no images"))
+    monkeypatch.setattr(node_module, "call_llm", recorder)
+
+    run_embed_images({"prompt": "Describe the mood."}, {"node-2": dict(_IMAGE_INPUT)})
+
+    assert [call["prompt"].split("\n")[0] for call in recorder.calls] == [
+        "Describe the mood.",
+        "Describe the mood.",
+    ]
+
+
+def test_fallback_warning_omits_inline_image_data(monkeypatch: pytest.MonkeyPatch) -> None:
+    _patch_node_dependencies(monkeypatch, load_image=lambda **_kwargs: _SENT_IMAGE)
+    leaked = "data:image/jpeg;base64," + "QUJD" * 100
+    monkeypatch.setattr(
+        node_module, "call_llm", _ImageRefusingLLM(RuntimeError(f"bad request body {leaked}"))
+    )
+
+    output = run_embed_images({}, {"node-2": dict(_IMAGE_INPUT)})
+
+    warning = output["warnings"][0]
+    assert "QUJDQUJD" not in warning
+    assert "[data omitted]" in warning
+    assert len(warning) < 400
+
+
+def test_node_keeps_the_error_text_when_both_calls_fail(monkeypatch: pytest.MonkeyPatch) -> None:
+    _patch_node_dependencies(monkeypatch, load_image=lambda **_kwargs: _SENT_IMAGE)
+    calls: list[dict[str, Any]] = []
+
+    def _failing_llm(**kwargs: Any) -> str:
+        calls.append(kwargs)
+        raise RuntimeError("model unavailable")
 
     monkeypatch.setattr(node_module, "call_llm", _failing_llm)
 
     output = run_embed_images({}, {"node-2": dict(_IMAGE_INPUT)})
 
+    assert [call["images"] for call in calls] == [[_SENT_IMAGE], None]
+    row = output["image_embeddings"][0]
+    assert row["generated_text"] == "Error generating description: model unavailable"
+    assert row["vision_input"] is False
     assert output["warnings"] == [
-        "Image at index 0: the description model call failed: model does not accept image input"
+        "Image at index 0: image description failed (RuntimeError: model unavailable); "
+        "described from text only.",
+        "Image at index 0: the description model call failed: RuntimeError: model unavailable",
     ]
+
+
+def test_no_retry_when_no_image_was_attached(monkeypatch: pytest.MonkeyPatch) -> None:
+    def _load(**_kwargs: Any) -> ModelImage:
+        raise ImageInputError("The data is not an image in a supported format.")
+
+    _patch_node_dependencies(monkeypatch, load_image=_load)
+    calls: list[dict[str, Any]] = []
+
+    def _failing_llm(**kwargs: Any) -> str:
+        calls.append(kwargs)
+        raise RuntimeError("model unavailable")
+
+    monkeypatch.setattr(node_module, "call_llm", _failing_llm)
+
+    output = run_embed_images({}, {"node-2": dict(_IMAGE_INPUT)})
+
+    assert [call["images"] for call in calls] == [None]
+    assert output["image_embeddings"][0]["vision_input"] is False
