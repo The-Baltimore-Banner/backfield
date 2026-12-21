@@ -21,9 +21,12 @@ from backfield_db import (
     BackfieldBoundaryLayer,
     BackfieldBoundaryLicense,
     BackfieldBoundaryOverlap,
+    BackfieldOrganization,
     BackfieldUnitType,
 )
+from backfield_entities.geo.boundary_layers import visible_layers
 from backfield_entities.geo.boundary_overlap import (
+    DeclaredParentOwnerError,
     DeclaredParentShareTooLowError,
     DeclaredParentSourceError,
     record_layer_overlaps,
@@ -101,9 +104,12 @@ class _Store:
         source: str | None = None,
         vintage_year: int = 2026,
         declared_parent: BackfieldBoundary | None = None,
+        organization: BackfieldOrganization | None = None,
+        key: str | None = None,
     ) -> BackfieldBoundaryLayer:
         layer = BackfieldBoundaryLayer(
-            key=f"{name}-{uuid4().hex[:8]}",
+            organization_id=organization.id if organization is not None else None,
+            key=key or f"{name}-{uuid4().hex[:8]}",
             name=name,
             source=source or self.source,
             vintage_year=vintage_year,
@@ -132,6 +138,14 @@ class _Store:
         self.session.flush()
         self.session.refresh(boundary)
         return boundary
+
+
+def _organization(session: Session, name: str) -> BackfieldOrganization:
+    organization = BackfieldOrganization(name=name, slug=f"test-{name}-{uuid4().hex[:8]}")
+    session.add(organization)
+    session.flush()
+    assert organization.id is not None
+    return organization
 
 
 def _overlap(
@@ -536,3 +550,233 @@ def test_a_share_comparison_never_replaces_a_declared_row(session: Session) -> N
     assert row is not None
     assert row.method == "declared_parent"
     assert _inside(session, edge, outline)
+
+
+# --- owners: shared layers and organization layers --------------------------------------------
+
+
+def test_a_layer_key_is_unique_for_each_owner(session: Session, connection: Connection) -> None:
+    store = _Store(session)
+    banner, other = _organization(session, "banner"), _organization(session, "other")
+    key = f"neighborhoods-{uuid4().hex[:8]}"
+    store.layer("neighborhoods", organization=banner, key=key)
+    store.layer("neighborhoods", organization=other, key=key)
+    store.layer("neighborhoods", key=key)  # one shared layer with the key is allowed too
+
+    for organization in (banner, None):
+        with pytest.raises(IntegrityError), connection.begin_nested():
+            connection.execute(
+                text(
+                    "INSERT INTO backfield_boundary_layer"
+                    " (organization_id, key, name, source, vintage_year, license_id)"
+                    " VALUES (:organization_id, :key, 'again', 'src', 2026, :license_id)"
+                ),
+                {
+                    "organization_id": organization.id if organization else None,
+                    "key": key,
+                    "license_id": store.license_id,
+                },
+            )
+
+
+def test_same_source_comparison_never_joins_layers_of_different_owners(
+    session: Session,
+) -> None:
+    store = _Store(session)
+    shapes = _tiger_like(store)
+    banner, other = _organization(session, "banner"), _organization(session, "other")
+    # Each organization loads its own places under the shared layers' source label.
+    banner_places = store.layer("places", organization=banner)
+    banner_city = store.boundary(banner_places, "city", "Banner City", _CITY)
+    other_places = store.layer("places", organization=other)
+    other_city = store.boundary(other_places, "city", "Other City", _CITY)
+    # A second Banner layer with the same label is a peer of the first.
+    banner_wards = store.layer("wards", organization=banner)
+    banner_ward = store.boundary(
+        banner_wards, "neighborhood", "Ward", _box(-76.75, 39.52, -76.7, 39.55)
+    )
+    for layer in (banner_places, other_places, banner_wards):
+        record_layer_overlaps(session, layer.id)  # type: ignore[arg-type]
+
+    for owned in (banner_city, other_city):
+        for shared in (shapes["city"], shapes["west"], shapes["state"]):
+            assert _overlap(session, owned, shared) is None, (owned.name, shared.name)
+    assert _overlap(session, banner_city, other_city) is None
+    # Same owner, same label: compared, so the rule above is about owners, not labels.
+    assert _inside(session, banner_ward, banner_city)
+    assert _parent_id(session, banner_ward) == banner_city.id
+
+
+def test_a_declared_parent_in_another_organizations_layer_is_refused(session: Session) -> None:
+    store = _Store(session)
+    shapes = _tiger_like(store)
+    banner, other = _organization(session, "banner"), _organization(session, "other")
+    banner_layer = store.layer(
+        "neighborhoods",
+        source=store.city_source,
+        declared_parent=shapes["city"],
+        organization=banner,
+    )
+    banner_shape = store.boundary(
+        banner_layer, "neighborhood", "Big", _box(-76.78, 39.51, -76.62, 39.59)
+    )
+    record_layer_overlaps(session, banner_layer.id)  # type: ignore[arg-type]
+
+    other_layer = store.layer(
+        "blocks",
+        source=f"test-blocks-{uuid4().hex[:8]}",
+        declared_parent=banner_shape,
+        organization=other,
+    )
+    other_shape = store.boundary(
+        other_layer, "neighborhood", "Block", _box(-76.75, 39.52, -76.7, 39.55)
+    )
+
+    with pytest.raises(DeclaredParentOwnerError):
+        record_layer_overlaps(session, other_layer.id)  # type: ignore[arg-type]
+    for container in (banner_shape, shapes["city"], shapes["west"], shapes["state"]):
+        assert _overlap(session, other_shape, container) is None
+
+
+def test_a_shared_layer_cannot_declare_a_parent_in_an_organization_layer(
+    session: Session,
+) -> None:
+    store = _Store(session)
+    shapes = _tiger_like(store)
+    banner = _organization(session, "banner")
+    banner_layer = store.layer(
+        "neighborhoods",
+        source=store.city_source,
+        declared_parent=shapes["city"],
+        organization=banner,
+    )
+    banner_shape = store.boundary(
+        banner_layer, "neighborhood", "Big", _box(-76.78, 39.51, -76.62, 39.59)
+    )
+    record_layer_overlaps(session, banner_layer.id)  # type: ignore[arg-type]
+
+    shared_layer = store.layer(
+        "blocks", source=f"test-blocks-{uuid4().hex[:8]}", declared_parent=banner_shape
+    )
+    shared_shape = store.boundary(
+        shared_layer, "neighborhood", "Block", _box(-76.75, 39.52, -76.7, 39.55)
+    )
+
+    with pytest.raises(DeclaredParentOwnerError):
+        record_layer_overlaps(session, shared_layer.id)  # type: ignore[arg-type]
+    for container in (banner_shape, shapes["city"], shapes["west"], shapes["state"]):
+        assert _overlap(session, shared_shape, container) is None
+
+
+def test_an_organization_layer_with_the_shared_source_label_can_declare_a_shared_parent(
+    session: Session,
+) -> None:
+    store = _Store(session)
+    shapes = _tiger_like(store)
+    banner = _organization(session, "banner")
+    # The organization loads part of a TIGER-labeled file. It is not a peer of the shared
+    # layers, so it is not compared with them, and its declaration is not refused.
+    tracts = store.layer("tracts", declared_parent=shapes["city"], organization=banner)
+    tract = store.boundary(tracts, "neighborhood", "Tract", _box(-76.75, 39.52, -76.7, 39.55))
+
+    record_layer_overlaps(session, tracts.id)  # type: ignore[arg-type]
+
+    for container in (shapes["city"], shapes["west"], shapes["state"]):
+        assert _inside(session, tract, container), container.name
+    assert _parent_id(session, tract) == shapes["city"].id
+
+
+def test_a_shared_boundary_is_never_inside_an_organization_boundary(session: Session) -> None:
+    store = _Store(session)
+    shapes = _tiger_like(store)
+    banner = _organization(session, "banner")
+    # The organization's outline of the county has the county's exact shape, and its region
+    # covers the whole state.
+    outlines = store.layer(
+        "outlines",
+        source=store.city_source,
+        declared_parent=shapes["west"],
+        organization=banner,
+    )
+    outline = store.boundary(outlines, "county", "West Outline", _WEST_COUNTY)
+    regions = store.layer("regions", organization=banner)  # the shared layers' source label
+    region = store.boundary(regions, "neighborhood", "Everything", _box(-78.0, 38.0, -75.0, 41.0))
+    for layer in (outlines, regions):
+        record_layer_overlaps(session, layer.id)  # type: ignore[arg-type]
+
+    assert _inside(session, outline, shapes["west"])
+    assert not _inside(session, shapes["west"], outline)
+    assert _overlap(session, shapes["state"], region) is None
+    leaked = session.execute(
+        text(
+            """
+            SELECT count(*)
+            FROM backfield_boundary_overlap o
+            JOIN backfield_boundary a ON a.id = o.boundary_a_id
+            JOIN backfield_boundary_layer la ON la.id = a.layer_id
+            JOIN backfield_boundary b ON b.id = o.boundary_b_id
+            JOIN backfield_boundary_layer lb ON lb.id = b.layer_id
+            WHERE (o.a_inside_b AND la.organization_id IS NULL AND lb.organization_id IS NOT NULL)
+               OR (o.b_inside_a AND lb.organization_id IS NULL AND la.organization_id IS NOT NULL)
+            """
+        )
+    ).scalar_one()
+    assert leaked == 0
+    assert _parent_id(session, shapes["west"]) == shapes["state"].id
+    assert _parent_id(session, shapes["city"]) == shapes["west"].id
+
+
+def test_an_organization_sees_shared_layers_and_its_own(session: Session) -> None:
+    store = _Store(session)
+    banner, other = _organization(session, "banner"), _organization(session, "other")
+    shared = store.layer("counties")
+    mine = store.layer("neighborhoods", organization=banner)
+    theirs = store.layer("neighborhoods", organization=other)
+
+    seen = {layer.id for layer in visible_layers(session, banner.id)}  # type: ignore[arg-type]
+
+    assert shared.id in seen
+    assert mine.id in seen
+    assert theirs.id not in seen
+
+
+def test_deleting_an_organization_removes_its_layers_and_keeps_shared_ones(
+    session: Session,
+) -> None:
+    store = _Store(session)
+    shapes = _tiger_like(store)
+    banner = _organization(session, "banner")
+    neighborhoods = store.layer(
+        "neighborhoods",
+        source=store.city_source,
+        declared_parent=shapes["city"],
+        organization=banner,
+    )
+    big = store.boundary(neighborhoods, "neighborhood", "Big", _box(-76.78, 39.51, -76.62, 39.59))
+    record_layer_overlaps(session, neighborhoods.id)  # type: ignore[arg-type]
+    # A second layer of the same organization declares its parent in the first.
+    blocks = store.layer(
+        "blocks",
+        source=f"test-blocks-{uuid4().hex[:8]}",
+        declared_parent=big,
+        organization=banner,
+    )
+    store.boundary(blocks, "neighborhood", "Block", _box(-76.75, 39.52, -76.7, 39.55))
+    record_layer_overlaps(session, blocks.id)  # type: ignore[arg-type]
+    session.expunge_all()
+
+    session.execute(text("DELETE FROM backfield_organization WHERE id = :id"), {"id": banner.id})
+
+    remaining = session.execute(
+        text("SELECT count(*) FROM backfield_boundary_layer WHERE organization_id = :id"),
+        {"id": banner.id},
+    ).scalar_one()
+    assert remaining == 0
+    assert (
+        session.execute(
+            text("SELECT count(*) FROM backfield_boundary WHERE id = :id"), {"id": big.id}
+        ).scalar_one()
+        == 0
+    )
+    assert session.get(BackfieldBoundary, shapes["city"].id) is not None
+    assert _inside(session, shapes["city"], shapes["west"])

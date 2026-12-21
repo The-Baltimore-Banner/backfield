@@ -19,6 +19,12 @@ Two rules make the decision:
   than ``DECLARED_PARENT_MIN_SHARE`` of its area inside the parent. No row is written between a
   shape and any other boundary, so a drawing sliver over a neighboring city makes no overlap.
 
+Both rules stay inside what one organization can see. A layer's owner is its
+``organization_id``: ``NULL`` for a shared reference layer, or one organization. Same-source
+peers have the same owner. A declared parent is in a shared layer or in a layer of the same
+organization, and a shared layer's declared parent is shared. So a shared boundary is never
+inside an organization's boundary, and no row joins the layers of two organizations.
+
 Two boundaries that are each inside the other are equivalent (a city that is also its county).
 The parent of a boundary is the smallest boundary that contains it and is not equivalent to it.
 
@@ -98,7 +104,11 @@ class LayerOverlapReport(BaseModel):
 
 
 class DeclaredParentSourceError(ValueError):
-    """A layer declares a parent from its own source and vintage."""
+    """A layer declares a parent from its own source, vintage, and owner."""
+
+
+class DeclaredParentOwnerError(ValueError):
+    """A layer declares a parent that its owner cannot see, or a shared layer an owned parent."""
 
 
 class DeclaredParentShareTooLowError(ValueError):
@@ -139,8 +149,10 @@ def is_suspect_share(share: float) -> bool:
     return any(low < share < high for low, high in SUSPECT_SHARE_BANDS)
 
 
-# Shares of each pair that intersects. Polygons that only touch give an empty polygon
-# intersection, so both shares are 0 and the pair is dropped.
+# Shares of each pair that intersects, among the layers with the same source, vintage, and
+# owner. Two organizations can load files under one source label; they are not compared.
+# Polygons that only touch give an empty polygon intersection, so both shares are 0 and the
+# pair is dropped.
 _PAIR_SHARES_SQL = text(
     """
     WITH mine AS (
@@ -150,7 +162,9 @@ _PAIR_SHARES_SQL = text(
         SELECT b.id, b.geometry
         FROM backfield_boundary b
         JOIN backfield_boundary_layer l ON l.id = b.layer_id
-        WHERE l.source = :source AND l.vintage_year = :vintage_year
+        WHERE l.source = :source
+          AND l.vintage_year = :vintage_year
+          AND l.organization_id IS NOT DISTINCT FROM CAST(:organization_id AS integer)
     ),
     pairs AS (
         SELECT DISTINCT LEAST(m.id, p.id) AS a_id, GREATEST(m.id, p.id) AS b_id
@@ -431,7 +445,12 @@ def _record_same_source_overlaps(
     assert layer.id is not None
     rows = session.execute(
         _PAIR_SHARES_SQL,
-        {"layer_id": layer.id, "source": layer.source, "vintage_year": layer.vintage_year},
+        {
+            "layer_id": layer.id,
+            "source": layer.source,
+            "vintage_year": layer.vintage_year,
+            "organization_id": layer.organization_id,
+        },
     ).all()
     session.execute(_DELETE_SAME_SOURCE_ROWS_SQL, {"layer_id": layer.id})
     report = SameSourceReport(pairs_recorded=0)
@@ -525,19 +544,37 @@ def _record_declared_parent_overlaps(
     )
 
 
-def _check_declared_parent_source(session: Session, layer: BackfieldBoundaryLayer) -> None:
-    """Refuse a declared parent from the layer's own source and vintage.
+def _check_declared_parent(session: Session, layer: BackfieldBoundaryLayer) -> None:
+    """Refuse a declared parent that the owner cannot see, or one from the layer's own peers.
 
-    Shapes from one source and vintage are compared by share of area, so a declaration there
-    would contradict the share rule. Such a layer needs no declaration.
+    The parent must be in a shared layer or in a layer of the same organization. A shared
+    layer's parent must be shared, so that a shared boundary is never inside an organization's
+    boundary.
+
+    Shapes with one source, vintage, and owner are compared by share of area, so a declaration
+    there would contradict the share rule. Such a layer needs no declaration. A layer of another
+    owner with the same source label is not a peer, and can declare a parent.
     """
     parent = session.get(BackfieldBoundary, layer.declared_parent_boundary_id)
     if parent is None:
         raise ValueError(f"Layer {layer.key!r}: the declared parent does not exist")
     parent_layer = _load_layer(session, parent.layer_id)
-    if (parent_layer.source, parent_layer.vintage_year) == (layer.source, layer.vintage_year):
+    if parent_layer.organization_id is not None and (
+        parent_layer.organization_id != layer.organization_id
+    ):
+        raise DeclaredParentOwnerError(
+            f"Layer {layer.key!r} (owner {layer.organization_id or 'shared'}) declares a parent in "
+            f"layer {parent_layer.key!r}, which belongs to organization "
+            f"{parent_layer.organization_id}. A declared parent must be in a shared layer or in a "
+            "layer of the same organization, and a shared layer's parent must be shared."
+        )
+    if (parent_layer.source, parent_layer.vintage_year, parent_layer.organization_id) == (
+        layer.source,
+        layer.vintage_year,
+        layer.organization_id,
+    ):
         raise DeclaredParentSourceError(
-            f"Layer {layer.key!r} declares a parent from its own source and vintage "
+            f"Layer {layer.key!r} declares a parent from its own source, vintage, and owner "
             f"({layer.source!r}, {layer.vintage_year}). Same-source shapes are compared by "
             "share of area; remove the declaration."
         )
@@ -585,14 +622,15 @@ def record_layer_overlaps(session: Session, layer_id: int) -> LayerOverlapReport
     that chain is reloaded with different shapes, run the declared-parent layers below it again.
 
     It writes in the caller's transaction and does not commit. On
-    ``DeclaredParentShareTooLowError`` or ``DeclaredParentSourceError`` it has written nothing,
+    ``DeclaredParentShareTooLowError``, ``DeclaredParentSourceError``, or
+    ``DeclaredParentOwnerError`` it has written nothing,
     and the caller should roll back the inserted shapes.
     """
     layer = _load_layer(session, layer_id)
     declared: DeclaredParentReport | None = None
     if layer.declared_parent_boundary_id is not None:
         # The checks come first so that a stopped load writes no overlap row at all.
-        _check_declared_parent_source(session, layer)
+        _check_declared_parent(session, layer)
         declared = _record_declared_parent_overlaps(session, layer)
     same_source = _record_same_source_overlaps(session, layer)
     affected = [

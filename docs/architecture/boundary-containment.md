@@ -26,17 +26,25 @@ The tables are in `packages/backfield-db/src/backfield_db/boundary_models.py`. T
 |---|---|
 | `backfield_unit_type` | The registry of unit types. `is_administrative` separates units of government (`state`, `county`, `city`) from other layers (`cdp`, `neighborhood`). A Census designated place is a statistical area, so it is not administrative. |
 | `backfield_boundary_license` | The license and attribution of a source. |
-| `backfield_boundary_layer` | One loaded file: source, vintage year, license, and an optional declared parent with who declared it and when. |
+| `backfield_boundary_layer` | One loaded file: owner, source, vintage year, license, and an optional declared parent with who declared it and when. The key is unique for each owner. |
 | `backfield_boundary` | One MultiPolygon (SRID 4326) with its layer, unit type, source ID, `nesting_level`, `effective_from` and `effective_to`, and the computed parent. A CHECK refuses an invalid or empty shape. |
 | `backfield_boundary_overlap` | One row for each pair of boundaries that share area: the share of each inside the other, the two containment flags, and the method (`same_source` or `declared_parent`). |
 
-The store is reference data that every organization shares, so its tables have no `organization_id`. Each layer records its own license.
+Each layer has an owner, `organization_id`. A layer with no owner is shared reference data that every organization sees, such as the TIGER states, counties, and places. A layer with an owner belongs to that organization, such as its neighborhood map or a named region, and other organizations do not see it. Each layer records its own license.
+
+Overlaps only join layers that one organization can see together:
+
+- Same-source comparison matches layers with the same source, vintage, and owner. Two organizations can load files under one source label, and their shapes are not compared.
+- An organization layer can declare a parent in a shared layer or in a layer of its own organization. A shared layer can declare a parent only in a shared layer.
+- So a shared boundary is never inside an organization's boundary, and its parent is always shared.
+
+A read on behalf of an organization filters layers with `layer_visible_to` in `packages/backfield-entities/src/backfield_entities/geo/boundary_layers.py`: shared layers plus that organization's own. Deleting an organization deletes its layers, their boundaries, and their overlap rows. Shared layers stay.
 
 `record_layer_overlaps` runs after a layer's shapes are inserted. It does these steps in this order:
 
-1. When the layer names a parent, it checks the declaration. It refuses a parent from the layer's own source and vintage, because those shapes are compared by share of area. It stops when a shape has less than half its area inside the parent.
+1. When the layer names a parent, it checks the declaration. It refuses a parent that the layer's owner cannot see, and a parent in an organization layer for a shared layer. It refuses a parent from the layer's own source, vintage, and owner, because those shapes are compared by share of area. It stops when a shape has less than half its area inside the parent.
 2. It writes the declared-parent rows: each shape is inside the parent and every boundary that contains the parent.
-3. It applies the same-source rule to every boundary with the layer's source and vintage. A share comparison never replaces a declared-parent row.
+3. It applies the same-source rule to every boundary with the layer's source, vintage, and owner. A share comparison never replaces a declared-parent row.
 4. It sets the inside flags that follow from chains: A inside B and B inside C makes A inside C.
 5. It recomputes the parent of each affected boundary.
 
