@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import pytest
 from agate_nodes.embed_text.composer import (
+    DEFAULT_EMBED_INPUT_CHAR_BUDGET,
     DEFAULT_EMBED_INPUT_TOKEN_BUDGET,
     compose_article_embed_text,
 )
@@ -86,3 +87,19 @@ def test_compose_leaves_short_articles_unchanged() -> None:
     result, truncated = compose_article_embed_text({"text": "Short body.", "headline": "Head"})
     assert truncated is False
     assert result == "Head\n\nShort body."
+
+
+def test_compose_keeps_short_word_text_within_the_character_limit() -> None:
+    """Short common words cost one token each, so 8,000 tokens can exceed 50,000 characters.
+
+    Amazon Nova Multimodal Embeddings refuses such input outright, so the composer cuts it.
+    """
+    long_body = " ".join(["neighborhood", "transit", "council", "residents"] * 4000)
+    result, truncated = compose_article_embed_text(
+        {"text": long_body, "headline": "Headline", "url": "https://example.com/a"}
+    )
+    assert truncated is True
+    assert len(result) <= DEFAULT_EMBED_INPUT_CHAR_BUDGET
+    assert count_tokens(result) <= DEFAULT_EMBED_INPUT_TOKEN_BUDGET
+    assert result.startswith("Headline")
+    assert result.endswith("https://example.com/a")

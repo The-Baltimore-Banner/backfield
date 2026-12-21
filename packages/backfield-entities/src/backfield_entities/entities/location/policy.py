@@ -1333,7 +1333,7 @@ def location_match_shortlist(
     location: SubstrateLocation,
     entry: dict[str, Any] | None = None,
     limit: int = LOCATION_SHORTLIST_LIMIT,
-    include_semantic: bool = False,
+    semantic_embedding_model: str | None = None,
 ) -> MatchShortlist:
     """Shared matcher for a substrate location: exact keys, gated fuzzy text, nearby points."""
     shortlist = MatchShortlist(entity_type="location")
@@ -1414,12 +1414,13 @@ def location_match_shortlist(
             entries[cid] = existing
         merge_channel(existing, "proximity", f"within_{int(round(meters))}m")
 
-    if include_semantic and location.id is not None and entries:
+    if semantic_embedding_model and location.id is not None and entries:
         semantic = semantic_similarity_by_canonical(
             session,
             entity_type="location",
             substrate_id=int(location.id),
             canonical_ids=sorted(entries),
+            embedding_model=semantic_embedding_model,
         )
         for cid, similarity in semantic.items():
             if similarity >= SEMANTIC_PROMOTE_SIMILARITY and cid in entries:

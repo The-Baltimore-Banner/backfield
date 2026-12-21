@@ -168,13 +168,13 @@ def _apply_person_outcome(
     vector: list[float] | None,
     error_message: str | None,
     embedding_model: str,
-    embedding_dimensions: int | None,
 ) -> None:
     if vector is not None:
         row.embedding = vector
         row.embedding_status = SEMANTIC_EMBEDDING_STATUS_READY
         row.embedding_model = embedding_model
-        row.embedding_dimensions = embedding_dimensions
+        # The stored length is the vector's own length, not the batch-level value.
+        row.embedding_dimensions = len(vector)
         row.embedding_error = None
         row.embedded_at = datetime.now(UTC)
     else:
@@ -188,13 +188,13 @@ def _apply_location_outcome(
     vector: list[float] | None,
     error_message: str | None,
     embedding_model: str,
-    embedding_dimensions: int | None,
 ) -> None:
     if vector is not None:
         row.embedding = vector
         row.embedding_status = SEMANTIC_EMBEDDING_STATUS_READY
         row.embedding_model = embedding_model
-        row.embedding_dimensions = embedding_dimensions
+        # The stored length is the vector's own length, not the batch-level value.
+        row.embedding_dimensions = len(vector)
         row.embedding_error = None
         row.embedded_at = datetime.now(UTC)
     else:
@@ -208,13 +208,13 @@ def _apply_organization_outcome(
     vector: list[float] | None,
     error_message: str | None,
     embedding_model: str,
-    embedding_dimensions: int | None,
 ) -> None:
     if vector is not None:
         row.embedding = vector
         row.embedding_status = SEMANTIC_EMBEDDING_STATUS_READY
         row.embedding_model = embedding_model
-        row.embedding_dimensions = embedding_dimensions
+        # The stored length is the vector's own length, not the batch-level value.
+        row.embedding_dimensions = len(vector)
         row.embedding_error = None
         row.embedded_at = datetime.now(UTC)
     else:
@@ -227,9 +227,12 @@ def apply_embedding_batch_outcomes(
     *,
     outcomes: list[EmbeddingVectorOutcome],
     embedding_model: str,
-    embedding_dimensions: int | None,
 ) -> EmbeddingApplySummary:
-    """Write embedding vectors or failure metadata onto semantic document rows."""
+    """Write embedding vectors or failure metadata onto semantic document rows.
+
+    Each ready row records ``embedding_model`` (the LiteLLM route) and the length of its own
+    vector, which together are the identity that semantic readers compare.
+    """
     summary = EmbeddingApplySummary()
     for outcome in outcomes:
         doc = outcome.document
@@ -248,7 +251,6 @@ def apply_embedding_batch_outcomes(
                 vector=outcome.vector,
                 error_message=outcome.error_message,
                 embedding_model=embedding_model,
-                embedding_dimensions=embedding_dimensions,
             )
         elif doc.entity_type == "location":
             _apply_location_outcome(
@@ -256,7 +258,6 @@ def apply_embedding_batch_outcomes(
                 vector=outcome.vector,
                 error_message=outcome.error_message,
                 embedding_model=embedding_model,
-                embedding_dimensions=embedding_dimensions,
             )
         else:
             _apply_organization_outcome(
@@ -264,7 +265,6 @@ def apply_embedding_batch_outcomes(
                 vector=outcome.vector,
                 error_message=outcome.error_message,
                 embedding_model=embedding_model,
-                embedding_dimensions=embedding_dimensions,
             )
         session.add(row)
         if outcome.vector is not None:

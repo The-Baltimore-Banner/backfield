@@ -64,8 +64,8 @@ def persist_article_embedding_after_db_output(
             "error": "article_embedding.embedding_model is required",
         }
 
-    dimensions_raw = block.get("embedding_dimensions")
-    dimensions = int(dimensions_raw) if dimensions_raw is not None else len(vector)
+    # The stored length is the vector's own length, whatever the provider reported.
+    dimensions = len(vector)
     config_id_raw = block.get("embedding_ai_model_config_id")
     config_id = (
         config_id_raw.strip()
@@ -91,6 +91,8 @@ def persist_article_embedding_after_db_output(
         and existing is not None
         and existing.embedded_text == embedded_text
         and existing.embedding_model == model
+        and existing.embedding_dimensions == dimensions
+        and existing.embedding_ai_model_config_id == config_id
     ):
         return {
             "status": "skipped",

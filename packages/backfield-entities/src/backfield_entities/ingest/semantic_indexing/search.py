@@ -116,6 +116,7 @@ def _apply_shared_filters(
     *,
     doc_model: type,
     project_id: int,
+    embedding_model: str,
     filters: SemanticMentionSearchFilters,
     entity_id_col: Any,
     mention_id_col: Any,
@@ -127,6 +128,8 @@ def _apply_shared_filters(
         doc_model.project_id == project_id,
         doc_model.embedding_status == SEMANTIC_EMBEDDING_STATUS_READY,
         doc_model.embedding.isnot(None),
+        # Only documents embedded by the query's model; _rank_and_page also checks the length.
+        doc_model.embedding_model == embedding_model,
     )
     if filters.active_only:
         stmt = stmt.where(doc_model.active.is_(True), doc_model.stale.is_(False))
@@ -252,6 +255,12 @@ def _rank_and_page(
     limit: int,
     offset: int,
 ) -> tuple[list[tuple[float, tuple[Any, ...]]], int]:
+    """Score rows that share the query's embedding identity; drop every other row.
+
+    The SQL filter already keeps only the query's model. A row whose vector length differs
+    from the query's was embedded at another output size, so it is left out instead of
+    scored: it never appears in the hits or in the total.
+    """
     ranked: list[tuple[float, tuple[Any, ...]]] = []
     for row in rows:
         doc = row[doc_index]
@@ -263,7 +272,7 @@ def _rank_and_page(
         ):
             continue
         vector = _coerce_embedding_vector(getattr(doc, "embedding", None))
-        if vector is None:
+        if vector is None or len(vector) != len(query_vector):
             continue
         score = cosine_similarity(query_vector, vector)
         ranked.append((score, row))
@@ -281,11 +290,16 @@ def search_person_semantic_mentions(
     *,
     project_id: int,
     query_vector: list[float],
+    query_embedding_model: str,
     filters: PersonSemanticSearchFilters,
     limit: int = 20,
     offset: int = 0,
 ) -> SemanticMentionSearchResult:
-    """Search ready person semantic documents with structured filters and vector ranking."""
+    """Search ready person semantic documents with structured filters and vector ranking.
+
+    ``query_embedding_model`` is the LiteLLM route that embedded ``query_vector``. Only
+    documents with that route and the same vector length are scored.
+    """
     stmt = (
         select(
             SubstratePersonSemanticDocument,
@@ -316,6 +330,7 @@ def search_person_semantic_mentions(
         stmt,
         doc_model=SubstratePersonSemanticDocument,
         project_id=project_id,
+        embedding_model=query_embedding_model,
         filters=filters,
         entity_id_col=SubstratePersonSemanticDocument.person_id,
         mention_id_col=SubstratePersonSemanticDocument.person_mention_id,
@@ -371,11 +386,16 @@ def search_location_semantic_mentions(
     *,
     project_id: int,
     query_vector: list[float],
+    query_embedding_model: str,
     filters: LocationSemanticSearchFilters,
     limit: int = 20,
     offset: int = 0,
 ) -> SemanticMentionSearchResult:
-    """Search ready location semantic documents with structured filters and vector ranking."""
+    """Search ready location semantic documents with structured filters and vector ranking.
+
+    ``query_embedding_model`` is the LiteLLM route that embedded ``query_vector``. Only
+    documents with that route and the same vector length are scored.
+    """
     stmt = (
         select(
             SubstrateLocationSemanticDocument,
@@ -407,6 +427,7 @@ def search_location_semantic_mentions(
         stmt,
         doc_model=SubstrateLocationSemanticDocument,
         project_id=project_id,
+        embedding_model=query_embedding_model,
         filters=filters,
         entity_id_col=SubstrateLocationSemanticDocument.location_id,
         mention_id_col=SubstrateLocationSemanticDocument.location_mention_id,

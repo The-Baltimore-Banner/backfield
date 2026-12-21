@@ -171,7 +171,7 @@ def run_embed_images(params: dict[str, Any], inputs: dict[str, Any]) -> dict[str
             continue
 
         vector = list(vector_item.vector)
-        dimensions = batch.dimensions if batch.dimensions is not None else len(vector)
+        dimensions = len(vector)
         results.append(
             {
                 **item,

@@ -147,7 +147,6 @@ def test_apply_person_outcome_sets_ready_fields() -> None:
         vector=[0.1, 0.2, 0.3],
         error_message=None,
         embedding_model="openai/text-embedding-3-small",
-        embedding_dimensions=3,
     )
     assert row.embedding == [0.1, 0.2, 0.3]
     assert row.embedding_status == SEMANTIC_EMBEDDING_STATUS_READY
@@ -173,7 +172,6 @@ def test_apply_embedding_batch_outcomes_marks_failed_and_skips_missing() -> None
                 EmbeddingVectorOutcome(document=missing, vector=None, error_message="nope"),
             ],
             embedding_model="openai/text-embedding-3-small",
-            embedding_dimensions=3,
         )
         session.commit()
         assert summary.indexed == 0
@@ -196,7 +194,6 @@ def test_apply_embedding_batch_outcomes_marks_failed_and_skips_missing() -> None
                 ),
             ],
             embedding_model="openai/text-embedding-3-small",
-            embedding_dimensions=3,
         )
         session.commit()
         assert summary2.failed == 1

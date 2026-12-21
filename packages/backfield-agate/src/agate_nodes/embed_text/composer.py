@@ -13,6 +13,11 @@ _SUPPORTING_STRING_FIELDS: tuple[str, ...] = ("url", "author", "byline", "public
 # real tokens, leaving headroom for separators and small tokenizer differences.
 DEFAULT_EMBED_INPUT_TOKEN_BUDGET = 8000
 
+# Amazon Nova Multimodal Embeddings refuses text longer than 50,000 characters, even with its
+# end-truncation mode. Text made of short words can stay under the token budget and still pass
+# that length, so the input is also cut to this many characters.
+DEFAULT_EMBED_INPUT_CHAR_BUDGET = 50_000
+
 _PART_SEPARATOR = "\n\n"
 
 
@@ -20,12 +25,13 @@ def compose_article_embed_text(
     flattened: dict[str, Any],
     *,
     max_input_tokens: int = DEFAULT_EMBED_INPUT_TOKEN_BUDGET,
+    max_input_chars: int = DEFAULT_EMBED_INPUT_CHAR_BUDGET,
 ) -> tuple[str, bool]:
     """Build one embedding input from upstream article-shaped payload.
 
     Returns ``(embedded_text, truncated)``. The whole input stays within ``max_input_tokens``
-    real tokens. Only the article body is shortened (the headline and metadata are kept), so a
-    very long article is embedded from its opening text.
+    real tokens and ``max_input_chars`` characters. Only the article body is shortened (the
+    headline and metadata are kept), so a very long article is embedded from its opening text.
     """
     text = flattened.get("text")
     if not isinstance(text, str) or not text.strip():
@@ -47,11 +53,25 @@ def compose_article_embed_text(
     ) * len(other_parts)
     body_budget = max_input_tokens - overhead_tokens
     body, body_truncated = truncate_to_token_limit(text.strip(), body_budget)
+    overhead_chars = len(_PART_SEPARATOR.join(other_parts)) + len(_PART_SEPARATOR) * len(
+        other_parts
+    )
+    body, body_char_truncated = _truncate_to_char_limit(body, max_input_chars - overhead_chars)
 
     composed = _PART_SEPARATOR.join([*headline_parts, body, *metadata_parts])
     # Final guard: metadata alone could be large, or tokenization could differ across joins.
     composed, composed_truncated = truncate_to_token_limit(composed, max_input_tokens)
-    return composed, body_truncated or composed_truncated
+    composed, composed_char_truncated = _truncate_to_char_limit(composed, max_input_chars)
+    truncated = (
+        body_truncated or body_char_truncated or composed_truncated or composed_char_truncated
+    )
+    return composed, truncated
+
+
+def _truncate_to_char_limit(text: str, max_chars: int) -> tuple[str, bool]:
+    if len(text) <= max_chars:
+        return text, False
+    return text[: max(max_chars, 0)].rstrip(), True
 
 
 def _metadata_parts(flattened: dict[str, Any]) -> list[str]:

@@ -119,6 +119,37 @@ Amazon Bedrock (optional):
 - Bedrock models work in flow runs, in Stylebook reviews, and in the Settings connection test. A
   Stylebook review with a Bedrock model needs no organization provider key.
 - No other provider is affected. A Bedrock route never uses another provider's key.
+- Embedding models follow the same rules. For example, add a custom model with the route
+  `bedrock/amazon.nova-2-multimodal-embeddings-v1:0` and type **embedding**. See "Embedding models"
+  below for the output size.
+
+Embedding models:
+
+- The embedding columns store vectors of any length. Each row records its own embedding model and
+  the length of its stored vector (`embedding_model`, `embedding_dimensions`).
+- An embedding model can set its output size in `config_json` as `{"embedding_dimensions": 1024}`.
+  The embed path then sends that value to LiteLLM as `dimensions`, both when it stores vectors and
+  when it embeds a search query. With no value set, no `dimensions` argument is sent and the
+  model's default size applies (1,536 for `text-embedding-3-small`). OpenAI `text-embedding-3-*`
+  models and Amazon Nova Multimodal Embeddings accept the argument. Through LiteLLM, Nova returns
+  3,072 values when no size is set.
+- Search and matching compare only vectors from the current embedding model, at the same length:
+  - Semantic mention search scores only documents embedded with the query's LiteLLM route.
+  - Semantic matching uses only documents from the project's current semantic embedding model.
+  - Article semantic search scores only rows with the query's provider model id, and with the same
+    model configuration when the row records one.
+  - A row from another model, or at another length, is not scored and is not counted.
+- So a project that changes its embedding model, or the output size, must re-embed its rows before
+  semantic search and matching find them again. Backfield has no re-embed command yet. Until one
+  exists, do not change the embedding model of a project that already has embedded rows; choose the
+  model before the first run.
+- The Settings form can add a custom embedding model only with a saved credential, and it has no
+  field for the output size. To add a Bedrock embedding model with no saved credential, or to set
+  the output size, call the Core API as an organization admin:
+  `POST /v1/organizations/{org_id}/ai-models` with `name`, `litellm_model`,
+  `"model_kind": "embedding"`, `"capabilities": ["embedding"]`, and `config_json`. To change the
+  output size later, send `config_json` to `PATCH /v1/organizations/{org_id}/ai-models/{config_id}`
+  (and re-embed, as above).
 
 ### Stylebook bundles (when used)
 

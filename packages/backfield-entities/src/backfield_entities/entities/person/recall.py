@@ -306,7 +306,7 @@ def person_match_shortlist(
     stylebook_id: int,
     person: SubstratePerson,
     limit: int = PERSON_RECALL_DEFAULT_LIMIT,
-    include_semantic: bool = False,
+    semantic_embedding_model: str | None = None,
 ) -> MatchShortlist:
     """Shared matcher for a substrate person: exact alias + fuzzy text (+ optional semantic)."""
     shortlist = MatchShortlist(entity_type="person")
@@ -338,8 +338,9 @@ def person_match_shortlist(
             entity_type="person",
             substrate_id=int(person.id),
             canonical_ids=sorted(pool_ids),
+            embedding_model=semantic_embedding_model,
         )
-        if include_semantic and person.id is not None
+        if semantic_embedding_model and person.id is not None
         else {}
     )
 

@@ -22,6 +22,7 @@ from backfield_ai.constants import (
 from backfield_ai.curated_catalog import list_curated_templates
 from backfield_ai.litellm_model import (
     effective_litellm_model_row,
+    embedding_dimensions_from_config,
     litellm_model_cost_lookup_keys,
     uses_ambient_aws_credentials,
 )
@@ -198,6 +199,15 @@ def _validate_model_kind(kind: str) -> str:
     if k not in ALLOWED_MODEL_KINDS:
         raise HTTPException(status_code=400, detail="Unsupported model_kind")
     return k
+
+
+def _validate_config_json(config_json: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Reject an embedding output size that is set but is not a positive integer."""
+    try:
+        embedding_dimensions_from_config(config_json)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=f"config_json: {exc}") from None
+    return config_json
 
 
 def _validate_capabilities(caps: list[str], *, model_kind: str) -> list[str]:
@@ -495,7 +505,7 @@ def create_org_model_config(
         model_kind=model_kind,
         status="active",
         capabilities_json=capabilities,
-        config_json=body.config_json,
+        config_json=_validate_config_json(body.config_json),
         input_token_price=inp_p,
         output_token_price=out_p,
         currency=currency,
@@ -550,7 +560,7 @@ def patch_org_model_config(
         )
 
     if "config_json" in data:
-        row.config_json = data["config_json"]
+        row.config_json = _validate_config_json(data["config_json"])
 
     if "currency" in data and data["currency"] is not None:
         row.currency = _normalize_currency(str(data["currency"]))
@@ -715,6 +725,7 @@ def run_org_model_connection_test(
                 api_base=api_base,
                 timeout=60.0,
                 track_attempt=False,
+                dimensions=embedding_dimensions_from_config(row.config_json),
             )
             if batch.batch_error or not batch.items or batch.items[0].vector is None:
                 raise RuntimeError(batch.batch_error or "Embedding test returned no vector")

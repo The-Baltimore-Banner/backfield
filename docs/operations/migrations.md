@@ -76,6 +76,35 @@ and `resume_cursor`; pass that value back through `--after-article-id` after an 
 control. Apply mode is idempotent: it reinforces existing endpoint+nature edges, skips article
 evidence already attached, and never closes existing edges.
 
+## Embedding columns of any length
+
+Revision `089_embedding_any_dimension` changes `embedding` on the five embedding tables
+(person, location, and organization semantic documents, article embeddings, image embeddings)
+from `vector(1536)` to the dimensionless `vector` type. Stored values do not change. See
+[runtime configuration](runtime-configuration.md) for how search compares vectors afterward.
+
+- **Upgrade.** Postgres changes only the column's type modifier. It does not rewrite the tables.
+  The lock is short (milliseconds), and no extra disk is used.
+- **Downgrade.** It restores `vector(1536)`, and Postgres then rewrites each table. Before it
+  alters anything, it locks all five tables and counts the rows whose vector length is not 1,536.
+  If any table has such rows, it stops with each table and its count, and it changes nothing. It
+  never deletes data.
+- **Run order, both directions.** Stop the worker and every API process, run
+  `backfield migrate` (or `alembic upgrade` / `alembic downgrade`), then start the target
+  version. The downgrade must run with every writer stopped, from its check to its commit.
+- **Measured on a synthetic database** with 35,000 article embeddings, 35,000 image
+  embeddings, and 900,000 semantic documents (8.2 GiB, all vectors 1,536 long), on a
+  workstation SSD:
+
+  | Direction | Rewrite | Lock held | Elapsed | Extra disk at peak |
+  |---|---|---|---|---|
+  | Upgrade | No (file nodes unchanged) | 0.014 s | 1.1 s, including process start | None |
+  | Downgrade | Yes, every table and its TOAST table | 63 to 85 s | 63 to 85 s | About 8.1 GiB (the five tables twice, until commit) |
+
+  The downgrade's length check alone took 3.4 s. The upgrade needs no maintenance window beyond
+  the normal stop and start. The downgrade does: plan for a lock of a minute or more at this
+  size, and free disk equal to the size of the five tables.
+
 ## Local workflow
 
 With the Compose stack configuration:

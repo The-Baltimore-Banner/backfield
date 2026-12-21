@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from datetime import date
 
 from backfield_db import SubstrateArticle, SubstrateArticleEmbedding
-from sqlalchemy import and_, false, or_
+from sqlalchemy import false, or_
 from sqlmodel import Session, col, select
 
 from backfield_entities.ingest.semantic_indexing.search import (
@@ -58,13 +58,13 @@ def _embedding_rows_for_project(
             SubstrateArticle.project_id == project_id,
             SubstrateArticle.deleted == false(),
             col(SubstrateArticleEmbedding.embedding).isnot(None),
+            # Same provider model, always. The config id is checked too when the row has one,
+            # but it is not enough alone: a custom model can change its route in place.
+            SubstrateArticleEmbedding.embedding_model == embedding_provider_model_id,
             or_(
+                col(SubstrateArticleEmbedding.embedding_ai_model_config_id).is_(None),
                 SubstrateArticleEmbedding.embedding_ai_model_config_id
                 == embedding_model_config_id,
-                and_(
-                    col(SubstrateArticleEmbedding.embedding_ai_model_config_id).is_(None),
-                    SubstrateArticleEmbedding.embedding_model == embedding_provider_model_id,
-                ),
             ),
         )
     )
@@ -102,7 +102,11 @@ def search_public_articles_semantic(
     embedding_provider_model_id: str,
     params: PublicArticleSemanticSearchParams,
 ) -> tuple[list[PublicArticleSemanticSearchItemOut], int]:
-    """Rank project articles by cosine similarity when an embedding row exists."""
+    """Rank project articles by cosine similarity when an embedding row exists.
+
+    Only rows with the query's embedding identity are scored: the same provider model id, the
+    same model config id when the row records one, and the same vector length.
+    """
     rows = _embedding_rows_for_project(
         session,
         project_id=project_id,
