@@ -273,3 +273,17 @@ def test_oversized_base64_is_rejected_before_decoding(monkeypatch: pytest.Monkey
         pytest.raises(ImageInputError, match="larger than"),
     ):
         load_model_image(base64_data=payload)
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://169.254.169.254/latest/meta-data/",
+        "http://127.0.0.1:1/image.jpg",
+        "http://10.0.0.1/image.jpg",
+    ],
+)
+def test_real_fetcher_refuses_private_and_internal_addresses(url: str) -> None:
+    """No fake: LiteLLM's fetcher rejects these IP literals before any request goes out."""
+    with pytest.raises(ImageInputError, match="could not be fetched"):
+        load_model_image(url=url)
