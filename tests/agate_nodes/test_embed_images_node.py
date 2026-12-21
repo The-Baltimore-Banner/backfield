@@ -244,8 +244,7 @@ def test_failed_image_call_falls_back_to_one_text_only_call(
     assert row["generated_text"] == "A caption-based description."
     assert row["vision_input"] is False
     assert output["warnings"] == [
-        "Image at index 0: image description failed "
-        "(BadRequestError: model does not accept image input); described from text only."
+        "Image at index 0: image description failed (BadRequestError); described from text only."
     ]
 
 
@@ -262,34 +261,31 @@ def test_text_only_fallback_keeps_a_custom_prompt(monkeypatch: pytest.MonkeyPatc
     ]
 
 
-def test_fallback_warning_omits_image_data_and_secrets(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_warnings_carry_the_error_class_and_no_provider_text(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     _patch_node_dependencies(monkeypatch, load_image=lambda **_kwargs: _SENT_IMAGE)
-    leaks = [
-        "QUJD" * 100,  # inline base64 image data
-        "sk-proj-AbCdEf0123456789AbCdEf0123456789",  # API key
-        "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.c2lnbmF0dXJl",  # session token
-        "X-Amz-Signature=0123456789abcdef",  # signed URL query
-        "Bearer abc.def.ghi",
-        "api_key=secret123",
-        "dXNlcjpwYXNz",  # Basic credentials
-        "hunter",  # a plain word that follows a credential word
-    ]
-    message = (
-        f"bad request body data:image/jpeg;base64,{leaks[0]} key={leaks[1]} token {leaks[2]} "
-        f"url https://bucket.example.com/a.jpg?{leaks[3]} header Authorization: {leaks[4]} "
-        f"{leaks[5]} Authorization: Basic {leaks[6]} password {leaks[7]}"
-    )
-    monkeypatch.setattr(node_module, "call_llm", _ImageRefusingLLM(RuntimeError(message)))
+    secret_message = "api_key=sk-test-123 Basic dXNlcjpwYXNz"
+    calls: list[dict[str, Any]] = []
+
+    def _failing_llm(**kwargs: Any) -> str:
+        calls.append(kwargs)
+        raise _wrapped(BadRequestError(secret_message))
+
+    monkeypatch.setattr(node_module, "call_llm", _failing_llm)
 
     output = run_embed_images({}, {"node-2": dict(_IMAGE_INPUT)})
 
-    warning = output["warnings"][0]
-    for leak in leaks:
-        assert leak not in warning, leak
-    assert "abc.def.ghi" not in warning
-    assert warning.startswith("Image at index 0: image description failed (RuntimeError: ")
-    assert "[redacted]" in warning
-    assert len(warning) < 400
+    assert len(calls) == 2
+    warnings = output["warnings"]
+    assert warnings == [
+        "Image at index 0: image description failed (BadRequestError); "
+        "the text-only retry failed too.",
+        "Image at index 0: the description model call failed (BadRequestError).",
+    ]
+    for warning in warnings:
+        for fragment in ("sk-test-123", "dXNlcjpwYXNz", "api_key", "Basic"):
+            assert fragment not in warning
 
 
 def test_node_keeps_the_error_text_when_both_calls_fail(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -309,9 +305,9 @@ def test_node_keeps_the_error_text_when_both_calls_fail(monkeypatch: pytest.Monk
     assert row["generated_text"] == "Error generating description: model unavailable"
     assert row["vision_input"] is False
     assert output["warnings"] == [
-        "Image at index 0: image description failed (RuntimeError: model unavailable); "
+        "Image at index 0: image description failed (RuntimeError); "
         "the text-only retry failed too.",
-        "Image at index 0: the description model call failed: RuntimeError: model unavailable",
+        "Image at index 0: the description model call failed (RuntimeError).",
     ]
 
 
@@ -332,17 +328,3 @@ def test_no_retry_when_no_image_was_attached(monkeypatch: pytest.MonkeyPatch) ->
 
     assert [call["images"] for call in calls] == [None]
     assert output["image_embeddings"][0]["vision_input"] is False
-
-
-def test_short_reason_keeps_a_plain_provider_message() -> None:
-    cause = BadRequestError("The model does not support image input.")
-    assert node_module._short_reason(_wrapped(cause)) == (
-        "BadRequestError: The model does not support image input."
-    )
-
-
-def test_short_reason_redacts_the_word_after_any_credential_word() -> None:
-    reason = node_module._short_reason(
-        RuntimeError("Authorization: hunter api_key hunter X-Api-Key: hunter")
-    )
-    assert "hunter" not in reason

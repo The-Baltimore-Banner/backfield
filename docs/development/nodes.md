@@ -362,8 +362,8 @@ cannot be fetched or decoded, the node describes it from its text alone, sets
 `vision_input: false` on its row, and adds a warning. When the call with the image fails (for
 example, the model cannot read images), the node makes one more call without the image, with the
 text-only prompt (a custom prompt stays as written), sets `vision_input: false`, and adds a
-warning that names the error class and a short message (only plain words are kept; keys,
-tokens, URLs, numbers, and image data are redacted). `vision_input: true` means the description came from a request
+warning that names the error class only (provider messages can quote keys or URLs, so the
+warning carries none of their text). `vision_input: true` means the description came from a request
 that carried the image. When the text-only call also fails, the node adds a warning and, as
 before, records the error text as the description.
 

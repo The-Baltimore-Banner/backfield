@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import re
 from typing import Any
 
 from agate_utils.llm import call_llm
@@ -90,63 +89,15 @@ def _load_image_for_model(image_obj: dict[str, Any]) -> tuple[ModelImage | None,
     return model_image, None
 
 
-_MAX_REASON_CHARS = 200
-_REDACTED = "[redacted]"
-# A warning quotes only plain words from an error message. Anything else (numbers, keys, tokens,
-# URLs, base64 image data) is replaced, so a provider message cannot leak a secret.
-_PLAIN_WORD = re.compile(r"[A-Za-z]{1,30}")
-_EDGE_PUNCTUATION = "\"'()[]{}<>,.;:!?"
-# The word after one of these is a credential, even when it looks like a plain word.
-_CREDENTIAL_WORDS = frozenset(
-    {
-        "authorization",
-        "bearer",
-        "basic",
-        "key",
-        "token",
-        "secret",
-        "password",
-        "passwd",
-        "signature",
-        "credential",
-    }
-)
-_CASE_CHANGE = re.compile(r"[a-z][A-Z]")
-
-
-def _plain_word(word: str) -> bool:
-    core = word.strip(_EDGE_PUNCTUATION)
-    if not core or _PLAIN_WORD.fullmatch(core) is None:
-        return False
-    # Random-looking strings (base64, keys) switch case often; words and class names do not.
-    return len(_CASE_CHANGE.findall(core)) < 2
-
-
-def _safe_message(message: str) -> str:
-    words: list[str] = []
-    after_credential_word = False
-    for word in message.split():
-        core = word.strip(_EDGE_PUNCTUATION).lower()
-        safe = _plain_word(word) and not after_credential_word
-        replacement = word if safe else _REDACTED
-        if not (replacement == _REDACTED and words and words[-1] == _REDACTED):
-            words.append(replacement)
-        after_credential_word = any(name in core for name in _CREDENTIAL_WORDS)
-    return " ".join(words)
-
-
-def _short_reason(exc: BaseException) -> str:
-    """Name the failure for a warning: the underlying exception class and a short message.
+def _error_class(exc: BaseException) -> str:
+    """Name a failed call by its error class only, never by its message.
 
     ``call_llm`` wraps the provider error ("LLM call failed after N attempts: ..."), so the class
-    of the original error comes from ``__cause__`` when there is one. Only plain words of the
-    message are kept; numbers, keys, tokens, URLs, and image data become ``[redacted]``.
+    of the original error comes from ``__cause__`` when there is one. Provider messages can quote
+    keys, URLs, or the request, so a warning carries none of their text.
     """
     root = exc.__cause__ if exc.__cause__ is not None else exc
-    message = _safe_message(str(root))
-    if len(message) > _MAX_REASON_CHARS:
-        message = message[:_MAX_REASON_CHARS].rstrip() + "..."
-    return f"{type(root).__name__}: {message}" if message else type(root).__name__
+    return type(root).__name__
 
 
 def _call_description_model(
@@ -189,7 +140,7 @@ def _describe_with_text_fallback(
             )
             return text, True, []
         except Exception as exc:
-            image_failure = _short_reason(exc)
+            image_failure = _error_class(exc)
     try:
         text = _call_description_model(
             text_prompt, model=model, model_config_id=model_config_id, image=None
@@ -202,7 +153,7 @@ def _describe_with_text_fallback(
                 "the text-only retry failed too."
             )
         warnings.append(
-            f"Image at index {index}: the description model call failed: {_short_reason(exc)}"
+            f"Image at index {index}: the description model call failed ({_error_class(exc)})."
         )
         return f"Error generating description: {exc}", False, warnings
     if image_failure is not None:
