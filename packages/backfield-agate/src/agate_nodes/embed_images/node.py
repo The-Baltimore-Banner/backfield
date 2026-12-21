@@ -98,7 +98,18 @@ _PLAIN_WORD = re.compile(r"[A-Za-z]{1,30}")
 _EDGE_PUNCTUATION = "\"'()[]{}<>,.;:!?"
 # The word after one of these is a credential, even when it looks like a plain word.
 _CREDENTIAL_WORDS = frozenset(
-    {"bearer", "basic", "key", "token", "secret", "password", "passwd", "signature", "credential"}
+    {
+        "authorization",
+        "bearer",
+        "basic",
+        "key",
+        "token",
+        "secret",
+        "password",
+        "passwd",
+        "signature",
+        "credential",
+    }
 )
 _CASE_CHANGE = re.compile(r"[a-z][A-Z]")
 
@@ -120,7 +131,7 @@ def _safe_message(message: str) -> str:
         replacement = word if safe else _REDACTED
         if not (replacement == _REDACTED and words and words[-1] == _REDACTED):
             words.append(replacement)
-        after_credential_word = any(core.startswith(name) for name in _CREDENTIAL_WORDS)
+        after_credential_word = any(name in core for name in _CREDENTIAL_WORDS)
     return " ".join(words)
 
 

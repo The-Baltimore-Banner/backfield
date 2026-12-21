@@ -339,3 +339,10 @@ def test_short_reason_keeps_a_plain_provider_message() -> None:
     assert node_module._short_reason(_wrapped(cause)) == (
         "BadRequestError: The model does not support image input."
     )
+
+
+def test_short_reason_redacts_the_word_after_any_credential_word() -> None:
+    reason = node_module._short_reason(
+        RuntimeError("Authorization: hunter api_key hunter X-Api-Key: hunter")
+    )
+    assert "hunter" not in reason
