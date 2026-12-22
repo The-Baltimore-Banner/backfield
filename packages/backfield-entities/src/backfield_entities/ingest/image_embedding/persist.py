@@ -35,6 +35,12 @@ def _resolve_image_id(image_obj: dict[str, Any]) -> str:
     raise ValueError("image_embeddings row requires id, image_id, or url")
 
 
+def _optional_text(value: object) -> str | None:
+    if isinstance(value, str) and value.strip():
+        return value.strip()
+    return None
+
+
 def persist_image_embeddings_after_db_output(
     session: Session,
     *,
@@ -95,9 +101,8 @@ def persist_image_embeddings_after_db_output(
                 article_id=article_id,
                 image_id=image_id,
                 url=url.strip(),
-                caption=str(block.get("caption")).strip()
-                if isinstance(block.get("caption"), str) and str(block.get("caption")).strip()
-                else None,
+                caption=_optional_text(block.get("caption")),
+                credit=_optional_text(block.get("credit")),
             )
             session.add(substrate_image)
             session.flush()

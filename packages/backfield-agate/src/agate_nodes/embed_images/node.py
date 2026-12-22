@@ -1,4 +1,4 @@
-"""EmbedImages node — text description + embedding per image (no vision input)."""
+"""EmbedImages node — a description of each image from a vision model, then an embedding."""
 
 from __future__ import annotations
 
@@ -6,17 +6,19 @@ from typing import Any
 
 from agate_utils.llm import call_llm
 from backfield_ai.embeddings import EmbeddingConfigurationError, embed_texts_for_model_config
+from backfield_ai.image_input import ImageInputError, ModelImage, load_model_image
 from sqlmodel import Session
 
 from agate_nodes.embed_images.descriptions import (
-    DEFAULT_PROMPT,
     build_description_prompt,
     image_text_fields,
+    resolve_prompt,
 )
 from agate_nodes.embed_images.images import (
     extract_images,
     find_article_text,
     flatten_input,
+    image_credit,
     resolve_image_id,
 )
 
@@ -73,11 +75,103 @@ def _resolve_embedding_model_config_id(params: dict[str, Any], project_id: int) 
         return resolve_semantic_embedding_model_config_id(session, project_id)
 
 
+def _load_image_for_model(image_obj: dict[str, Any]) -> tuple[ModelImage | None, str | None]:
+    """Return the size-bounded image to send to the model, or None and the reason it failed."""
+    url = image_obj.get("url")
+    base64_data = image_obj.get("base64")
+    try:
+        model_image = load_model_image(
+            url=url if isinstance(url, str) else None,
+            base64_data=base64_data if isinstance(base64_data, str) else None,
+        )
+    except ImageInputError as exc:
+        return None, str(exc)
+    return model_image, None
+
+
+def _error_class(exc: BaseException) -> str:
+    """Name a failed call by its error class only, never by its message.
+
+    ``call_llm`` wraps the provider error ("LLM call failed after N attempts: ..."), so the class
+    of the original error comes from ``__cause__`` when there is one. Provider messages can quote
+    keys, URLs, or the request, so a warning carries none of their text.
+    """
+    root = exc.__cause__ if exc.__cause__ is not None else exc
+    return type(root).__name__
+
+
+def _call_description_model(
+    prompt: str,
+    *,
+    model: str,
+    model_config_id: str | None,
+    image: ModelImage | None,
+) -> str:
+    return call_llm(
+        prompt=prompt,
+        model=model,
+        force_json=False,
+        model_config_id=model_config_id,
+        images=[image] if image is not None else None,
+    )
+
+
+def _describe_with_text_fallback(
+    *,
+    image_prompt: str,
+    text_prompt: str,
+    model_image: ModelImage | None,
+    model: str,
+    model_config_id: str | None,
+    index: int,
+) -> tuple[str, bool, list[str]]:
+    """Describe one image; when the call with the image fails, describe it from text once more.
+
+    Returns the description, whether the image was part of the request that produced it, and
+    any warnings. A model that cannot read images then still gets the caption-based description
+    it wrote before images were sent. When no image could be attached, there is one text-only
+    call and no retry. When every call fails, the error text is the description, as before.
+    """
+    image_failure: str | None = None
+    if model_image is not None:
+        try:
+            text = _call_description_model(
+                image_prompt, model=model, model_config_id=model_config_id, image=model_image
+            )
+            return text, True, []
+        except Exception as exc:
+            image_failure = _error_class(exc)
+    try:
+        text = _call_description_model(
+            text_prompt, model=model, model_config_id=model_config_id, image=None
+        )
+    except Exception as exc:
+        warnings: list[str] = []
+        if image_failure is not None:
+            warnings.append(
+                f"Image at index {index}: image description failed ({image_failure}); "
+                "the text-only retry failed too."
+            )
+        warnings.append(
+            f"Image at index {index}: the description model call failed ({_error_class(exc)})."
+        )
+        return f"Error generating description: {exc}", False, warnings
+    if image_failure is not None:
+        return (
+            text,
+            False,
+            [
+                f"Image at index {index}: image description failed ({image_failure}); "
+                "described from text only."
+            ],
+        )
+    return text, False, []
+
+
 def run_embed_images(params: dict[str, Any], inputs: dict[str, Any]) -> dict[str, Any]:
     flattened = flatten_input(inputs if isinstance(inputs, dict) else {})
     images = extract_images(flattened)
 
-    prompt = str(params.get("prompt") or DEFAULT_PROMPT).strip() or DEFAULT_PROMPT
     article_text = find_article_text(flattened)
 
     if not images:
@@ -105,6 +199,7 @@ def run_embed_images(params: dict[str, Any], inputs: dict[str, Any]) -> dict[str
 
     descriptions: list[str] = []
     prepared: list[dict[str, Any]] = []
+    warnings: list[str] = []
 
     for index, image_obj in enumerate(images):
         if not isinstance(image_obj, dict):
@@ -113,24 +208,36 @@ def run_embed_images(params: dict[str, Any], inputs: dict[str, Any]) -> dict[str
         if not isinstance(image_input, str) or not image_input.strip():
             raise ValueError(f"Image at index {index} must have a url or base64 field.")
 
+        model_image, image_error = _load_image_for_model(image_obj)
+        if image_error:
+            warnings.append(
+                f"Image at index {index} was described from its text only: {image_error}"
+            )
+
         caption, alt, existing_description = image_text_fields(image_obj)
-        description_prompt = build_description_prompt(
-            prompt,
-            caption=caption,
-            alt=alt,
-            description=existing_description,
-            article_text=article_text,
+
+        prompt_inputs: dict[str, Any] = {
+            "caption": caption,
+            "alt": alt,
+            "description": existing_description,
+            "article_text": article_text,
+        }
+        image_prompt = build_description_prompt(
+            resolve_prompt(params.get("prompt"), image_attached=True), **prompt_inputs
+        )
+        text_prompt = build_description_prompt(
+            resolve_prompt(params.get("prompt"), image_attached=False), **prompt_inputs
         )
 
-        try:
-            generated_text = call_llm(
-                prompt=description_prompt,
-                model=description_model,
-                force_json=False,
-                model_config_id=description_config_id,
-            )
-        except Exception as exc:
-            generated_text = f"Error generating description: {exc}"
+        generated_text, vision_used, call_warnings = _describe_with_text_fallback(
+            image_prompt=image_prompt,
+            text_prompt=text_prompt,
+            model_image=model_image,
+            model=description_model,
+            model_config_id=description_config_id,
+            index=index,
+        )
+        warnings.extend(call_warnings)
 
         result_data = dict(image_obj)
         image_id = resolve_image_id(image_obj)
@@ -138,6 +245,10 @@ def run_embed_images(params: dict[str, Any], inputs: dict[str, Any]) -> dict[str
         result_data["image_id"] = image_id
         result_data["generated_text"] = generated_text.strip()
         result_data["description_model"] = description_model
+        result_data["vision_input"] = vision_used
+        credit = image_credit(image_obj)
+        if credit:
+            result_data["credit"] = credit
         if description_config_id:
             result_data["description_ai_model_config_id"] = description_config_id
         prepared.append(result_data)
@@ -187,6 +298,7 @@ def run_embed_images(params: dict[str, Any], inputs: dict[str, Any]) -> dict[str
             "id": row.get("id") or row.get("image_id"),
             "url": row.get("url"),
             "caption": row.get("caption"),
+            "credit": row.get("credit"),
         }
         for row in results
         if isinstance(row.get("url"), str) and row["url"].strip()
@@ -195,4 +307,6 @@ def run_embed_images(params: dict[str, Any], inputs: dict[str, Any]) -> dict[str
     output: dict[str, Any] = {"image_embeddings": results}
     if substrate_images:
         output["images"] = substrate_images
+    if warnings:
+        output["warnings"] = warnings
     return output

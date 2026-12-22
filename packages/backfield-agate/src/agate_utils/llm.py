@@ -1,7 +1,9 @@
 """LLM entry point for Agate nodes, Stylebook review, and worker adjudication."""
 
 import os
+from collections.abc import Sequence
 
+from backfield_ai.image_input import ModelImage
 from backfield_ai.system_messages import default_system_message, merge_system_messages
 
 __all__ = [
@@ -43,6 +45,7 @@ def call_llm(
     allow_max_tokens_bump: bool = True,
     reasoning_effort: str | None = None,
     bedrock_api_key: str | None = None,
+    images: Sequence[ModelImage] | None = None,
 ) -> str:
     """Call an LLM through LiteLLM with exponential-backoff retries.
 
@@ -70,6 +73,9 @@ def call_llm(
         reasoning_effort: Optional ``reasoning_effort`` override.
         bedrock_api_key: Bedrock API key for a ``bedrock/`` model. With none, LiteLLM uses
             the AWS credential chain. Other models ignore it.
+        images: Optional images, sent after the prompt as inline image parts of the user
+            message. Prepare each with ``backfield_ai.image_input.load_model_image``, which keeps
+            it within provider size limits. The model must accept image input.
 
     Raises:
         ValueError: If the prompt is empty or no API key is available for the model.
@@ -109,4 +115,5 @@ def call_llm(
         allow_max_tokens_bump=allow_max_tokens_bump,
         reasoning_effort=reasoning_effort,
         bedrock_api_key=bedrock_api_key,
+        images=images,
     )

@@ -338,6 +338,39 @@ Rerun and replay stay available. They run the guard again. Item rerun accepts
 sets `continued_anyway`, and later steps run. A later rerun stops again unless the
 flag is sent again. Adaptive extraction is not part of this path.
 
+### Embed Images
+
+`EmbedImages` writes a description of each image, then embeds the descriptions with the
+project embedding model. It reads images from an `image` object or an `images` list anywhere in
+the upstream payload. Each image needs a `url` or `base64` field; `id` (or `image_id`),
+`caption`, `alt`, `description`, and `credit` are optional. A dict outside an `image` /
+`images` key counts as an image only when it has `base64`, or a `url` plus a `caption`, `alt`,
+or `credit`, and has no article fields (`headline`, `pub_date`, `published_at`, `entry_id`, or
+a body field such as `body` or `content`). A `url` dict with a `title`, `author`, or `byline` counts
+only when it also has a `caption` or `alt`. An article object's `url` is its page, so an article
+with no images returns the "No images found" warning. Without an `images` list, an article and
+an image can look alike; these rules are a heuristic, and an `images` list is the reliable
+input.
+
+The node sends each image to the description model as an inline image part, after the text
+prompt, through `call_llm(..., images=[...])`. `backfield_ai.image_input` downloads a `url`
+through LiteLLM's fetcher, which refuses private and internal addresses and stops at 25 MB. It
+then scales the image so its longest side is at most 1,568 pixels and its size at most 3 MB,
+inside the Bedrock Converse limits of 3.75 MB and 8,000 x 8,000 pixels. Small JPEG, PNG, GIF,
+and WebP images go through unchanged; sources over 50 million pixels are refused. When an image
+cannot be fetched or decoded, the node describes it from its text alone, sets
+`vision_input: false` on its row, and adds a warning. When the call with the image fails (for
+example, the model cannot read images), the node makes one more call without the image, with the
+text-only prompt (a custom prompt stays as written), sets `vision_input: false`, and adds a
+warning that names the error class only (provider messages can quote keys or URLs, so the
+warning carries none of their text). `vision_input: true` means the description came from a request
+that carried the image. When the text-only call also fails, the node adds a warning and, as
+before, records the error text as the description.
+
+The default prompt asks for what is visible. A saved flow that still holds the earlier
+text-only default prompt gets the new default when the image is attached. `credit` is stored on
+`substrate_image.credit`.
+
 ### Document Chunker
 
 `DocumentChunker` is an optional middle node that must sit directly after the input

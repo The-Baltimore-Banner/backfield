@@ -75,3 +75,49 @@ def test_persist_image_embeddings_creates_substrate_rows() -> None:
         ).one()
         assert embedding_row.generated_text == "A storefront with a red awning."
         assert embedding_row.embedding_model == "text-embedding-3-small"
+
+
+def test_persist_image_embeddings_stores_the_image_credit() -> None:
+    engine = _engine()
+    with Session(engine) as session:
+        project_id = _bootstrap_project(
+            session,
+            org_slug="org-img-credit",
+            project_slug="proj-img-credit",
+        )
+        from backfield_db import SubstrateArticle
+
+        article = SubstrateArticle(
+            project_id=project_id,
+            text="Story body.",
+            headline="Headline",
+            url="https://example.com/story-credit",
+        )
+        session.add(article)
+        session.commit()
+        session.refresh(article)
+        assert article.id is not None
+
+        credited = {**_sample_image_embedding_block(), "credit": " Jane Doe / Example Wire "}
+        uncredited = {
+            **_sample_image_embedding_block(),
+            "id": "inline",
+            "url": "https://example.com/inline.jpg",
+        }
+        summary = persist_image_embeddings_after_db_output(
+            session,
+            article_id=article.id,
+            consolidated={"image_embeddings": [credited, uncredited]},
+            policy="smart_merge",
+        )
+        session.commit()
+
+        assert summary["count"] == 2
+        rows = {
+            row.image_id: row
+            for row in session.exec(
+                select(SubstrateImage).where(SubstrateImage.article_id == article.id)
+            ).all()
+        }
+        assert rows["hero"].credit == "Jane Doe / Example Wire"
+        assert rows["inline"].credit is None

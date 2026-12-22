@@ -374,7 +374,7 @@ def _apply_gpt5_litellm_kwargs(litellm_model: str, kwargs: dict[str, Any]) -> No
 def completion_text_sync(
     *,
     litellm_model: str,
-    messages: list[dict[str, str]],
+    messages: list[dict[str, Any]],
     api_key: str | None,
     api_base: str | None = None,
     max_tokens: int | None = None,
