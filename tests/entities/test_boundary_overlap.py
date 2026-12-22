@@ -8,6 +8,7 @@ from backfield_entities.geo.boundary_overlap import (
     NO_OVERLAP_SHARE,
     decide_same_source_pair,
     is_suspect_share,
+    pair_suspect_share,
 )
 
 
@@ -60,3 +61,25 @@ def test_a_small_shape_inside_a_large_one_is_recorded_even_with_a_tiny_reverse_s
 )
 def test_suspect_bands(share: float, suspect: bool) -> None:
     assert is_suspect_share(share) is suspect
+
+
+@pytest.mark.parametrize(
+    ("share_a_in_b", "share_b_in_a", "expected"),
+    [
+        # A town inside a state: the state's share is tiny, which is no data problem.
+        (1.0, 0.0006, None),
+        # A real split: each share is the share of a different area.
+        (0.666, 0.006, None),
+        # A town almost inside a county, from either side of the pair.
+        (0.995, 0.01, ("a", 0.995)),
+        (0.01, 0.995, ("b", 0.995)),
+        # A sliver of a town over a county line.
+        (0.005, 0.00002, ("a", 0.005)),
+        # A city almost equal to its county is reported once.
+        (0.995, 0.995, ("a", 0.995)),
+    ],
+)
+def test_only_the_smaller_shapes_share_is_checked_against_the_bands(
+    share_a_in_b: float, share_b_in_a: float, expected: tuple[str, float] | None
+) -> None:
+    assert pair_suspect_share(share_a_in_b, share_b_in_a) == expected
