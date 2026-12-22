@@ -6,6 +6,7 @@ import argparse
 import sys
 
 from backfield_cli import backfill as backfill_cmd
+from backfield_cli import boundaries as boundaries_cmd
 from backfield_cli import doctor as doctor_cmd
 from backfield_cli import init as init_cmd
 from backfield_cli import migrate as migrate_cmd
@@ -25,6 +26,7 @@ def main(argv: list[str] | None = None) -> int:
     backfill_cmd.register_subcommand(subparsers)
     repair_cmd.register_subcommand(subparsers)
     organization_cmd.register_subcommand(subparsers)
+    boundaries_cmd.register_subcommand(subparsers)
     stack_cmd.register_subcommands(subparsers)
     args = parser.parse_args(argv)
     handler = getattr(args, "handler", None)
