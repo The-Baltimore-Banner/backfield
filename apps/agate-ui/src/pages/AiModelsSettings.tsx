@@ -45,14 +45,19 @@ import {
 } from '@/lib/core-api'
 import { groupCuratedOptionsForPresetUi } from '@/lib/ai-curated-presets'
 import {
-  buildCustomCreateBody,
+  buildCustomCreateFromForm,
+  buildEditRoutingPatch,
   buildPresetCreateBody,
+  credentialOptionalForRoute,
   customModelPickerLead,
   customModelRoutingPlaceholder,
   defaultGenerativeCaps,
+  embeddingDimensionsFieldValue,
   filterCuratedOptionsByKind,
   modelKindLabel,
+  NO_SAVED_CREDENTIAL,
   normalizeModelKind,
+  parseEmbeddingDimensions,
   resolveCapabilitiesForKind,
   resolvePresetCapabilities,
   type AiModelKind,
@@ -103,6 +108,47 @@ function credentialLinkedModelsSummary(entry: AiCredentialCatalogEntry): string 
   return `Linked to ${models.length} models: ${preview}${tail}`
 }
 
+const NO_SAVED_CREDENTIAL_LABEL = 'No saved credential'
+
+/** Shown under the credential picker when the model routes to Amazon Bedrock. */
+function BedrockCredentialHint() {
+  return (
+    <p className="text-xs text-muted-foreground">
+      Optional for Amazon Bedrock. With no saved credential, Backfield connects to Amazon Bedrock
+      with the AWS access already set up where Backfield runs.
+    </p>
+  )
+}
+
+function EmbeddingOutputSizeField(props: {
+  id: string
+  value: string
+  onChange: (value: string) => void
+  editing: boolean
+}) {
+  return (
+    <div className="space-y-2">
+      <Label htmlFor={props.id} className="text-xs">
+        Output size (optional)
+      </Label>
+      <Input
+        id={props.id}
+        value={props.value}
+        onChange={(e) => props.onChange(e.target.value)}
+        inputMode="numeric"
+        placeholder="Model default"
+      />
+      <p className="text-xs text-muted-foreground">
+        How many numbers each embedding holds, for example 1024. Leave blank to use the
+        model&apos;s default size.
+        {props.editing
+          ? ' After a change, items indexed before must be indexed again before search finds them.'
+          : ''}
+      </p>
+    </div>
+  )
+}
+
 export default function AiModelsSettingsPage() {
   const { showConfirm, showError } = useAppMessage()
   const [orgId, setOrgId] = useState<number | null>(null)
@@ -135,6 +181,7 @@ export default function AiModelsSettingsPage() {
   const [customCurrency, setCustomCurrency] = useState('USD')
   const [customPriceIn, setCustomPriceIn] = useState('')
   const [customPriceOut, setCustomPriceOut] = useState('')
+  const [addEmbeddingDimensions, setAddEmbeddingDimensions] = useState('')
 
   const [editName, setEditName] = useState('')
   const [editStatus, setEditStatus] = useState<'active' | 'disabled'>('active')
@@ -144,6 +191,7 @@ export default function AiModelsSettingsPage() {
   const [editPriceOut, setEditPriceOut] = useState('')
   const [editLitellmModel, setEditLitellmModel] = useState('')
   const [editIntegrationSecretId, setEditIntegrationSecretId] = useState('')
+  const [editEmbeddingDimensions, setEditEmbeddingDimensions] = useState('')
 
   const [vendorCredModalOpen, setVendorCredModalOpen] = useState(false)
   const [vendorCredEditIntegrationKey, setVendorCredEditIntegrationKey] = useState<string | null>(null)
@@ -165,6 +213,14 @@ export default function AiModelsSettingsPage() {
     if (!editRow) return []
     return credentialCatalog.filter((e) => e.integration_secret_id != null)
   }, [credentialCatalog, editRow])
+
+  const customCredentialOptional = credentialOptionalForRoute(customLitellmModel)
+  // The API cannot remove a saved credential, so "none" is offered only while none is saved.
+  const editCredentialOptional =
+    editRow != null &&
+    editRow.integration_secret_id == null &&
+    Boolean(editRow.litellm_model?.trim()) &&
+    credentialOptionalForRoute(editLitellmModel)
 
   const curatedOptionsForAddKind = useMemo(
     () => filterCuratedOptionsByKind(curatedOptions, addModelKind),
@@ -317,6 +373,7 @@ export default function AiModelsSettingsPage() {
     setCustomCurrency('USD')
     setCustomPriceIn('')
     setCustomPriceOut('')
+    setAddEmbeddingDimensions('')
     const filtered = filterCuratedOptionsByKind(curatedOptions, 'generative')
     const first = filtered[0]
     if (first) {
@@ -340,6 +397,7 @@ export default function AiModelsSettingsPage() {
     setEditIntegrationSecretId(
       row.integration_secret_id != null ? String(row.integration_secret_id) : '',
     )
+    setEditEmbeddingDimensions(embeddingDimensionsFieldValue(row.config_json))
   }
 
   function resetVendorCredModal() {
@@ -417,6 +475,14 @@ export default function AiModelsSettingsPage() {
           showError('Choose an API credential for this preset.')
           return
         }
+        const dims =
+          addModelKind === 'embedding'
+            ? parseEmbeddingDimensions(addEmbeddingDimensions)
+            : ({ ok: true, value: null } as const)
+        if (!dims.ok) {
+          showError(dims.error)
+          return
+        }
         const prices =
           presetPriceIn.trim() === '' && presetPriceOut.trim() === ''
             ? {}
@@ -430,6 +496,7 @@ export default function AiModelsSettingsPage() {
             integrationSecretId: sid,
             currency: presetCurrency.trim().toUpperCase() || 'USD',
             prices,
+            embeddingDimensions: dims.value,
           }),
         )
       } else {
@@ -442,11 +509,6 @@ export default function AiModelsSettingsPage() {
           showError('Enter the model routing string for this vendor (for example dashscope/qwen-turbo).')
           return
         }
-        const sid = Number(customIntegrationSecretId)
-        if (!customIntegrationSecretId.trim() || !Number.isFinite(sid)) {
-          showError('Choose a saved API credential for this model.')
-          return
-        }
         const caps = resolveCapabilitiesForKind(addModelKind, customCaps)
         if (caps.length === 0) {
           showError('Select at least one capability.')
@@ -456,18 +518,21 @@ export default function AiModelsSettingsPage() {
           customPriceIn.trim() === '' && customPriceOut.trim() === ''
             ? {}
             : optionalPricePayload(customPriceIn, customPriceOut)
-        await createOrganizationAiModel(
-          orgId,
-          buildCustomCreateBody({
-            kind: addModelKind,
-            name: customName.trim(),
-            litellmModel: lm,
-            integrationSecretId: sid,
-            selectedGenerativeCaps: customCaps,
-            currency: customCurrency.trim().toUpperCase() || 'USD',
-            prices,
-          }),
-        )
+        const created = buildCustomCreateFromForm({
+          kind: addModelKind,
+          name: customName.trim(),
+          litellmModel: lm,
+          credential: customIntegrationSecretId,
+          embeddingDimensions: addEmbeddingDimensions,
+          selectedGenerativeCaps: customCaps,
+          currency: customCurrency.trim().toUpperCase() || 'USD',
+          prices,
+        })
+        if (!created.ok) {
+          showError(created.error)
+          return
+        }
+        await createOrganizationAiModel(orgId, created.body)
       }
       await refreshOrgAiData(orgId)
       setAddOpen(false)
@@ -497,23 +562,16 @@ export default function AiModelsSettingsPage() {
         currency: editCurrency.trim().toUpperCase(),
         ...prices,
       }
-      const usesLitellmRouting = Boolean(editRow.litellm_model?.trim())
-      const sid = Number(editIntegrationSecretId)
-      if (!editIntegrationSecretId.trim() || !Number.isFinite(sid)) {
-        showError('Choose an API credential.')
+      const routing = buildEditRoutingPatch(editRow, {
+        litellmModel: editLitellmModel,
+        integrationSecretId: editIntegrationSecretId,
+        embeddingDimensions: editEmbeddingDimensions,
+      })
+      if (!routing.ok) {
+        showError(routing.error)
         return
       }
-      if (usesLitellmRouting) {
-        const el = editLitellmModel.trim()
-        if (!el) {
-          showError('Model routing string is required for this model.')
-          return
-        }
-        patchBody.litellm_model = el
-        patchBody.integration_secret_id = sid
-      } else if (editRow.integration_secret_id !== sid) {
-        patchBody.integration_secret_id = sid
-      }
+      Object.assign(patchBody, routing.patch)
       await patchOrganizationAiModel(orgId, editRow.id, patchBody)
       await refreshOrgAiData(orgId)
       setEditRow(null)
@@ -1064,11 +1122,18 @@ export default function AiModelsSettingsPage() {
                   <SelectTrigger className="text-sm font-normal">
                     <SelectValue
                       placeholder={
-                        credentialsAvailableForNewModels.length ? 'Choose credential' : 'Add a credential first'
+                        customCredentialOptional
+                          ? NO_SAVED_CREDENTIAL_LABEL
+                          : credentialsAvailableForNewModels.length
+                            ? 'Choose credential'
+                            : 'Add a credential first'
                       }
                     />
                   </SelectTrigger>
                   <SelectContent>
+                    {customCredentialOptional ? (
+                      <SelectItem value={NO_SAVED_CREDENTIAL}>{NO_SAVED_CREDENTIAL_LABEL}</SelectItem>
+                    ) : null}
                     {credentialsAvailableForNewModels.map((c) => (
                       <SelectItem key={c.integration_key} value={String(c.integration_secret_id ?? '')}>
                         {customCredentialSelectLabel(c)}
@@ -1076,6 +1141,7 @@ export default function AiModelsSettingsPage() {
                     ))}
                   </SelectContent>
                 </Select>
+                {customCredentialOptional ? <BedrockCredentialHint /> : null}
               </div>
               <p className="text-xs text-muted-foreground">
                 Optional. Price per 1 million tokens. Model costs are available on the{' '}
@@ -1131,6 +1197,14 @@ export default function AiModelsSettingsPage() {
               </div>
             </TabsContent>
           </Tabs>
+          {addModelKind === 'embedding' ? (
+            <EmbeddingOutputSizeField
+              id="add-embedding-dimensions"
+              value={addEmbeddingDimensions}
+              onChange={setAddEmbeddingDimensions}
+              editing={false}
+            />
+          ) : null}
           <DialogFooter>
             <Button type="button" variant="outline" onClick={() => setAddOpen(false)}>
               Cancel
@@ -1162,7 +1236,8 @@ export default function AiModelsSettingsPage() {
           <DialogHeader>
             <DialogTitle>Edit model</DialogTitle>
             <DialogDescription>
-              Update credential, display name, status, and optional usage pricing.
+              Update credential, display name, status, optional usage pricing, and, for an embedding
+              model, the output size.
             </DialogDescription>
           </DialogHeader>
           {editRow ? (
@@ -1328,11 +1403,18 @@ export default function AiModelsSettingsPage() {
                     <SelectTrigger className="text-sm font-normal">
                       <SelectValue
                         placeholder={
-                          editCredentialChoices.length ? 'Choose credential' : 'Add a credential first'
+                          editCredentialOptional
+                            ? NO_SAVED_CREDENTIAL_LABEL
+                            : editCredentialChoices.length
+                              ? 'Choose credential'
+                              : 'Add a credential first'
                         }
                       />
                     </SelectTrigger>
                     <SelectContent>
+                      {editCredentialOptional ? (
+                        <SelectItem value={NO_SAVED_CREDENTIAL}>{NO_SAVED_CREDENTIAL_LABEL}</SelectItem>
+                      ) : null}
                       {editCredentialChoices.map((c) => (
                         <SelectItem key={c.integration_key} value={String(c.integration_secret_id ?? '')}>
                           {customCredentialSelectLabel(c)}
@@ -1340,6 +1422,7 @@ export default function AiModelsSettingsPage() {
                       ))}
                     </SelectContent>
                   </Select>
+                  {editCredentialOptional ? <BedrockCredentialHint /> : null}
                 </div>
                 <div className="space-y-2">
                   <Label className="text-xs">Status</Label>
@@ -1407,6 +1490,14 @@ export default function AiModelsSettingsPage() {
                 </div>
               </TabsContent>
             </Tabs>
+            {normalizeModelKind(editRow.model_kind) === 'embedding' ? (
+              <EmbeddingOutputSizeField
+                id="edit-embedding-dimensions"
+                value={editEmbeddingDimensions}
+                onChange={setEditEmbeddingDimensions}
+                editing
+              />
+            ) : null}
             </>
           ) : null}
           <DialogFooter>

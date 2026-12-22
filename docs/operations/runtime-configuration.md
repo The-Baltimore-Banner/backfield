@@ -166,13 +166,21 @@ Embedding models:
   semantic search and matching find them again. Backfield has no re-embed command yet. Until one
   exists, do not change the embedding model of a project that already has embedded rows; choose the
   model before the first run.
-- The Settings form can add a custom embedding model only with a saved credential, and it has no
-  field for the output size. To add a Bedrock embedding model with no saved credential, or to set
-  the output size, call the Core API as an organization admin:
+- In **Settings → AI models**, the add and edit forms show an optional **Output size** field for an
+  embedding model. The field accepts only a positive integer and writes
+  `config_json.embedding_dimensions`; a blank field removes the key and keeps the model default.
+  An edit keeps every other `config_json` key. Changing the output size later still means a
+  re-embed, as above.
+- For a custom model with a `bedrock/` route, the credential is optional in the add form. Choose
+  **No saved credential** (or leave the field blank) to use the AWS credential chain. Every other
+  route still needs a saved credential. The edit form keeps a model with no saved credential that
+  way, and can add one. The API cannot remove a saved credential; to go back to the credential
+  chain, remove the model and add it again. The API also cannot change the route of a model with
+  no saved credential, so save a credential in one edit and change the route in a second edit.
+- The same settings are available through the Core API as an organization admin:
   `POST /v1/organizations/{org_id}/ai-models` with `name`, `litellm_model`,
-  `"model_kind": "embedding"`, `"capabilities": ["embedding"]`, and `config_json`. To change the
-  output size later, send `config_json` to `PATCH /v1/organizations/{org_id}/ai-models/{config_id}`
-  (and re-embed, as above).
+  `"model_kind": "embedding"`, `"capabilities": ["embedding"]`, and `config_json`, and
+  `PATCH /v1/organizations/{org_id}/ai-models/{config_id}` with `config_json`.
 
 ### Stylebook bundles (when used)
 
