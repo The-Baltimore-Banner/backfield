@@ -251,3 +251,24 @@ def test_a_null_route_is_refused(
     assert patched.status_code == 400
     assert patched.json()["detail"] == "litellm_model must not be empty"
     assert _stored(client, org_id, model["id"])["litellm_model"] == BEDROCK_ROUTE
+
+
+def test_a_name_clash_with_a_credential_change_is_a_conflict(
+    client: TestClient,  # noqa: F811
+    org_id: int,
+) -> None:
+    sid = _saved_credential(client, org_id, "Bedrock key")
+    first = _custom_model(client, org_id, route=BEDROCK_ROUTE, integration_secret_id=None)
+    second = _custom_model(client, org_id, route=OTHER_BEDROCK_ROUTE, integration_secret_id=None)
+
+    patched = _patch(
+        client,
+        org_id,
+        second["id"],
+        {"name": first["name"], "integration_secret_id": sid},
+    )
+
+    assert patched.status_code == 409, patched.text
+    stored = _stored(client, org_id, second["id"])
+    assert stored["name"] == second["name"]
+    assert stored["integration_secret_id"] is None
