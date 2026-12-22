@@ -265,6 +265,9 @@ def run_embed_images(params: dict[str, Any], inputs: dict[str, Any]) -> dict[str
         warnings.extend(outcome.warnings)
 
         result_data = dict(image_obj)
+        # Failure fields belong to this run; an input row from an earlier run may carry them.
+        result_data.pop("description_error", None)
+        result_data.pop("embedding_error", None)
         image_id = resolve_image_id(image_obj)
         result_data["id"] = image_id
         result_data["image_id"] = image_id

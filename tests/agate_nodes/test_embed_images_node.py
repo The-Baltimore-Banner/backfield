@@ -401,6 +401,29 @@ def test_only_described_images_are_embedded(monkeypatch: pytest.MonkeyPatch) -> 
     )
 
 
+def test_failure_fields_from_an_earlier_run_are_not_carried_over(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_node_dependencies(monkeypatch, load_image=lambda **_kwargs: _SENT_IMAGE)
+    embedder = _RecordingEmbedder()
+    monkeypatch.setattr(node_module, "embed_texts_for_model_config", embedder)
+    earlier_row = {
+        **_IMAGE_INPUT["images"][0],
+        "generated_text": "",
+        "description_error": "RuntimeError",
+        "embedding_error": "Embedding failed.",
+    }
+
+    output = run_embed_images({}, {"node-2": {**_IMAGE_INPUT, "images": [earlier_row]}})
+
+    row = output["image_embeddings"][0]
+    assert "description_error" not in row
+    assert "embedding_error" not in row
+    assert row["generated_text"] == "A player in a gray uniform kneels on the infield grass."
+    assert embedder.texts == [["A player in a gray uniform kneels on the infield grass."]]
+    assert "warnings" not in output
+
+
 def test_no_retry_when_no_image_was_attached(monkeypatch: pytest.MonkeyPatch) -> None:
     def _load(**_kwargs: Any) -> ModelImage:
         raise ImageInputError("The data is not an image in a supported format.")
