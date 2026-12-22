@@ -282,14 +282,39 @@ def test_warnings_carry_the_error_class_and_no_provider_text(
         "Image at index 0: image description failed (BadRequestError); "
         "the text-only retry failed too.",
         "Image at index 0: the description model call failed (BadRequestError).",
+        "1 of 1 image(s) got no description, so they were not embedded.",
     ]
     for warning in warnings:
         for fragment in ("sk-test-123", "dXNlcjpwYXNz", "api_key", "Basic"):
             assert fragment not in warning
 
 
-def test_node_keeps_the_error_text_when_both_calls_fail(monkeypatch: pytest.MonkeyPatch) -> None:
+class _RecordingEmbedder:
+    """Stands in for ``embed_texts_for_model_config`` and records the texts it embeds."""
+
+    def __init__(self) -> None:
+        self.texts: list[list[str]] = []
+
+    def __call__(
+        self, _session: Any, *, project_id: int, model_config_id: str, texts: list[str]
+    ) -> Any:
+        self.texts.append(list(texts))
+        return SimpleNamespace(
+            batch_error=None,
+            provider_model_id="embed-model",
+            items=[
+                SimpleNamespace(vector=[float(len(text)), 0.5], error_message=None)
+                for text in texts
+            ],
+        )
+
+
+def test_node_stores_no_description_and_no_vector_when_every_call_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     _patch_node_dependencies(monkeypatch, load_image=lambda **_kwargs: _SENT_IMAGE)
+    embedder = _RecordingEmbedder()
+    monkeypatch.setattr(node_module, "embed_texts_for_model_config", embedder)
     calls: list[dict[str, Any]] = []
 
     def _failing_llm(**kwargs: Any) -> str:
@@ -302,13 +327,78 @@ def test_node_keeps_the_error_text_when_both_calls_fail(monkeypatch: pytest.Monk
 
     assert [call["images"] for call in calls] == [[_SENT_IMAGE], None]
     row = output["image_embeddings"][0]
-    assert row["generated_text"] == "Error generating description: model unavailable"
+    assert row["generated_text"] == ""
+    assert row["embedding"] == []
+    assert row["embedding_dimensions"] == 0
+    assert row["description_error"] == "RuntimeError"
+    assert "embedding_error" not in row
     assert row["vision_input"] is False
+    assert embedder.texts == []
+    assert output["images"][0]["id"] == "lead"
     assert output["warnings"] == [
         "Image at index 0: image description failed (RuntimeError); "
         "the text-only retry failed too.",
         "Image at index 0: the description model call failed (RuntimeError).",
+        "1 of 1 image(s) got no description, so they were not embedded.",
     ]
+
+
+def test_provider_error_text_is_not_stored_or_warned(monkeypatch: pytest.MonkeyPatch) -> None:
+    _patch_node_dependencies(monkeypatch, load_image=lambda **_kwargs: _SENT_IMAGE)
+    marker = "SECRET-MARKER-xyz"
+
+    def _failing_llm(**_kwargs: Any) -> str:
+        raise _wrapped(BadRequestError(f"request req-1 refused for account {marker}"))
+
+    monkeypatch.setattr(node_module, "call_llm", _failing_llm)
+
+    output = run_embed_images({}, {"node-2": dict(_IMAGE_INPUT)})
+
+    serialized = json.dumps(output)
+    assert marker not in serialized
+    assert "req-1" not in serialized
+    assert output["image_embeddings"][0]["description_error"] == "BadRequestError"
+
+
+def test_only_described_images_are_embedded(monkeypatch: pytest.MonkeyPatch) -> None:
+    _patch_node_dependencies(monkeypatch, load_image=lambda **_kwargs: _SENT_IMAGE)
+    embedder = _RecordingEmbedder()
+    monkeypatch.setattr(node_module, "embed_texts_for_model_config", embedder)
+
+    def _llm(**kwargs: Any) -> str:
+        if "Caption: A broken frame." in kwargs["prompt"]:
+            raise RuntimeError("model unavailable")
+        return "A crowd stands in the rain."
+
+    monkeypatch.setattr(node_module, "call_llm", _llm)
+    inputs = {
+        "text": "Fans waited outside the stadium.",
+        "images": [
+            {
+                "id": "broken",
+                "url": "https://images.example.com/a.jpg",
+                "caption": "A broken frame.",
+            },
+            {"id": "crowd", "url": "https://images.example.com/b.jpg", "caption": "The crowd."},
+        ],
+    }
+
+    output = run_embed_images({}, {"node-2": inputs})
+
+    assert embedder.texts == [["A crowd stands in the rain."]]
+    failed, described = output["image_embeddings"]
+    assert failed["id"] == "broken"
+    assert failed["generated_text"] == ""
+    assert failed["embedding"] == []
+    assert failed["description_error"] == "RuntimeError"
+    assert described["id"] == "crowd"
+    assert described["generated_text"] == "A crowd stands in the rain."
+    assert described["embedding"] == [float(len("A crowd stands in the rain.")), 0.5]
+    assert described["embedding_model"] == "embed-model"
+    assert "description_error" not in described
+    assert output["warnings"][-1] == (
+        "1 of 2 image(s) got no description, so they were not embedded."
+    )
 
 
 def test_no_retry_when_no_image_was_attached(monkeypatch: pytest.MonkeyPatch) -> None:

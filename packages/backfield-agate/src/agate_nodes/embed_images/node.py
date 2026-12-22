@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 from typing import Any
 
 from agate_utils.llm import call_llm
@@ -116,6 +117,16 @@ def _call_description_model(
     )
 
 
+@dataclass(frozen=True)
+class _DescriptionOutcome:
+    """The description of one image, or the error class when every call failed."""
+
+    text: str | None
+    vision_input: bool
+    warnings: list[str] = field(default_factory=list)
+    error_class: str | None = None
+
+
 def _describe_with_text_fallback(
     *,
     image_prompt: str,
@@ -124,13 +135,14 @@ def _describe_with_text_fallback(
     model: str,
     model_config_id: str | None,
     index: int,
-) -> tuple[str, bool, list[str]]:
+) -> _DescriptionOutcome:
     """Describe one image; when the call with the image fails, describe it from text once more.
 
-    Returns the description, whether the image was part of the request that produced it, and
-    any warnings. A model that cannot read images then still gets the caption-based description
-    it wrote before images were sent. When no image could be attached, there is one text-only
-    call and no retry. When every call fails, the error text is the description, as before.
+    The outcome says whether the image was part of the request that produced the description,
+    and carries any warnings. A model that cannot read images then still gets the caption-based
+    description it wrote before images were sent. When no image could be attached, there is one
+    text-only call and no retry. When every call fails, there is no description: the outcome
+    carries the error class of the last call only, so that no provider text is stored.
     """
     image_failure: str | None = None
     if model_image is not None:
@@ -138,7 +150,7 @@ def _describe_with_text_fallback(
             text = _call_description_model(
                 image_prompt, model=model, model_config_id=model_config_id, image=model_image
             )
-            return text, True, []
+            return _DescriptionOutcome(text=text, vision_input=True)
         except Exception as exc:
             image_failure = _error_class(exc)
     try:
@@ -146,6 +158,7 @@ def _describe_with_text_fallback(
             text_prompt, model=model, model_config_id=model_config_id, image=None
         )
     except Exception as exc:
+        error_class = _error_class(exc)
         warnings: list[str] = []
         if image_failure is not None:
             warnings.append(
@@ -153,19 +166,32 @@ def _describe_with_text_fallback(
                 "the text-only retry failed too."
             )
         warnings.append(
-            f"Image at index {index}: the description model call failed ({_error_class(exc)})."
+            f"Image at index {index}: the description model call failed ({error_class})."
         )
-        return f"Error generating description: {exc}", False, warnings
+        return _DescriptionOutcome(
+            text=None, vision_input=False, warnings=warnings, error_class=error_class
+        )
     if image_failure is not None:
-        return (
-            text,
-            False,
-            [
+        return _DescriptionOutcome(
+            text=text,
+            vision_input=False,
+            warnings=[
                 f"Image at index {index}: image description failed ({image_failure}); "
                 "described from text only."
             ],
         )
-    return text, False, []
+    return _DescriptionOutcome(text=text, vision_input=False)
+
+
+def _description_failed_row(item: dict[str, Any], embedding_config_id: str) -> dict[str, Any]:
+    """The row for an image with no description: nothing was embedded, so it has no vector."""
+    return {
+        **item,
+        "embedding": [],
+        "embedding_model": None,
+        "embedding_dimensions": 0,
+        "embedding_ai_model_config_id": embedding_config_id,
+    }
 
 
 def run_embed_images(params: dict[str, Any], inputs: dict[str, Any]) -> dict[str, Any]:
@@ -197,7 +223,6 @@ def run_embed_images(params: dict[str, Any], inputs: dict[str, Any]) -> dict[str
     description_model, description_config_id = _resolve_description_model(params, project_id)
     embedding_config_id = _resolve_embedding_model_config_id(params, project_id)
 
-    descriptions: list[str] = []
     prepared: list[dict[str, Any]] = []
     warnings: list[str] = []
 
@@ -229,7 +254,7 @@ def run_embed_images(params: dict[str, Any], inputs: dict[str, Any]) -> dict[str
             resolve_prompt(params.get("prompt"), image_attached=False), **prompt_inputs
         )
 
-        generated_text, vision_used, call_warnings = _describe_with_text_fallback(
+        outcome = _describe_with_text_fallback(
             image_prompt=image_prompt,
             text_prompt=text_prompt,
             model_image=model_image,
@@ -237,43 +262,57 @@ def run_embed_images(params: dict[str, Any], inputs: dict[str, Any]) -> dict[str
             model_config_id=description_config_id,
             index=index,
         )
-        warnings.extend(call_warnings)
+        warnings.extend(outcome.warnings)
 
         result_data = dict(image_obj)
         image_id = resolve_image_id(image_obj)
         result_data["id"] = image_id
         result_data["image_id"] = image_id
-        result_data["generated_text"] = generated_text.strip()
+        # A failed description keeps an empty ``generated_text`` so that every row has the
+        # same keys; ``description_error`` holds the error class only.
+        result_data["generated_text"] = (outcome.text or "").strip()
         result_data["description_model"] = description_model
-        result_data["vision_input"] = vision_used
+        result_data["vision_input"] = outcome.vision_input
+        if outcome.error_class is not None:
+            result_data["description_error"] = outcome.error_class
         credit = image_credit(image_obj)
         if credit:
             result_data["credit"] = credit
         if description_config_id:
             result_data["description_ai_model_config_id"] = description_config_id
         prepared.append(result_data)
-        descriptions.append(result_data["generated_text"])
 
-    batch = embed_texts_for_model_config(
-        None,
-        project_id=project_id,
-        model_config_id=embedding_config_id,
-        texts=descriptions,
-    )
-
-    if batch.batch_error:
-        raise EmbeddingConfigurationError(batch.batch_error)
+    # Only the images with a description are embedded; a failed description is never embedded.
+    described = [item for item in prepared if "description_error" not in item]
+    vector_items: list[Any] = []
+    embedding_model: str | None = None
+    if described:
+        batch = embed_texts_for_model_config(
+            None,
+            project_id=project_id,
+            model_config_id=embedding_config_id,
+            texts=[item["generated_text"] for item in described],
+        )
+        if batch.batch_error:
+            raise EmbeddingConfigurationError(batch.batch_error)
+        vector_items = list(batch.items)
+        embedding_model = batch.provider_model_id
 
     results: list[dict[str, Any]] = []
-    for index, item in enumerate(prepared):
-        vector_item = batch.items[index] if index < len(batch.items) else None
+    described_index = 0
+    for item in prepared:
+        if "description_error" in item:
+            results.append(_description_failed_row(item, embedding_config_id))
+            continue
+        vector_item = vector_items[described_index] if described_index < len(vector_items) else None
+        described_index += 1
         if vector_item is None or vector_item.vector is None:
             message = vector_item.error_message if vector_item else "Embedding failed."
             results.append(
                 {
                     **item,
                     "embedding": [],
-                    "embedding_model": batch.provider_model_id,
+                    "embedding_model": embedding_model,
                     "embedding_dimensions": 0,
                     "embedding_ai_model_config_id": embedding_config_id,
                     "embedding_error": message or "Embedding failed.",
@@ -287,7 +326,7 @@ def run_embed_images(params: dict[str, Any], inputs: dict[str, Any]) -> dict[str
             {
                 **item,
                 "embedding": vector,
-                "embedding_model": batch.provider_model_id,
+                "embedding_model": embedding_model,
                 "embedding_dimensions": dimensions,
                 "embedding_ai_model_config_id": embedding_config_id,
             }
@@ -303,6 +342,13 @@ def run_embed_images(params: dict[str, Any], inputs: dict[str, Any]) -> dict[str
         for row in results
         if isinstance(row.get("url"), str) and row["url"].strip()
     ]
+
+    failed_descriptions = len(prepared) - len(described)
+    if failed_descriptions:
+        warnings.append(
+            f"{failed_descriptions} of {len(prepared)} image(s) got no description, "
+            "so they were not embedded."
+        )
 
     output: dict[str, Any] = {"image_embeddings": results}
     if substrate_images:
