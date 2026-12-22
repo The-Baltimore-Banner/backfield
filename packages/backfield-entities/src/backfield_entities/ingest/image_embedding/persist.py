@@ -41,11 +41,6 @@ def _optional_text(value: object) -> str | None:
     return None
 
 
-def _error_class_name(value: str) -> str:
-    """An error class name as Embed Images records it; any other text is not repeated."""
-    return value if value.isidentifier() else "unknown error"
-
-
 def persist_image_embeddings_after_db_output(
     session: Session,
     *,
@@ -112,14 +107,11 @@ def persist_image_embeddings_after_db_output(
             session.add(substrate_image)
             session.flush()
 
-        description_error = _optional_text(block.get("description_error"))
-        if description_error is not None:
+        if _optional_text(block.get("description_error")) is not None:
             # Embed Images found no description, so there is nothing to store. The image row
-            # stays, without an embedding, so that a later run can find and describe it.
-            errors.append(
-                f"image_embeddings[{image_id}] has no description "
-                f"({_error_class_name(description_error)}); nothing was stored for it"
-            )
+            # stays, without an embedding, so that a later run can find and describe it. The
+            # error value is not repeated: the node row already holds it.
+            errors.append(f"image_embeddings[{image_id}] has no description; nothing was stored")
             continue
 
         vector = block.get("embedding")

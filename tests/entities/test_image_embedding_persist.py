@@ -181,9 +181,7 @@ def test_failed_description_keeps_the_image_and_stores_no_embedding() -> None:
         assert summary["status"] == "failed"
         assert summary["count"] == 0
         assert summary["failed"] == 1
-        assert summary["error"] == (
-            "image_embeddings[hero] has no description (RuntimeError); nothing was stored for it"
-        )
+        assert summary["error"] == "image_embeddings[hero] has no description; nothing was stored"
         image_row = session.exec(
             select(SubstrateImage).where(SubstrateImage.article_id == article_id)
         ).one()
@@ -213,7 +211,7 @@ def test_failed_description_is_counted_next_to_a_stored_image() -> None:
         assert summary["count"] == 1
         assert summary["failed"] == 1
         assert summary["warnings"] == [
-            "image_embeddings[hero] has no description (RuntimeError); nothing was stored for it"
+            "image_embeddings[hero] has no description; nothing was stored"
         ]
         rows = _embedding_rows(session, article_id)
         assert [row.generated_text for row in rows] == ["A storefront with a red awning."]
@@ -247,14 +245,20 @@ def test_description_error_text_is_not_repeated_in_the_summary() -> None:
     engine = _engine()
     with Session(engine) as session:
         article_id = _article_id(session, "img-marker")
-        block = {**_failed_description_block(), "description_error": "SECRET-MARKER-xyz refused"}
+        stored = {
+            **_sample_image_embedding_block(),
+            "id": "inline",
+            "url": "https://example.com/i.jpg",
+        }
+        for marker in ("SECRET_MARKER_xyz", "SECRET-MARKER-xyz refused"):
+            block = {**_failed_description_block(), "description_error": marker}
 
-        summary = persist_image_embeddings_after_db_output(
-            session,
-            article_id=article_id,
-            consolidated={"image_embeddings": [block]},
-            policy="smart_merge",
-        )
+            summary = persist_image_embeddings_after_db_output(
+                session,
+                article_id=article_id,
+                consolidated={"image_embeddings": [block, stored]},
+                policy="smart_merge",
+            )
 
-        assert "SECRET-MARKER-xyz" not in str(summary)
-        assert "(unknown error)" in summary["error"]
+            assert summary["failed"] == 1
+            assert "SECRET" not in str(summary)
