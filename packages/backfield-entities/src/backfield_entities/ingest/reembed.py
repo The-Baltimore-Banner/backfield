@@ -477,6 +477,8 @@ class _PendingRow:
     # The identity read with the row. The write applies only while the row still has it.
     observed_model: str
     observed_length: int | None
+    # Article and image rows only: the model configuration id read with the row.
+    observed_config_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -564,7 +566,9 @@ def _read_batch(
     model = spec.model
     text_col = getattr(model, spec.text_attr)
     length = _stored_length(session, spec)
-    columns = (model.id, text_col, func.coalesce(model.embedding_model, ""), length)
+    columns: list[Any] = [model.id, text_col, func.coalesce(model.embedding_model, ""), length]
+    if spec.kind != "semantic":
+        columns.append(model.embedding_ai_model_config_id)
     stmt = _scoped(select(*columns).select_from(model), spec, project_id).where(
         not_(_current_identity(session, spec, target)),
         col(model.id) > after_id,
@@ -576,6 +580,7 @@ def _read_batch(
             text=str(row[1] or ""),
             observed_model=str(row[2]),
             observed_length=int(row[3]) if row[3] is not None else None,
+            observed_config_id=row[4] if spec.kind != "semantic" else None,
         )
         for row in session.exec(stmt).all()
     ]
@@ -624,6 +629,12 @@ def _write_vector(
         conditions.append(col(model.embedding_status).in_(_REEMBED_SEMANTIC_STATUSES))
     else:
         values["embedding_ai_model_config_id"] = target.model_config_id
+        config_col = col(model.embedding_ai_model_config_id)
+        conditions.append(
+            config_col.is_(None)
+            if pending.observed_config_id is None
+            else config_col == pending.observed_config_id
+        )
     result = session.exec(update(model).where(*conditions).values(**values))  # type: ignore[call-overload]
     return int(result.rowcount or 0) == 1
 

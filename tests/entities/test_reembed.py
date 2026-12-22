@@ -612,3 +612,37 @@ def test_a_row_whose_identity_changed_during_the_call_keeps_the_new_vector(
 def test_a_batch_larger_than_the_rate_is_refused() -> None:
     with pytest.raises(ValueError, match="must not exceed"):
         ReembedLimits(batch_size=600, max_texts_per_minute=500)
+
+
+def test_a_row_whose_configuration_changed_during_the_call_keeps_it(
+    engine: Engine, seeded: dict[str, Any]
+) -> None:
+    def embed_while_the_worker_writes(texts: list[str]) -> EmbedBatchOutcome:
+        with engine.begin() as conn:
+            conn.execute(
+                text(
+                    "UPDATE substrate_article_embedding "
+                    "SET embedding_ai_model_config_id = 'cfg-newer' "
+                    "WHERE embedded_text = 'Old article text'"
+                )
+            )
+        return FakeEmbed()(texts)
+
+    report = run_reembed(
+        lambda: Session(engine),
+        project_id=seeded["project_id"],
+        target=TARGET,
+        embed=embed_while_the_worker_writes,
+        limits=ReembedLimits(),
+        sleep=_no_sleep,
+    )
+
+    articles = next(t for t in report.tables if t.table == "article_embeddings")
+    assert articles.changed_during_run == 1
+    row = next(
+        row
+        for row in _rows(engine, "substrate_article_embedding")
+        if row["embedded_text"] == "Old article text"
+    )
+    assert row["embedding_ai_model_config_id"] == "cfg-newer"
+    assert json.loads(row["embedding"]) == OLD_VECTOR

@@ -356,7 +356,9 @@ released (best-effort; failures do not roll back the persisted article).
   sends one request per text for Amazon Nova Multimodal Embeddings. The default on-demand quota
   for that model is 2,000 requests per minute per account and Region, and the worker uses the same
   quota, so keep this value well below the quota. The batch size must not exceed this value:
-  calls are spaced by their size, so any minute sees at most this value plus one batch.
+  calls are spaced by their size, so any 60-second window sees at most this value plus one batch
+  (516 texts with the defaults). The command does not see the worker's traffic, so the two can
+  still exceed the quota together if the worker alone sends more than the rest of it.
 
 ### Geocode / Overpass
 
