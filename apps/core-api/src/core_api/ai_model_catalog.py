@@ -608,7 +608,7 @@ def _merged_route_and_credential(
                 status_code=400,
                 detail=(
                     f"The model routing string {effective_route!r} needs a saved API credential. "
-                    "Only a bedrock/ route can run without one."
+                    "Only a bedrock/ model can be left without one."
                 ),
             )
     return new_route, new_sid
@@ -622,6 +622,9 @@ def patch_org_model_config(
     body: AiModelConfigPatchBody,
 ) -> AiModelConfigOut:
     row = get_org_model_config(session, organization_id=organization_id, config_id=config_id)
+    # Lock the row until commit, so two edits cannot each pass the route and credential check
+    # on their own and together leave a model with no credential on a route that needs one.
+    session.refresh(row, with_for_update=True)
     data = body.model_dump(exclude_unset=True)
     if not data:
         raise HTTPException(status_code=400, detail="No fields to update")
