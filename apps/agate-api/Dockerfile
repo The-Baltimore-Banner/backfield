@@ -33,7 +33,7 @@ RUN uv pip install --system /app/packages/backfield-db \
     && uv pip install --system /app/packages/backfield-entities \
     && uv pip install --system /app/packages/backfield-agate \
     && uv pip install --system /app/packages/backfield-auth \
-    && uv pip install --system "rich>=13.0.0" \
+    && uv pip install --system "rich>=13.0.0" "pyshp>=2.3.1,<3" \
     && uv pip install --system --no-deps --no-sources /app/packages/backfield-cli \
     && uv pip install --system /app/apps/agate-api
 
