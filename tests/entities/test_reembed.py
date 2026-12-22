@@ -524,3 +524,91 @@ def test_limits_come_from_settings_and_an_explicit_value_wins(
     monkeypatch.setenv(REEMBED_BATCH_SIZE_ENV, "0")
     with pytest.raises(ValueError, match=REEMBED_BATCH_SIZE_ENV):
         reembed_limits_from_env()
+
+
+def test_a_failed_document_with_a_kept_vector_is_reembedded_and_made_ready(
+    engine: Engine, seeded: dict[str, Any]
+) -> None:
+    with engine.begin() as conn:
+        conn.execute(
+            text(
+                "UPDATE substrate_person_semantic_document "
+                "SET embedding_status = 'failed', embedding_error = 'old failure' WHERE id = :id"
+            ),
+            {"id": seeded["ready_doc_id"]},
+        )
+
+    report = _run(engine, seeded["project_id"], FakeEmbed())
+
+    assert report.failed == 0
+    doc = next(
+        row
+        for row in _rows(engine, "substrate_person_semantic_document")
+        if row["id"] == seeded["ready_doc_id"]
+    )
+    assert doc["embedding_status"] == SEMANTIC_EMBEDDING_STATUS_READY
+    assert doc["embedding_error"] is None
+    assert len(json.loads(doc["embedding"])) == 3
+
+
+def test_an_article_row_of_another_model_configuration_is_reembedded(
+    engine: Engine, seeded: dict[str, Any]
+) -> None:
+    # Same model and length, but another configuration: article search does not return it.
+    with engine.begin() as conn:
+        conn.execute(
+            text(
+                "UPDATE substrate_article_embedding SET embedding_ai_model_config_id = 'cfg-old' "
+                "WHERE embedded_text = 'Current article text'"
+            )
+        )
+    embed = FakeEmbed()
+
+    _run(engine, seeded["project_id"], embed)
+
+    assert "Current article text" in embed.texts
+    row = next(
+        row
+        for row in _rows(engine, "substrate_article_embedding")
+        if row["embedded_text"] == "Current article text"
+    )
+    assert row["embedding_ai_model_config_id"] == CONFIG_ID
+
+
+def test_a_row_whose_identity_changed_during_the_call_keeps_the_new_vector(
+    engine: Engine, seeded: dict[str, Any]
+) -> None:
+    def embed_while_the_worker_writes(texts: list[str]) -> EmbedBatchOutcome:
+        with engine.begin() as conn:
+            conn.execute(
+                text(
+                    "UPDATE substrate_article_embedding "
+                    "SET embedding_model = 'newer-model', embedding = '[0.1, 0.2, 0.3, 0.4]' "
+                    "WHERE embedded_text = 'Old article text'"
+                )
+            )
+        return FakeEmbed()(texts)
+
+    report = run_reembed(
+        lambda: Session(engine),
+        project_id=seeded["project_id"],
+        target=TARGET,
+        embed=embed_while_the_worker_writes,
+        limits=ReembedLimits(),
+        sleep=_no_sleep,
+    )
+
+    articles = next(t for t in report.tables if t.table == "article_embeddings")
+    assert articles.changed_during_run == 1
+    row = next(
+        row
+        for row in _rows(engine, "substrate_article_embedding")
+        if row["embedded_text"] == "Old article text"
+    )
+    assert row["embedding_model"] == "newer-model"
+    assert json.loads(row["embedding"]) == [0.1, 0.2, 0.3, 0.4]
+
+
+def test_a_batch_larger_than_the_rate_is_refused() -> None:
+    with pytest.raises(ValueError, match="must not exceed"):
+        ReembedLimits(batch_size=600, max_texts_per_minute=500)

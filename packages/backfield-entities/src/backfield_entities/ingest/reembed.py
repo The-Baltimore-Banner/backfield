@@ -36,7 +36,10 @@ from backfield_db import (
     SubstrateOrganizationSemanticDocument,
     SubstratePersonSemanticDocument,
 )
-from backfield_db.semantic_indexing import SEMANTIC_EMBEDDING_STATUS_READY
+from backfield_db.semantic_indexing import (
+    SEMANTIC_EMBEDDING_STATUS_FAILED,
+    SEMANTIC_EMBEDDING_STATUS_READY,
+)
 from sqlalchemy import and_, func, not_, or_, update
 from sqlmodel import Session, col, select
 
@@ -47,6 +50,10 @@ DEFAULT_REEMBED_BATCH_SIZE = 16
 # region, and LiteLLM sends one request per text to Bedrock. The worker shares that quota, so
 # the default leaves it most of the headroom.
 DEFAULT_REEMBED_MAX_TEXTS_PER_MINUTE = 500
+# Semantic documents with these statuses hold a vector the command may replace. A failed row
+# keeps its last vector; re-embedding it makes it ready, as a worker retry would. Pending rows
+# are in flight in the worker and are left to it.
+_REEMBED_SEMANTIC_STATUSES = (SEMANTIC_EMBEDDING_STATUS_READY, SEMANTIC_EMBEDDING_STATUS_FAILED)
 # Rough input-token estimate for the dry run: about four characters per token.
 CHARS_PER_ESTIMATED_TOKEN = 4
 _MAX_REPORTED_ERROR_CHARS = 500
@@ -78,6 +85,10 @@ class ReembedLimits:
             raise ValueError("batch size must be positive")
         if self.max_texts_per_minute <= 0:
             raise ValueError("max texts per minute must be positive")
+        # Calls are spaced by their size, so any minute sees at most the rate plus one batch.
+        # A batch larger than the rate would let one call burst past it.
+        if self.batch_size > self.max_texts_per_minute:
+            raise ValueError("batch size must not exceed max texts per minute")
 
 
 @dataclass(frozen=True)
@@ -311,12 +322,12 @@ def _scoped(stmt: Any, spec: _TableSpec, project_id: int) -> Any:
             .join(SubstrateArticle, col(SubstrateArticle.id) == col(SubstrateImage.article_id))
             .where(SubstrateArticle.project_id == project_id)
         )
-    # Semantic documents: only active, ready rows. Pending and failed rows belong to the
-    # worker, which embeds them with the current model anyway.
+    # Semantic documents: active rows that are ready, or failed with a kept vector. Inactive
+    # rows are superseded and never read; pending rows are in flight in the worker.
     return stmt.where(
         model.project_id == project_id,
         col(model.active).is_(True),
-        model.embedding_status == SEMANTIC_EMBEDDING_STATUS_READY,
+        col(model.embedding_status).in_(_REEMBED_SEMANTIC_STATUSES),
     )
 
 
@@ -463,6 +474,9 @@ class _TextRatePacer:
 class _PendingRow:
     row_id: int
     text: str
+    # The identity read with the row. The write applies only while the row still has it.
+    observed_model: str
+    observed_length: int | None
 
 
 @dataclass(frozen=True)
@@ -549,13 +563,21 @@ def _read_batch(
 ) -> list[_PendingRow]:
     model = spec.model
     text_col = getattr(model, spec.text_attr)
-    stmt = _scoped(select(model.id, text_col).select_from(model), spec, project_id).where(
+    length = _stored_length(session, spec)
+    columns = (model.id, text_col, func.coalesce(model.embedding_model, ""), length)
+    stmt = _scoped(select(*columns).select_from(model), spec, project_id).where(
         not_(_current_identity(session, spec, target)),
         col(model.id) > after_id,
     )
     stmt = stmt.order_by(col(model.id)).limit(limit)
     return [
-        _PendingRow(row_id=int(row[0]), text=str(row[1] or "")) for row in session.exec(stmt).all()
+        _PendingRow(
+            row_id=int(row[0]),
+            text=str(row[1] or ""),
+            observed_model=str(row[2]),
+            observed_length=int(row[3]) if row[3] is not None else None,
+        )
+        for row in session.exec(stmt).all()
     ]
 
 
@@ -574,9 +596,10 @@ def _write_vector(
 ) -> bool:
     """Replace the vector and its identity, with the fields the pipeline's writer sets.
 
-    The update applies only while the row still holds the text that was embedded (and, for a
-    semantic document, is still active and ready), so a row the pipeline changed during the
-    call keeps the pipeline's state. Returns whether the row was updated.
+    The update applies only while the row still holds the text that was embedded and the
+    identity it was read with (and, for a semantic document, is still active, and ready or
+    failed). A row the pipeline changed during the call keeps the pipeline's state, even if the
+    project's model changed meanwhile. Returns whether the row was updated.
     """
     model = spec.model
     now = datetime.now(UTC)
@@ -590,12 +613,15 @@ def _write_vector(
     conditions: list[Any] = [
         model.id == pending.row_id,
         getattr(model, spec.text_attr) == pending.text,
+        func.coalesce(model.embedding_model, "") == pending.observed_model,
+        _stored_length(session, spec) == pending.observed_length,
     ]
     if spec.kind == "semantic":
+        values["embedding_status"] = SEMANTIC_EMBEDDING_STATUS_READY
         values["embedding_error"] = None
         values["embedded_at"] = now
         conditions.append(col(model.active).is_(True))
-        conditions.append(model.embedding_status == SEMANTIC_EMBEDDING_STATUS_READY)
+        conditions.append(col(model.embedding_status).in_(_REEMBED_SEMANTIC_STATUSES))
     else:
         values["embedding_ai_model_config_id"] = target.model_config_id
     result = session.exec(update(model).where(*conditions).values(**values))  # type: ignore[call-overload]

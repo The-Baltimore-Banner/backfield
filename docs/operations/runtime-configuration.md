@@ -180,15 +180,18 @@ Embedding models:
      length.
   4. Until the run ends, semantic search and matching return only the rows that are already
      re-embedded. Rows embedded later by the pipeline already have the new identity.
-- The command covers article embeddings, image embeddings, and the active, ready person, location,
-  and organization semantic documents of the project (pending and failed documents are left to
-  the worker). It skips rows that already have the current identity, so a second run changes
-  nothing, and a run that stops part way can be started again: it commits after each batch and
-  does not redo finished rows. A failed embed call leaves its row unchanged; the command reports
-  the row and goes on, and exits with status 1. A row whose text changes during the call is left
-  for the pipeline. Batch size and request rate come from `BACKFIELD_REEMBED_BATCH_SIZE` and
+- The command covers article embeddings, image embeddings, and the active person, location, and
+  organization semantic documents of the project that are ready, or failed with a kept vector (a
+  re-embedded failed document becomes ready). Inactive documents are never read, and pending
+  documents are in flight in the worker, so the command leaves both alone. An article or image
+  row also needs the current model configuration, because article search requires it. The
+  command skips rows that already have the current identity, so a second run changes nothing,
+  and a run that stops part way can be started again: it commits after each batch and does not
+  redo finished rows. A failed embed call leaves its row unchanged; the command reports the row
+  and goes on, and exits with status 1. A row whose text or identity changes during the call is
+  left for the pipeline. Batch size and request rate come from `BACKFIELD_REEMBED_BATCH_SIZE` and
   `BACKFIELD_REEMBED_MAX_TEXTS_PER_MINUTE` (see "Advanced"), or from `--batch-size` and
-  `--max-texts-per-minute`.
+  `--max-texts-per-minute`. Run one re-embed at a time: two runs do not share the rate limit.
 - In **Settings → AI models**, the add and edit forms show an optional **Output size** field for an
   embedding model. The field accepts only a positive integer and writes
   `config_json.embedding_dimensions`; a blank field removes the key and keeps the model default.
@@ -352,7 +355,8 @@ released (best-effort; failures do not roll back the persisted article).
   **500**. It sends one call at a time. Bedrock counts each text as one request, because LiteLLM
   sends one request per text for Amazon Nova Multimodal Embeddings. The default on-demand quota
   for that model is 2,000 requests per minute per account and Region, and the worker uses the same
-  quota, so keep this value well below the quota.
+  quota, so keep this value well below the quota. The batch size must not exceed this value:
+  calls are spaced by their size, so any minute sees at most this value plus one batch.
 
 ### Geocode / Overpass
 
