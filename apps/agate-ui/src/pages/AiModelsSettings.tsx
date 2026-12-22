@@ -215,12 +215,15 @@ export default function AiModelsSettingsPage() {
   }, [credentialCatalog, editRow])
 
   const customCredentialOptional = credentialOptionalForRoute(customLitellmModel)
-  // The API cannot remove a saved credential, so "none" is offered only while none is saved.
+  // "No saved credential" is offered for a custom Bedrock model, also to remove a saved one.
   const editCredentialOptional =
     editRow != null &&
-    editRow.integration_secret_id == null &&
     Boolean(editRow.litellm_model?.trim()) &&
     credentialOptionalForRoute(editLitellmModel)
+  const editRemovesSavedCredential =
+    editCredentialOptional &&
+    editRow?.integration_secret_id != null &&
+    (editIntegrationSecretId === NO_SAVED_CREDENTIAL || editIntegrationSecretId.trim() === '')
 
   const curatedOptionsForAddKind = useMemo(
     () => filterCuratedOptionsByKind(curatedOptions, addModelKind),
@@ -1423,6 +1426,11 @@ export default function AiModelsSettingsPage() {
                     </SelectContent>
                   </Select>
                   {editCredentialOptional ? <BedrockCredentialHint /> : null}
+                  {editRemovesSavedCredential ? (
+                    <p className="text-xs text-muted-foreground">
+                      Saving removes the saved credential from this model.
+                    </p>
+                  ) : null}
                 </div>
                 <div className="space-y-2">
                   <Label className="text-xs">Status</Label>

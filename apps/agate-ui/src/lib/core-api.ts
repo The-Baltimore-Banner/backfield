@@ -172,7 +172,8 @@ export interface AiModelConfigPatchInput {
   model_kind?: string
   config_json?: Record<string, unknown> | null
   litellm_model?: string
-  integration_secret_id?: number
+  /** `null` removes the saved credential (Bedrock routes only). */
+  integration_secret_id?: number | null
 }
 
 export async function patchOrganizationAiModel(

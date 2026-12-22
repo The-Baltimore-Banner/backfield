@@ -300,6 +300,7 @@ export type EditPatchResult = { ok: true; patch: EditPatchFields } | { ok: false
 /**
  * Routing, credential, and output-size part of an edit. Sends only fields that changed, so a
  * model with no saved credential can be saved without touching its credential or route.
+ * The route and the credential may change in one save; the API checks them together.
  */
 export function buildEditRoutingPatch(
   row: Pick<AiModelConfigRow, 'model_kind' | 'litellm_model' | 'integration_secret_id' | 'config_json'>,
@@ -313,35 +314,16 @@ export function buildEditRoutingPatch(
     return { ok: false, error: 'Model routing string is required for this model.' }
   }
 
-  // A saved credential cannot be removed through the API, and a preset always needs one.
-  const credentialMayBeEmpty =
-    row.integration_secret_id == null && usesLitellmRouting && credentialOptionalForRoute(route)
-  const credential = resolveCredentialChoice(
-    form.integrationSecretId,
-    credentialMayBeEmpty ? route : '',
-  )
+  // A preset always needs a saved credential here. A custom model may have none, or have its
+  // saved credential removed, when its (new) route is a Bedrock route.
+  const credential = resolveCredentialChoice(form.integrationSecretId, route)
   if (!credential.ok) return { ok: false, error: 'Choose an API credential.' }
-  if (
-    credential.integrationSecretId != null &&
-    credential.integrationSecretId !== row.integration_secret_id
-  ) {
+  if (credential.integrationSecretId !== (row.integration_secret_id ?? null)) {
+    // `null` removes the saved credential.
     patch.integration_secret_id = credential.integrationSecretId
   }
 
   if (usesLitellmRouting && route !== storedRoute) {
-    if (row.integration_secret_id == null) {
-      // The API checks the stored credential before it applies a new one, so the two
-      // changes cannot go in one save.
-      return {
-        ok: false,
-        error:
-          credential.integrationSecretId != null
-            ? 'Put the model routing string back and save the new credential first. ' +
-              'Then change the routing string in a second edit.'
-            : 'Put the model routing string back, choose a saved credential, and save first. ' +
-              'Then change the routing string in a second edit.',
-      }
-    }
     patch.litellm_model = route
   }
 

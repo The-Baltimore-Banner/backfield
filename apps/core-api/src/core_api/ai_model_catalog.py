@@ -523,6 +523,96 @@ def create_org_model_config(
     return row_to_out(row)
 
 
+def _patched_route(stored_route: str | None, data: dict[str, Any]) -> str | None:
+    """The routing string after the PATCH. A missing field keeps the stored route."""
+    if "litellm_model" not in data:
+        return stored_route
+    raw = data["litellm_model"]
+    lm = raw.strip() if isinstance(raw, str) else ""
+    if not lm:
+        raise HTTPException(status_code=400, detail="litellm_model must not be empty")
+    if len(lm) > 512:
+        raise HTTPException(status_code=400, detail="litellm_model is too long")
+    return lm
+
+
+def _patched_credential(
+    session: Session,
+    *,
+    organization_id: int,
+    stored_sid: int | None,
+    data: dict[str, Any],
+) -> int | None:
+    """The saved credential after the PATCH.
+
+    A missing field keeps the stored credential; an explicit null removes it.
+    """
+    if "integration_secret_id" not in data:
+        return stored_sid
+    raw = data["integration_secret_id"]
+    if raw is None:
+        return None
+    try:
+        new_sid = int(raw)
+    except (TypeError, ValueError):
+        raise HTTPException(
+            status_code=400, detail="integration_secret_id must be an integer"
+        ) from None
+    if new_sid <= 0:
+        raise HTTPException(status_code=400, detail="integration_secret_id must be positive")
+    if new_sid != stored_sid:
+        assert_integration_secret_assignable_for_catalog_model(
+            session,
+            organization_id,
+            new_sid,
+        )
+    return new_sid
+
+
+def _merged_route_and_credential(
+    session: Session,
+    *,
+    organization_id: int,
+    row: BackfieldAiModelConfig,
+    data: dict[str, Any],
+) -> tuple[str | None, int | None]:
+    """Route and saved credential after the PATCH, checked together as one result.
+
+    Both are merged with the stored row first, so one request can change the route and the
+    credential together. When either changes, a result with no saved credential is valid only
+    for a route that can use the AWS credential chain (``bedrock/``, checked with
+    ``uses_ambient_aws_credentials``). For a preset that is its provider route, so a non-Bedrock
+    preset keeps its saved credential. Nothing on ``row`` changes here; the caller applies the
+    returned values.
+    """
+    stored_route = row.litellm_model
+    stored_sid = int(row.integration_secret_id) if row.integration_secret_id is not None else None
+    new_route = _patched_route(stored_route, data)
+    new_sid = _patched_credential(
+        session,
+        organization_id=organization_id,
+        stored_sid=stored_sid,
+        data=data,
+    )
+    if new_route == stored_route and new_sid == stored_sid:
+        return new_route, new_sid
+    if new_sid is None:
+        effective_route = effective_litellm_model_row(
+            litellm_model=new_route,
+            provider=str(row.provider),
+            provider_model_id=str(row.provider_model_id),
+        )
+        if not uses_ambient_aws_credentials(effective_route):
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"The model routing string {effective_route!r} needs a saved API credential. "
+                    "Only a bedrock/ route can run without one."
+                ),
+            )
+    return new_route, new_sid
+
+
 def patch_org_model_config(
     session: Session,
     *,
@@ -582,39 +672,16 @@ def patch_org_model_config(
         row.input_token_price = new_in
         row.output_token_price = new_out
 
-    if "litellm_model" in data:
-        lm = str(data["litellm_model"]).strip()
-        if not lm:
-            raise HTTPException(status_code=400, detail="litellm_model must not be empty")
-        if len(lm) > 512:
-            raise HTTPException(status_code=400, detail="litellm_model is too long")
-        if row.integration_secret_id is None:
-            raise HTTPException(
-                status_code=400,
-                detail=(
-                    "Only custom models that use a saved API credential can change routing."
-                ),
-            )
-        row.litellm_model = lm
-        row.provider, row.provider_model_id = _split_litellm_route_for_storage(lm)
-
-    if "integration_secret_id" in data:
-        new_raw = data["integration_secret_id"]
-        if new_raw is None:
-            raise HTTPException(status_code=400, detail="integration_secret_id cannot be cleared")
-        try:
-            new_sid = int(new_raw)
-        except (TypeError, ValueError):
-            raise HTTPException(
-                status_code=400, detail="integration_secret_id must be an integer"
-            ) from None
-        if new_sid <= 0:
-            raise HTTPException(status_code=400, detail="integration_secret_id must be positive")
-        assert_integration_secret_assignable_for_catalog_model(
+    if "litellm_model" in data or "integration_secret_id" in data:
+        new_route, new_sid = _merged_route_and_credential(
             session,
-            organization_id,
-            new_sid,
+            organization_id=organization_id,
+            row=row,
+            data=data,
         )
+        if new_route != row.litellm_model and new_route is not None:
+            row.litellm_model = new_route
+            row.provider, row.provider_model_id = _split_litellm_route_for_storage(new_route)
         row.integration_secret_id = new_sid
 
     session.add(row)
