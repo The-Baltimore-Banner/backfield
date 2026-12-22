@@ -179,8 +179,9 @@ Embedding models:
 - In the Core API, `PATCH /v1/organizations/{org_id}/ai-models/{config_id}` treats a missing
   `integration_secret_id` as "no change" and an explicit `null` as "remove the saved credential".
   The API checks the result of the whole request (the stored model with the request applied).
-  When a request changes the route or the credential, a model left with no saved credential must
-  have a `bedrock/` route; otherwise the request is refused with a 400 and nothing changes.
+  When a request changes the route or the credential, or sends `null` for the credential, a model
+  left with no saved credential must have a `bedrock/` route; otherwise the request is refused with
+  a 400 and nothing changes.
 - The same settings are available through the Core API as an organization admin:
   `POST /v1/organizations/{org_id}/ai-models` with `name`, `litellm_model`,
   `"model_kind": "embedding"`, `"capabilities": ["embedding"]`, and `config_json`, and

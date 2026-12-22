@@ -560,12 +560,11 @@ def _patched_credential(
         ) from None
     if new_sid <= 0:
         raise HTTPException(status_code=400, detail="integration_secret_id must be positive")
-    if new_sid != stored_sid:
-        assert_integration_secret_assignable_for_catalog_model(
-            session,
-            organization_id,
-            new_sid,
-        )
+    assert_integration_secret_assignable_for_catalog_model(
+        session,
+        organization_id,
+        new_sid,
+    )
     return new_sid
 
 
@@ -579,11 +578,11 @@ def _merged_route_and_credential(
     """Route and saved credential after the PATCH, checked together as one result.
 
     Both are merged with the stored row first, so one request can change the route and the
-    credential together. When either changes, a result with no saved credential is valid only
-    for a route that can use the AWS credential chain (``bedrock/``, checked with
-    ``uses_ambient_aws_credentials``). For a preset that is its provider route, so a non-Bedrock
-    preset keeps its saved credential. Nothing on ``row`` changes here; the caller applies the
-    returned values.
+    credential together. When either changes, or the body sends an explicit null credential, a
+    result with no saved credential is valid only for a route that can use the AWS credential
+    chain (``bedrock/``, checked with ``uses_ambient_aws_credentials``). For a preset that is its
+    provider route, so a non-Bedrock preset keeps its saved credential. Nothing on ``row``
+    changes here; the caller applies the returned values.
     """
     stored_route = row.litellm_model
     stored_sid = int(row.integration_secret_id) if row.integration_secret_id is not None else None
@@ -594,7 +593,9 @@ def _merged_route_and_credential(
         stored_sid=stored_sid,
         data=data,
     )
-    if new_route == stored_route and new_sid == stored_sid:
+    unchanged = new_route == stored_route and new_sid == stored_sid
+    explicit_null = "integration_secret_id" in data and data["integration_secret_id"] is None
+    if unchanged and not explicit_null:
         return new_route, new_sid
     if new_sid is None:
         effective_route = effective_litellm_model_row(

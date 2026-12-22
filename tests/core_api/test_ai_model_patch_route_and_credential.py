@@ -119,6 +119,27 @@ def test_null_is_refused_for_a_preset_that_is_not_bedrock(
     assert _stored(client, org_id, created.json()["id"])["integration_secret_id"] == sid
 
 
+def test_null_is_refused_for_a_non_bedrock_preset_that_has_no_credential(
+    client: TestClient,  # noqa: F811
+    org_id: int,
+) -> None:
+    created = client.post(
+        f"/v1/organizations/{org_id}/ai-models",
+        json={"curated_id": "openai:gpt-5-nano"},
+    )
+    assert created.status_code == 200, created.text
+    assert created.json()["integration_secret_id"] is None
+
+    patched = _patch(client, org_id, created.json()["id"], {"integration_secret_id": None})
+    assert patched.status_code == 400
+    assert NEEDS_CREDENTIAL in patched.json()["detail"]
+
+    # A body without the field still edits the preset.
+    renamed = _patch(client, org_id, created.json()["id"], {"name": "Preset renamed"})
+    assert renamed.status_code == 200, renamed.text
+    assert renamed.json()["integration_secret_id"] is None
+
+
 def test_a_missing_credential_field_changes_nothing(
     client: TestClient,  # noqa: F811
     org_id: int,
