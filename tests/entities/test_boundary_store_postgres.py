@@ -387,6 +387,20 @@ def test_a_near_miss_share_is_reported_as_suspect(session: Session) -> None:
     assert (place.id, county.id) in suspects
 
 
+def test_a_small_place_inside_a_large_county_is_not_suspect(session: Session) -> None:
+    store = _Store(session)
+    counties = store.layer("counties")
+    places = store.layer("places")
+    store.boundary(counties, "county", "County", _WEST_COUNTY)
+    # 0.0001 square degrees inside a 0.5 square degree county: the county's share is 0.02%.
+    store.boundary(places, "city", "Small Town", _box(-76.9, 39.5, -76.89, 39.51))
+    record_layer_overlaps(session, counties.id)  # type: ignore[arg-type]
+    report = record_layer_overlaps(session, places.id)  # type: ignore[arg-type]
+
+    assert report.same_source.pairs_recorded == 1
+    assert report.same_source.suspect_shares == []
+
+
 # --- declared parent ------------------------------------------------------------------------
 
 

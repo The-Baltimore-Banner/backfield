@@ -54,6 +54,31 @@ A declared-parent layer copies the containers of its parent when it runs. After 
 
 Shares are areas on the spheroid (`geography`), so they do not depend on a local projection. The measurements below used Maryland State Plane meters. On the 2026 Maryland place and county files, the spheroid shares differ from the State Plane shares by at most 0.0001 percentage points over 652 pairs. No pair changes its decision: 529 places are inside one county, 7 are split, and no share falls in a suspect band.
 
+## Loading TIGER/Line
+
+`backfield boundaries load-tiger --state 24 --vintage 2026 --dir <directory>` loads the states, counties, and places of one state. The directory must hold `tl_<year>_us_state.zip`, `tl_<year>_us_county.zip`, and `tl_<year>_<state>_place.zip`, as the Census Bureau publishes them. The command does not download them; when a file is missing, it prints the file's URL. `--dry-run` loads, prints the review, and rolls back. `--json` prints the result as JSON.
+
+- **Layers.** Each kind of each state is one layer: `tiger-2026-state-24`, `tiger-2026-county-24`, and `tiger-2026-place-24`. The three use one source (`census-tiger-line`), one vintage, and one owner, so the same-source rule compares them. If one of the three differed, no county would contain a city, and no error would say so. The owner is shared by default; `--organization-id` gives the layers an owner.
+- **Unit types.** A state is `state` and a county or county equivalent is `county`. A place with a class code that starts with `C` is `city`, and one that starts with `U` or `M` (a Census designated place, also on a military installation) is `cdp`. The name is `NAMELSAD` ("Baltimore city", "Baltimore County").
+- **License.** Every TIGER/Line layer cites the license `census-tiger-line-public-domain`: public domain, U.S. Census Bureau.
+- **Rings.** A shapefile marks an outer ring clockwise and a hole counterclockwise. The reader keeps each hole inside its outer ring. The 2026 Maryland place file has 111 holes, Mount Airy among them. A reader that made each ring its own polygon, or that dropped the holes, gives invalid shapes, and the load refuses them.
+- **Coordinates.** TIGER/Line coordinates are NAD83 (EPSG:4269). The loader stores them as SRID 4326 without a transformation. The two datums differ by about a meter or two in Maryland, which is below the precision of the boundaries. A transformation would make the stored coordinates depend on the PROJ grids of the machine.
+- **Validity.** The load refuses an empty or invalid shape, names it, and writes nothing. It does not repair shapes.
+
+The load is idempotent. The shapes go into a staging table and are compared with the stored rows by GEOID: attributes and the exact bytes of the geometry. Only a new, changed, or removed shape is written, and the overlaps of a layer are recorded again only when the layer changed. A second run of the same files writes no row: no license, layer, boundary, or overlap row gets a new row version. A shape that is no longer in the file is removed. The boundaries whose parent it was get their parent again.
+
+Loads run one at a time. Each load takes a transaction-level advisory lock, so a load never compares its shapes with a half-written peer.
+
+The review comes from the stored rows, so a second run prints the same review:
+
+- the number of places inside one county (a place equivalent to its county counts),
+- each place split across counties, with its share in each county and its parent,
+- each same-source pair with a share in a suspect band,
+- each county whose parent is not the state,
+- the area of each shape against `ALAND + AWATER` from the file. The tolerance is 0.1%.
+
+On the 2026 Maryland files the load gives 1 state, 24 counties, and 536 places, and 1,103 overlap rows. 529 places are inside one county and 7 are split, with the shares in the measurement below. Mount Airy town is 66.6% in Carroll County and 33.4% in Frederick County, and its parent is Maryland. Baltimore city (place `2404000`) and Baltimore city (county `24510`) are equivalent. Every county's parent is Maryland. No pair has a share in a suspect band. The largest area difference from the Census area is 0.0009% (Martin's Additions village). Maryland differs by 0.000007% and Baltimore city by 0.000015%. A wrong shape fails the check: Baltimore County's outline under Baltimore city's GEOID differs by 640%.
+
 ## Why not a buffer
 
 The first plan widened the search polygon by a fixed distance, then tested `ST_CoveredBy`. The buffer was meant to absorb the drawing differences between two maps of the same line. It was set to 30 m from one pair of maps. A second pair did not confirm it:
@@ -90,7 +115,7 @@ TIGER/Line cities, counties, and states come from one Census database, so their 
 
 So the shares cluster at exactly 0, exactly 1, or well inside the range. The 99.99% and 0.01% thresholds guard against floating-point and processing noise, which the measurement did not show. On this data, any "inside" cut-off above 89.6% (Millington's larger share) gives the same result, and so does any "no overlap" cut-off below 10.4%. The value is not tuned to the data. A 30 m buffer, by contrast, sat between 26.6 m and 31.6 m, where a small change in the value changed the answer.
 
-The loader lists any same-source share between 99% and 99.99%, or between 0.01% and 1%. A share in those bands is not expected in one vintage, so it points to a data problem, such as files from different vintages or a processing step that moved vertices.
+The loader lists any same-source pair where the smaller shape's share is between 99% and 99.99%, or between 0.01% and 1%. A share in those bands is not expected in one vintage, so it points to a data problem, such as files from different vintages or a processing step that moved vertices. The two shares of a pair divide one shared area by two different areas, so the larger share always belongs to the smaller shape, and only that share says how much of a shape crosses a line. The larger shape's share is small whenever the smaller shape is small: Maryland has 0.06% of its area inside Aberdeen. Checking both shares listed 733 such pairs on the Maryland files and hid the real signal.
 
 ## Method
 

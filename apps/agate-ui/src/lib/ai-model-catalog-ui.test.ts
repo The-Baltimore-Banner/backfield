@@ -450,46 +450,27 @@ describe('edit form: Bedrock model with no saved credential', () => {
     expect(result).toEqual({ ok: true, patch: { integration_secret_id: 9 } })
   })
 
-  it('asks for a saved credential before the route of a model with none can change', () => {
+  it('changes the route of a model with none to another Bedrock route in one save', () => {
+    const route = 'bedrock/amazon.titan-embed-text-v2:0'
     const result = buildEditRoutingPatch(novaRow, {
-      litellmModel: 'bedrock/amazon.titan-embed-text-v2:0',
+      litellmModel: route,
       integrationSecretId: '',
       embeddingDimensions: '1024',
     })
-    expect(result).toEqual({
-      ok: false,
-      error:
-        'Put the model routing string back, choose a saved credential, and save first. ' +
-        'Then change the routing string in a second edit.',
-    })
+    expect(result).toEqual({ ok: true, patch: { litellm_model: route } })
   })
 
-  it('changes the route in two saves: credential first, then route', () => {
-    const route = 'bedrock/amazon.titan-embed-text-v2:0'
-    const sameSave = buildEditRoutingPatch(novaRow, {
+  it('changes the route and adds a credential in one save', () => {
+    const route = 'openai/text-embedding-3-small'
+    const result = buildEditRoutingPatch(novaRow, {
       litellmModel: route,
       integrationSecretId: '9',
       embeddingDimensions: '1024',
     })
-    expect(sameSave).toEqual({
-      ok: false,
-      error:
-        'Put the model routing string back and save the new credential first. ' +
-        'Then change the routing string in a second edit.',
+    expect(result).toEqual({
+      ok: true,
+      patch: { integration_secret_id: 9, litellm_model: route },
     })
-
-    const first = buildEditRoutingPatch(novaRow, {
-      litellmModel: BEDROCK_EMBED_ROUTE,
-      integrationSecretId: '9',
-      embeddingDimensions: '1024',
-    })
-    expect(first).toEqual({ ok: true, patch: { integration_secret_id: 9 } })
-
-    const second = buildEditRoutingPatch(
-      { ...novaRow, integration_secret_id: 9 },
-      { litellmModel: route, integrationSecretId: '9', embeddingDimensions: '1024' },
-    )
-    expect(second).toEqual({ ok: true, patch: { litellm_model: route } })
   })
 
   it('requires a credential when the route is changed away from Bedrock', () => {
@@ -519,10 +500,46 @@ describe('edit form: models with a saved credential', () => {
     expect(result).toEqual({ ok: false, error: 'Choose an API credential.' })
   })
 
-  it('does not let a saved credential be dropped from a Bedrock model', () => {
+  it('removes the saved credential of a Bedrock model with "no saved credential"', () => {
     const result = buildEditRoutingPatch(
       { ...openAiRow, litellm_model: BEDROCK_CHAT_ROUTE },
       { litellmModel: BEDROCK_CHAT_ROUTE, integrationSecretId: NO_SAVED_CREDENTIAL, embeddingDimensions: '' },
+    )
+    expect(result).toEqual({ ok: true, patch: { integration_secret_id: null } })
+  })
+
+  it('removes the saved credential when the field is empty on a Bedrock route', () => {
+    const result = buildEditRoutingPatch(
+      { ...openAiRow, litellm_model: BEDROCK_CHAT_ROUTE },
+      { litellmModel: BEDROCK_CHAT_ROUTE, integrationSecretId: '', embeddingDimensions: '' },
+    )
+    expect(result).toEqual({ ok: true, patch: { integration_secret_id: null } })
+  })
+
+  it('moves a model to Bedrock and removes its saved credential in one save', () => {
+    const result = buildEditRoutingPatch(openAiRow, {
+      litellmModel: BEDROCK_CHAT_ROUTE,
+      integrationSecretId: NO_SAVED_CREDENTIAL,
+      embeddingDimensions: '',
+    })
+    expect(result).toEqual({
+      ok: true,
+      patch: { integration_secret_id: null, litellm_model: BEDROCK_CHAT_ROUTE },
+    })
+  })
+
+  it('does not remove the saved credential when the new route needs one', () => {
+    const result = buildEditRoutingPatch(
+      { ...openAiRow, litellm_model: BEDROCK_CHAT_ROUTE },
+      { litellmModel: 'openai/gpt-5-mini', integrationSecretId: NO_SAVED_CREDENTIAL, embeddingDimensions: '' },
+    )
+    expect(result).toEqual({ ok: false, error: 'Choose an API credential.' })
+  })
+
+  it('does not remove the saved credential of a preset', () => {
+    const result = buildEditRoutingPatch(
+      { model_kind: 'generative', litellm_model: null, integration_secret_id: 3, config_json: null },
+      { litellmModel: '', integrationSecretId: NO_SAVED_CREDENTIAL, embeddingDimensions: '' },
     )
     expect(result).toEqual({ ok: false, error: 'Choose an API credential.' })
   })

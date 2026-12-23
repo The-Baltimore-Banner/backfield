@@ -11,8 +11,10 @@ Two rules make the decision:
 - **Same source and vintage.** TIGER/Line states, counties, and places come from one database
   and share their vertices. A is inside B when at least ``INSIDE_SHARE`` of A's area is inside
   B. A pair where neither share is above ``NO_OVERLAP_SHARE`` is no overlap and gets no row.
-  Any other share is a real split. A share in ``SUSPECT_SHARE_BANDS`` is not expected inside
-  one vintage, so it is reported as a likely data problem.
+  Any other share is a real split. When the smaller shape's share falls in
+  ``SUSPECT_SHARE_BANDS``, which one vintage should not produce, the pair is reported as a
+  likely data problem. The larger shape's share is not checked: it is small whenever the
+  smaller shape is small, such as a state's share inside one town.
 - **Declared parent.** A layer from another source (a city's neighborhood map) names one
   boundary that contains all its shapes. Each shape is inside that parent and every boundary
   that contains the parent. The geometry is only a check: the load stops when a shape has less
@@ -147,6 +149,18 @@ def decide_same_source_pair(share_a_in_b: float, share_b_in_a: float) -> PairDec
 def is_suspect_share(share: float) -> bool:
     """True when a same-source share falls in a band that one vintage should not produce."""
     return any(low < share < high for low, high in SUSPECT_SHARE_BANDS)
+
+
+def pair_suspect_share(share_a_in_b: float, share_b_in_a: float) -> tuple[str, float] | None:
+    """Return ``("a", share)`` or ``("b", share)`` when the pair is suspect, else ``None``.
+
+    The two shares have one shared area over two different areas, so the larger share belongs
+    to the smaller shape. Only that share says how much of a shape crosses a line. The other is
+    small whenever the smaller shape is small: Maryland has 0.06% of its area inside Aberdeen,
+    which is no data problem. So only the larger share is checked against the bands.
+    """
+    side, share = ("a", share_a_in_b) if share_a_in_b >= share_b_in_a else ("b", share_b_in_a)
+    return (side, share) if is_suspect_share(share) else None
 
 
 # Shares of each pair that intersects, among the layers with the same source, vintage, and
@@ -335,16 +349,19 @@ _SHAPE_SHARES_SQL = text(
 ).bindparams(bindparam("container_ids", expanding=True))
 
 # For each listed boundary: the smallest boundary that contains it and is not equivalent.
+# Only the containers of the listed boundaries are measured: an area on the spheroid of a
+# detailed state outline takes seconds, so measuring every container in the store does not
+# scale.
 _ASSIGN_PARENTS_SQL = text(
     """
     WITH containers AS (
         SELECT boundary_a_id AS child_id, boundary_b_id AS container_id
         FROM backfield_boundary_overlap
-        WHERE a_inside_b AND NOT b_inside_a
+        WHERE a_inside_b AND NOT b_inside_a AND boundary_a_id IN :boundary_ids
         UNION
         SELECT boundary_b_id, boundary_a_id
         FROM backfield_boundary_overlap
-        WHERE b_inside_a AND NOT a_inside_b
+        WHERE b_inside_a AND NOT a_inside_b AND boundary_b_id IN :boundary_ids
     ),
     container_area AS (
         SELECT b.id, ST_Area(b.geometry::geography) AS area
@@ -460,14 +477,13 @@ def _record_same_source_overlaps(
         decision = decide_same_source_pair(share_a, share_b)
         if not decision.record:
             continue
-        for boundary_id, other_id, share in (
-            (row.a_id, row.b_id, share_a),
-            (row.b_id, row.a_id, share_b),
-        ):
-            if is_suspect_share(share):
-                report.suspect_shares.append(
-                    SuspectShare(boundary_id=boundary_id, other_boundary_id=other_id, share=share)
-                )
+        suspect = pair_suspect_share(share_a, share_b)
+        if suspect is not None:
+            side, share = suspect
+            boundary_id, other_id = (row.a_id, row.b_id) if side == "a" else (row.b_id, row.a_id)
+            report.suspect_shares.append(
+                SuspectShare(boundary_id=boundary_id, other_boundary_id=other_id, share=share)
+            )
         written = _upsert(
             session,
             first_id=row.a_id,

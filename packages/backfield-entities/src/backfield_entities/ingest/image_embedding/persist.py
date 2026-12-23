@@ -107,6 +107,13 @@ def persist_image_embeddings_after_db_output(
             session.add(substrate_image)
             session.flush()
 
+        if _optional_text(block.get("description_error")) is not None:
+            # Embed Images found no description, so there is nothing to store. The image row
+            # stays, without an embedding, so that a later run can find and describe it. The
+            # error value is not repeated: the node row already holds it.
+            errors.append(f"image_embeddings[{image_id}] has no description; nothing was stored")
+            continue
+
         vector = block.get("embedding")
         if not isinstance(vector, list) or not vector:
             errors.append(f"image_embeddings[{image_id}].embedding must be a non-empty vector")
@@ -207,6 +214,7 @@ def persist_image_embeddings_after_db_output(
             "status": "failed",
             "persisted": False,
             "count": 0,
+            "failed": len(errors),
             "error": "; ".join(errors[:3]),
         }
 
@@ -216,6 +224,7 @@ def persist_image_embeddings_after_db_output(
         "persisted": persisted > 0,
         "count": persisted,
         "skipped": skipped,
+        "failed": len(errors),
     }
     if errors:
         result["warnings"] = errors

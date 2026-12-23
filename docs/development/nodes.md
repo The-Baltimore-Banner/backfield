@@ -364,8 +364,13 @@ example, the model cannot read images), the node makes one more call without the
 text-only prompt (a custom prompt stays as written), sets `vision_input: false`, and adds a
 warning that names the error class only (provider messages can quote keys or URLs, so the
 warning carries none of their text). `vision_input: true` means the description came from a request
-that carried the image. When the text-only call also fails, the node adds a warning and, as
-before, records the error text as the description.
+that carried the image. When the text-only call also fails, the image gets no description and
+is not embedded: its row has an empty `generated_text`, an empty `embedding`, and
+`description_error` set to the error class only. The node adds a warning for each failed call
+and one that counts the images with no description. DB Output keeps the `substrate_image` row
+for such an image, stores no `substrate_image_embedding` row for it, and counts it under
+`failed` in `image_embeddings_persist`. A stored description from an earlier run stays as it
+was.
 
 The default prompt asks for what is visible. A saved flow that still holds the earlier
 text-only default prompt gets the new default when the image is attached. `credit` is stored on
