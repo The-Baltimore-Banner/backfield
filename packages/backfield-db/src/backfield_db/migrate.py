@@ -6,6 +6,7 @@ import logging
 import os
 import sys
 import time
+import traceback
 from pathlib import Path
 
 from alembic import command
@@ -129,7 +130,10 @@ def main() -> int:
     try:
         run_migrations()
     except Exception as exc:
-        logger.error("Migration failed: %s", exc)
+        # Write straight to stderr: Alembic's env.py reconfigures logging from alembic.ini,
+        # so a log record here could be filtered out and the failure would print nothing.
+        print(f"Migration failed: {type(exc).__name__}: {exc}", file=sys.stderr)
+        traceback.print_exc(file=sys.stderr)
         return 1
     logger.info("Migrations applied successfully")
     return 0
