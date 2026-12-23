@@ -161,6 +161,7 @@ jobs:
             tests/worker/test_run_cancellation_postgres.py \
             tests/entities/test_public_article_geo_search_postgres.py \
             tests/entities/test_boundary_store_postgres.py \
+            tests/entities/test_reembed_postgres.py \
             -q
       - name: Seed smoke user (fresh DB)
         env:

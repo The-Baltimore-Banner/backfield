@@ -163,9 +163,35 @@ Embedding models:
     model configuration when the row records one.
   - A row from another model, or at another length, is not scored and is not counted.
 - So a project that changes its embedding model, or the output size, must re-embed its rows before
-  semantic search and matching find them again. Backfield has no re-embed command yet. Until one
-  exists, do not change the embedding model of a project that already has embedded rows; choose the
-  model before the first run.
+  semantic search and matching find them again. To change the model of a project that already has
+  embedded rows:
+  1. Change the project's semantic embedding model, or its **Output size**, in **Settings → AI
+     models**. Also choose the new model on each Embed Text and Embed Images node that names a
+     model, so that new rows get the new identity.
+  2. Optional: run `backfield reembed --project-id <id> --dry-run`. It writes nothing. For each
+     table it reports the rows by embedding identity (model and real vector length), the rows to
+     re-embed, and an estimate of the input tokens (about four characters per token, over the
+     stored text of each row to re-embed). When the model has no output size set, it cannot know
+     the default length, so it reports the rows of the same model as `length_unverified`.
+  3. Run `backfield reembed --project-id <id>`. It embeds the text stored on each row (the
+     article's embedded text, the image description, the semantic document's search text) with
+     the current model, and replaces the vector, `embedding_model`, and `embedding_dimensions`.
+     When the model has no output size set, it first embeds one short test text to learn the
+     length.
+  4. Until the run ends, semantic search and matching return only the rows that are already
+     re-embedded. Rows embedded later by the pipeline already have the new identity.
+- The command covers article embeddings, image embeddings, and the active person, location, and
+  organization semantic documents of the project that are ready, or failed with a kept vector (a
+  re-embedded failed document becomes ready). Inactive documents are never read, and pending
+  documents are in flight in the worker, so the command leaves both alone. An article or image
+  row also needs the current model configuration, because article search requires it. The
+  command skips rows that already have the current identity, so a second run changes nothing,
+  and a run that stops part way can be started again: it commits after each batch and does not
+  redo finished rows. A failed embed call leaves its row unchanged; the command reports the row
+  and goes on, and exits with status 1. A row whose text or identity changes during the call is
+  left for the pipeline. Batch size and request rate come from `BACKFIELD_REEMBED_BATCH_SIZE` and
+  `BACKFIELD_REEMBED_MAX_TEXTS_PER_MINUTE` (see "Advanced"), or from `--batch-size` and
+  `--max-texts-per-minute`. Run one re-embed at a time: two runs do not share the rate limit.
 - In **Settings → AI models**, the add and edit forms show an optional **Output size** field for an
   embedding model. The field accepts only a positive integer and writes
   `config_json.embedding_dimensions`; a blank field removes the key and keeps the model default.
@@ -325,6 +351,19 @@ Each Celery child owns a pool, so worker concurrency multiplies database capacit
 
 Semantic embedding and automatic connection inference both run **after** the persistence slot is
 released (best-effort; failures do not roll back the persisted article).
+
+### Re-embed command
+
+- `BACKFIELD_REEMBED_BATCH_SIZE`: texts per embed call in `backfield reembed`; default **16**.
+  The command commits after each batch.
+- `BACKFIELD_REEMBED_MAX_TEXTS_PER_MINUTE`: average texts the command sends per minute; default
+  **500**. It sends one call at a time. Bedrock counts each text as one request, because LiteLLM
+  sends one request per text for Amazon Nova Multimodal Embeddings. The default on-demand quota
+  for that model is 2,000 requests per minute per account and Region, and the worker uses the same
+  quota, so keep this value well below the quota. The batch size must not exceed this value:
+  calls are spaced by their size, so any 60-second window sees at most this value plus one batch
+  (516 texts with the defaults). The command does not see the worker's traffic, so the two can
+  still exceed the quota together if the worker alone sends more than the rest of it.
 
 ### Geocode / Overpass
 
