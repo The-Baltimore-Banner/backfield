@@ -3,16 +3,23 @@
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from collections.abc import Sequence
+from dataclasses import dataclass, replace
 from datetime import date
 
 from backfield_db import SubstrateArticle, SubstrateLocation, SubstrateLocationMention
 from pydantic import BaseModel, Field
-from sqlalchemy import false, text
+from sqlalchemy import Row, false, text
 from sqlmodel import Session, col, select
 
 from backfield_entities.entities.location.types import (
     PLACE_MENTION_EXTENT_WITHIN_PLACE,
+)
+from backfield_entities.geo.boundary_match import (
+    BOUNDARY_MATCH_COLUMNS,
+    SEARCH_BOUNDARY_CTE,
+    boundary_match_join,
+    require_search_boundary,
 )
 from backfield_entities.geo.h3_index import EARTH_RADIUS_KM, POINT_H3_RESOLUTION
 from backfield_entities.public.article_geo_cell_detail import (
@@ -210,6 +217,19 @@ def _aggregate_with_auto_coarsen(
     )
 
 
+def _postgres_mention_filter(
+    params: PublicArticleGeoCellsParams,
+    bind: dict[str, object],
+) -> str:
+    location_type_filter = ""
+    if (params.location_type or "").strip():
+        bind["location_type"] = params.location_type.strip()
+        location_type_filter = "AND sl.location_type = :location_type "
+    return location_type_filter + postgres_natures_in_filter(
+        params.natures, bind, column_sql="lm.nature"
+    )
+
+
 def _postgres_candidate_rows(
     session: Session,
     *,
@@ -224,11 +244,7 @@ def _postgres_candidate_rows(
         "max_lng": params.max_lng,
         "max_lat": params.max_lat,
     }
-    location_type_filter = ""
-    if (params.location_type or "").strip():
-        bind["location_type"] = params.location_type.strip()
-        location_type_filter = "AND sl.location_type = :location_type"
-    nature_filter = postgres_natures_in_filter(params.natures, bind, column_sql="lm.nature")
+    mention_filter = _postgres_mention_filter(params, bind)
 
     stmt = text(
         """
@@ -259,10 +275,12 @@ def _postgres_candidate_rows(
                 OR ST_CoveredBy(sl.geometry, sa.area)
               )
         """
-        + location_type_filter
-        + nature_filter
+        + mention_filter
     )
-    rows = session.exec(stmt.bindparams(**bind)).all()
+    return _cell_rows(session.exec(stmt.bindparams(**bind)).all())
+
+
+def _cell_rows(rows: Sequence[Row]) -> list[tuple[int, str, int]]:
     out: list[tuple[int, str, int]] = []
     for row in rows:
         h3_cell = row.h3_cell
@@ -271,6 +289,35 @@ def _postgres_candidate_rows(
             continue
         out.append((int(row.article_id), str(h3_cell), int(h3_resolution)))
     return out
+
+
+def _boundary_candidate_rows(
+    session: Session,
+    *,
+    project_id: int,
+    boundary_id: int,
+    params: PublicArticleGeoCellsParams,
+) -> list[tuple[int, str, int]]:
+    bind: dict[str, object] = {"project_id": project_id, "search_boundary_id": boundary_id}
+    mention_filter = _postgres_mention_filter(params, bind)
+    stmt = text(
+        f"""
+        WITH {SEARCH_BOUNDARY_CTE}
+        SELECT lm.article_id, sl.h3_cell, sl.h3_resolution, {BOUNDARY_MATCH_COLUMNS}
+        FROM substrate_location_mention lm
+        INNER JOIN substrate_article a ON a.id = lm.article_id
+        INNER JOIN substrate_location sl ON sl.id = lm.location_id
+        {boundary_match_join("sl")}
+        WHERE a.project_id = :project_id
+          AND a.deleted = false
+          AND lm.deleted = false
+          AND sl.h3_cell IS NOT NULL
+          AND sl.h3_resolution IS NOT NULL
+          AND verdict.match_class = 'contained'
+          {mention_filter}
+        """
+    )
+    return _cell_rows(session.exec(stmt.bindparams(**bind)).all())
 
 
 def _sqlite_candidate_rows(
@@ -346,6 +393,66 @@ def aggregate_article_geo_cells(
     project_id: int,
     params: PublicArticleGeoCellsParams,
 ) -> PublicArticleGeoCellsResult:
+    bind = session.get_bind()
+    if bind.dialect.name == "postgresql":
+        candidate_rows = _postgres_candidate_rows(session, project_id=project_id, params=params)
+    else:
+        candidate_rows = _sqlite_candidate_rows(session, project_id=project_id, params=params)
+    return _aggregate_candidate_rows(
+        session,
+        project_id=project_id,
+        params=params,
+        candidate_rows=candidate_rows,
+    )
+
+
+def aggregate_article_geo_cells_in_boundary(
+    session: Session,
+    *,
+    project_id: int,
+    boundary_id: int,
+    params: PublicArticleGeoCellsParams,
+) -> PublicArticleGeoCellsResult:
+    """Count articles by cell for the locations contained in one stored boundary.
+
+    Partial matches are left out, because a cell has one count and cannot mark part of it. The
+    box in ``params`` is replaced by the extent of the boundary, which sets the default
+    resolution. It does not decide what matches.
+    """
+    require_search_boundary(session, project_id=project_id, boundary_id=boundary_id)
+    extent = session.exec(
+        text(
+            """
+            SELECT ST_XMin(geometry) AS min_lng, ST_YMin(geometry) AS min_lat,
+                   ST_XMax(geometry) AS max_lng, ST_YMax(geometry) AS max_lat
+            FROM backfield_boundary WHERE id = :boundary_id
+            """
+        ).bindparams(boundary_id=boundary_id)
+    ).one()
+    params = replace(
+        params,
+        min_lng=float(extent.min_lng),
+        min_lat=float(extent.min_lat),
+        max_lng=float(extent.max_lng),
+        max_lat=float(extent.max_lat),
+    )
+    return _aggregate_candidate_rows(
+        session,
+        project_id=project_id,
+        params=params,
+        candidate_rows=_boundary_candidate_rows(
+            session, project_id=project_id, boundary_id=boundary_id, params=params
+        ),
+    )
+
+
+def _aggregate_candidate_rows(
+    session: Session,
+    *,
+    project_id: int,
+    params: PublicArticleGeoCellsParams,
+    candidate_rows: list[tuple[int, str, int]],
+) -> PublicArticleGeoCellsResult:
     bbox_extent_km = bbox_viewport_extent_km(
         params.min_lng,
         params.min_lat,
@@ -362,12 +469,6 @@ def aggregate_article_geo_cells(
         derived_resolution=derived_resolution,
         resolution_override=params.resolution,
     )
-
-    bind = session.get_bind()
-    if bind.dialect.name == "postgresql":
-        candidate_rows = _postgres_candidate_rows(session, project_id=project_id, params=params)
-    else:
-        candidate_rows = _sqlite_candidate_rows(session, project_id=project_id, params=params)
 
     candidate_article_ids = {article_id for article_id, _, _ in candidate_rows}
     allowed_article_ids = filter_allowed_article_ids(

@@ -176,6 +176,14 @@ class SubstrateLocation(SQLModel, table=True):
         sa_column=Column(JSON, nullable=True),
     )
     geometry_kind: str | None = Field(default=None, sa_column=Column(Text, nullable=True))
+    # The stored boundary this location stands for, such as a county. When it is set, a search by
+    # boundary uses the stored overlap table and not this row's geometry.
+    boundary_id: int | None = Field(
+        default=None,
+        foreign_key="backfield_boundary.id",
+        ondelete="SET NULL",
+        index=True,
+    )
     h3_cell: str | None = Field(default=None, sa_column=Column(Text, nullable=True))
     h3_resolution: int | None = Field(default=None, sa_column=Column(Integer, nullable=True))
     # GeocodeAgent structured router audit (from ``agate_geocode_router_audit``).
