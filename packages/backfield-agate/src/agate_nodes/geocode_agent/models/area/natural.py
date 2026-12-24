@@ -40,6 +40,8 @@ class NaturalPlace(Area):
 
     _USER_AGENT = "agate/1.0"
     _prep_cache: dict[str, Any] | None = None
+    # True when a search got no answer, so "no result" does not mean "no such place".
+    _search_failed: bool = False
 
     ########## PRIVATE/HELPER METHODS ##########
 
@@ -214,6 +216,7 @@ class NaturalPlace(Area):
             )
 
         results = await asyncio.to_thread(_run_search)
+        self._search_failed = self._search_failed or geocoder.last_search_failed
         logger.info("NaturalPlace Nominatim returned %d candidate(s)", len(results))
         return results
 
@@ -248,6 +251,7 @@ class NaturalPlace(Area):
                 )
 
             candidates = await asyncio.to_thread(_run_unlayered)
+            self._search_failed = self._search_failed or geocoder.last_search_failed
             filtered = self._filter_candidates_by_state(candidates)
             if filtered:
                 return filtered, bare
@@ -587,13 +591,19 @@ class NaturalPlace(Area):
 
     ########## PUBLIC METHODS ##########
 
+    @property
+    def search_failed(self) -> bool:
+        return self._search_failed
+
     async def geocode(
         self,
         pelias_api_key: str | None = None,
         geocodio_api_key: str | None = None,
         openai_api_key: str | None = None,
+        allow_box: bool = True,
         **_: dict[str, Any],
     ) -> GeocodingResult | None:
+        """Find the feature. Without ``allow_box``, only a point is an answer."""
         prep_data = self._prep()
         limit = prep_data["nominatim"]["limit"]
 
@@ -603,8 +613,10 @@ class NaturalPlace(Area):
             logger.error("NaturalPlace Nominatim search failed for %s: %s", self.name, exc)
             candidates = []
             query = prep_data["nominatim"]["query"]
+            self._search_failed = True
 
         if candidates:
+            self._search_failed = False
             chosen = await asyncio.to_thread(
                 self._choose_candidate_with_llm,
                 candidates=candidates,
@@ -613,11 +625,14 @@ class NaturalPlace(Area):
             )
             if chosen:
                 result = self._location_to_geocoding_result(chosen, query)
-                if result:
+                if result and (allow_box or result.result.geometry.type == "Point"):
                     self.geocoding_result = result
                     return result
         else:
             logger.info("NaturalPlace Nominatim found no candidates for '%s'", self.name)
+
+        if not allow_box:
+            return None
 
         logger.info("Falling back to LLM bounding box estimate for natural place '%s'", self.name)
         fallback_result = await asyncio.to_thread(

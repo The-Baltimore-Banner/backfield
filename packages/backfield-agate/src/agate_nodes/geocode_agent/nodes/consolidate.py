@@ -6,7 +6,11 @@ import logging
 from typing import Any
 
 from agate_utils.geocoding.h3 import h3_cell
-from backfield_entities.geo.geometry_kind import geometry_kind_for_stored
+from backfield_entities.geo.geometry_kind import (
+    GEOMETRY_KIND_BOUNDARY,
+    geometry_kind_for_stored,
+    resolve_stored_kind,
+)
 from backfield_entities.ingest.geocode_cache.sanity import (
     explicit_location_components_match_labels,
 )
@@ -16,7 +20,7 @@ from ..poi_evidence import (
     pelias_poi_result_acceptable,
     poi_acceptance_is_address_unverified,
 )
-from ..types import AgentState
+from ..types import AgentState, AreaBoundaryOutcome
 from .emit_location_line import (
     compute_emit_location_line,
     maybe_upgrade_address_to_named_place,
@@ -507,6 +511,70 @@ def _attach_router_audit(entry: dict, state: AgentState) -> None:
         entry[AGATE_GEOCODE_ROUTER_AUDIT_KEY] = audit
 
 
+_AREA_BUCKET_BY_TYPE = {
+    "state": "states",
+    "county": "counties",
+    "city": "cities",
+    "neighborhood": "neighborhoods",
+    "region": "regions",
+    "area": "regions",
+}
+
+
+async def _area_output_without_shape(
+    state: AgentState, outcome: AreaBoundaryOutcome
+) -> dict[str, Any]:
+    """The entry for an area that is linked to a stored boundary, or that has no shape.
+
+    A linked entry names the boundary and leaves the shape out, because an outline can be
+    hundreds of kilobytes and this entry is copied into the run output and the location cache.
+    An entry with no boundary is accepted, not sent to review: the place itself is known.
+    """
+    location_type = (state.get("location_type") or "").lower()
+    location_text = state.get("location_text") or ""
+    extra_fields = state.get("extra_fields") or {}
+    link = outcome["link"]
+    canonical_id = outcome["canonical_id"]
+    label = str(link["label"]) if link else ""
+    result: dict[str, Any] = {}
+    if link:
+        result = {
+            "id": link.get("reference"),
+            "formatted_address": label,
+            "boundary_id": int(link["boundary_id"]),
+            "geometry_kind": GEOMETRY_KIND_BOUNDARY,
+        }
+    if canonical_id is not None:
+        result["id"] = f"stylebook:{canonical_id}"
+        result["canonical_id"] = canonical_id
+
+    name_digest = hashlib.sha256(f"{location_type}|{location_text.lower()}".encode()).hexdigest()
+    entry: dict[str, Any] = {
+        "id": result.get("id") or f"no-shape:{name_digest[:20]}",
+        "original_text": state.get("original_text") or location_text,
+        "location": await compute_emit_location_line(state, formatted_address=label),
+        "type": location_type,
+        "description": f"Geocoded {location_type} location",
+        **extra_fields,
+        "geocode_disposition": outcome["disposition"],
+    }
+    if result:
+        entry["geocode"] = {
+            "geocode_type": "boundary_store" if link else "stylebook",
+            "result": result,
+        }
+    _attach_router_audit(entry, state)
+
+    bucket = _AREA_BUCKET_BY_TYPE.get(
+        "region" if location_type.startswith("region") else location_type, "other"
+    )
+    areas: dict[str, list[dict[str, Any]]] = {
+        name: [] for name in ("states", "counties", "cities", "neighborhoods", "regions", "other")
+    }
+    areas[bucket].append(entry)
+    return {"places": {"areas": areas, "points": [], "needs_review": []}}
+
+
 ########## CONSOLIDATE NODE ##########
 
 
@@ -522,6 +590,11 @@ async def consolidate_node(state: AgentState) -> AgentState:
     location_text = state.get("location_text") or ""
     original_text = state.get("original_text") or location_text
     extra_fields = state.get("extra_fields", {})
+
+    area_boundary = state.get("area_boundary")
+    if area_boundary is not None:
+        state["final_output"] = await _area_output_without_shape(state, area_boundary)
+        return state
 
     country_identity = state.get("country_terminal_identity")
     if location_type == "country" and isinstance(country_identity, dict):
@@ -716,9 +789,11 @@ async def consolidate_node(state: AgentState) -> AgentState:
     if geocode_layer:
         result_base["geocode_layer"] = geocode_layer
     # An LLM estimate is labeled here, so the row it becomes never lacks a kind.
-    geometry_kind = geometry_kind_for_stored(
+    # A Stylebook shape keeps the label it has there, such as a box that an editor drew.
+    geometry_kind = resolve_stored_kind(
         geocoding_result.geocoder,
         {"type": geometry_type, "coordinates": geometry_coords},
+        label=confidence.get("geometry_kind"),
     )
     if geometry_kind is not None:
         result_base["geometry_kind"] = geometry_kind

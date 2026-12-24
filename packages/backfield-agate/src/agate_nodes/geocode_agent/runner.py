@@ -27,9 +27,15 @@ def _geocode_db_max_concurrent() -> int:
         return 1
 
 
+def geocode_db_slots() -> threading.BoundedSemaphore:
+    """The database slots of one article. All of its lookups share them."""
+    return threading.BoundedSemaphore(_geocode_db_max_concurrent())
+
+
 def _build_geocode_cache_bundle(
     project_id: int,
     stylebook_id: int | None,
+    db_slots: threading.BoundedSemaphore | None = None,
 ) -> dict[str, Callable[..., Any]]:
     """Return callables for strict resolve + adjudication candidates + canonical materialization."""
 
@@ -42,7 +48,7 @@ def _build_geocode_cache_bundle(
     from sqlmodel import Session
 
     # Shared by all three lookups below; waiting here does not consume a pooled connection.
-    db_slots = threading.BoundedSemaphore(_geocode_db_max_concurrent())
+    slots = db_slots or geocode_db_slots()
 
     def strict_resolve_with_outcome(
         location_text: str,
@@ -50,7 +56,7 @@ def _build_geocode_cache_bundle(
         components: dict[str, Any],
     ) -> dict[str, Any]:
         comps = components if isinstance(components, dict) else None
-        with db_slots, Session(get_engine()) as session:
+        with slots, Session(get_engine()) as session:
             outcome = resolve_geocode_cache_strict_with_outcome(
                 session,
                 project_id=project_id,
@@ -73,7 +79,7 @@ def _build_geocode_cache_bundle(
         if stylebook_id is None:
             return []
         comps = components if isinstance(components, dict) else None
-        with db_slots, Session(get_engine()) as session:
+        with slots, Session(get_engine()) as session:
             return build_geocode_cache_adjudication_candidates(
                 session,
                 stylebook_id=stylebook_id,
@@ -90,7 +96,7 @@ def _build_geocode_cache_bundle(
     ) -> dict[str, Any] | None:
         if stylebook_id is None:
             return None
-        with db_slots, Session(get_engine()) as session:
+        with slots, Session(get_engine()) as session:
             return materialize_canonical_match_dict(
                 session,
                 stylebook_id=stylebook_id,
@@ -107,11 +113,52 @@ def _build_geocode_cache_bundle(
     }
 
 
+def attach_boundary_lookup(
+    ctx: AgateEnvContext, *, db_slots: threading.BoundedSemaphore | None = None
+) -> None:
+    """Attach the stored-boundary lookup to ``ctx.metadata`` when the run has a project.
+
+    This does not depend on the cache setting. The boundary store is reference data, not a
+    cache of earlier answers.
+    """
+    from agate_runtime.run_execution import current_project_id
+
+    project_id = current_project_id()
+    if project_id is None:
+        logger.debug("Boundary lookup skipped: no project id in run context")
+        return
+
+    from backfield_db.session import get_engine
+    from backfield_entities.geo.boundary_lookup import find_project_place_boundary
+    from sqlmodel import Session
+
+    slots = db_slots or geocode_db_slots()
+
+    def look_up(
+        location_text: str, location_type: str, components: dict[str, Any]
+    ) -> dict[str, Any]:
+        with slots, Session(get_engine()) as session:
+            answer = find_project_place_boundary(
+                session,
+                project_id=project_id,
+                location_type=location_type,
+                location_text=location_text,
+                components=components,
+            )
+        return {
+            "status": answer.status.value,
+            "link": answer.link.model_dump() if answer.link else None,
+        }
+
+    ctx.metadata["boundary_lookup"] = look_up
+
+
 def attach_geocode_cache_bundle(
     ctx: AgateEnvContext,
     *,
     use_cache: bool,
     stylebook_id: int | None,
+    db_slots: threading.BoundedSemaphore | None = None,
 ) -> None:
     """Attach DB cache closures to ``ctx.metadata`` when cache is enabled in the worker."""
     if not use_cache:
@@ -137,7 +184,7 @@ def attach_geocode_cache_bundle(
             "GeocodeAgent Stylebook does not match the project's assigned Stylebook"
         )
 
-    ctx.metadata["geocode_cache_bundle"] = _build_geocode_cache_bundle(pid, sid)
+    ctx.metadata["geocode_cache_bundle"] = _build_geocode_cache_bundle(pid, sid, db_slots)
 
 
 def run_geocode_agent(params: dict[str, Any], inputs: dict[str, Any]) -> dict[str, Any]:

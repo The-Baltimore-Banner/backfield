@@ -50,7 +50,7 @@ from backfield_entities.geo.geometry_bind import assign_geojson_geometry
 
 OPERATION = "edit"
 ACTIVITY_SOURCE = "cleanup_api"
-GEOMETRY_COLUMNS = ("geometry_json", "geometry_type", "h3_cell", "h3_resolution")
+GEOMETRY_COLUMNS = ("geometry_json", "geometry_type", "boundary_id", "h3_cell", "h3_resolution")
 
 
 class LocationChanges(BaseModel):

@@ -210,7 +210,7 @@ def assign_geojson_geometry(
     *,
     geometry_kind: str | None = None,
 ) -> None:
-    """Write GeoJSON, PostGIS, type, and H3 onto a canonical or saved-place row.
+    """Write a new shape (GeoJSON, PostGIS, type, H3) onto a canonical or saved-place row.
 
     When ``geometry_json`` is provided it must convert to a PostGIS bind value; otherwise
     this raises :class:`GeometryBindError` so callers never leave GeoJSON/H3 updated while
@@ -219,6 +219,10 @@ def assign_geojson_geometry(
     ``geometry_kind`` is the caller's label (for example ``caller_box`` on the editor
     path). It must fit the shape, or this raises :class:`GeometryBindError`. When the
     caller passes None, the kind is derived from the shape alone.
+
+    The row's link to a stored boundary is cleared, because a search reads the link and not the
+    shape. A caller that keeps or copies a linked shape uses
+    :func:`assign_geojson_geometry_exact_kind`.
     """
     _assign_geometry(session, row, geometry_json, geometry_kind=geometry_kind, derive_kind=True)
 
@@ -229,17 +233,29 @@ def assign_geojson_geometry_exact_kind(
     geometry_json: dict[str, Any] | None,
     *,
     kind: str | None,
+    boundary_id: int | None,
 ) -> None:
     """Write GeoJSON and PostGIS like :func:`assign_geojson_geometry`, but write ``kind`` as given.
 
     Use this when the caller already decided the kind by provenance policy. A None ``kind``
     is written as NULL. It is never derived from the shape. A non-None ``kind`` must fit the
     shape, or this raises :class:`GeometryBindError` before any field is written.
+
+    ``boundary_id`` is the stored boundary that this shape is a copy of, or None. It has no
+    default, so each caller decides it.
     """
     if geometry_json is None and kind is not None:
         # A kind with no geometry would be dropped by the clearing branch. Refuse it instead.
         raise GeometryBindError("a geometry kind needs a geometry")
-    _assign_geometry(session, row, geometry_json, geometry_kind=kind, derive_kind=False)
+    _assign_geometry(
+        session, row, geometry_json, geometry_kind=kind, derive_kind=False, boundary_id=boundary_id
+    )
+
+
+def _set_boundary_link(row: HasLocationGeometry, boundary_id: int | None) -> None:
+    """Set the link on a location or a canonical. A cache row has a shape but no link."""
+    if boundary_id is not None or hasattr(row, "boundary_id"):
+        setattr(row, "boundary_id", boundary_id)  # noqa: B010 (not part of the protocol)
 
 
 def _assign_geometry(
@@ -249,12 +265,14 @@ def _assign_geometry(
     *,
     geometry_kind: str | None,
     derive_kind: bool,
+    boundary_id: int | None = None,
 ) -> None:
     if geometry_json is None:
         row.geometry_json = None
         row.geometry = None
         row.geometry_type = None
         row.geometry_kind = None
+        _set_boundary_link(row, None)
         row.h3_cell = None
         row.h3_resolution = None
         return
@@ -281,6 +299,7 @@ def _assign_geometry(
     row.geometry_type = str(gt) if gt else None
     row.geometry = bind
     row.geometry_kind = kind
+    _set_boundary_link(row, boundary_id)
     cell, resolution = apply_h3_fields(geometry_json=copied)
     row.h3_cell = cell
     row.h3_resolution = resolution

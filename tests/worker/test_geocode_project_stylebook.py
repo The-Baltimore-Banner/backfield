@@ -85,3 +85,29 @@ def test_geocode_cache_inherits_project_stylebook_and_rejects_mismatch(
             use_cache=True,
             stylebook_id=other_id,
         )
+
+
+@pytest.mark.parametrize("use_cache", [True, False])
+def test_the_node_looks_up_boundaries_with_the_cache_on_or_off(
+    monkeypatch: pytest.MonkeyPatch, use_cache: bool
+) -> None:
+    import asyncio
+
+    from agate_nodes.geocode_agent import node, runner
+
+    seen: list[AgateEnvContext] = []
+
+    async def pipeline(_inp: object, _params: object, ctx: AgateEnvContext) -> None:
+        seen.append(ctx)
+
+    monkeypatch.setenv("BACKFIELD_PROJECT_ID", "7")
+    monkeypatch.setattr(node, "run_geocode_agent_pipeline", pipeline)
+    monkeypatch.setattr(runner, "attach_geocode_cache_bundle", lambda *_a, **_k: None)
+    asyncio.run(
+        node.GeocodeAgent().run(
+            node.GeocodeAgentInput(),
+            node.GeocodeAgentParams(useCache=use_cache),
+            AgateEnvContext(),
+        )
+    )
+    assert callable(seen[0].metadata["boundary_lookup"])

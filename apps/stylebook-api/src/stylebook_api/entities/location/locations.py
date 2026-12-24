@@ -24,7 +24,12 @@ from backfield_entities.entities.linking.substrate_actions import (
     unlink_substrate_from_canonical,
 )
 from backfield_entities.entities.location.types import PLACE_EXTRACT_LOCATION_TYPES
-from backfield_entities.geo.geometry_bind import GeometryBindError, assign_geojson_geometry
+from backfield_entities.geo.geometry_bind import (
+    GeometryBindError,
+    assign_geojson_geometry,
+    assign_geojson_geometry_exact_kind,
+)
+from backfield_entities.geo.geometry_kind import same_geometry_shape
 from backfield_entities.ingest.semantic_indexing.reindex import (
     location_patch_affects_semantic_index,
 )
@@ -627,7 +632,17 @@ def patch_location_geometry(
     if loc is None or int(loc.project_id) != int(proj.id):
         raise HTTPException(status_code=404, detail="Location not found")
     try:
-        assign_geojson_geometry(session, loc, body.geometry_json)
+        if same_geometry_shape(body.geometry_json, loc.geometry_json):
+            # Saving an unchanged shape keeps its kind and its link to a stored boundary.
+            assign_geojson_geometry_exact_kind(
+                session,
+                loc,
+                body.geometry_json,
+                kind=loc.geometry_kind,
+                boundary_id=loc.boundary_id,
+            )
+        else:
+            assign_geojson_geometry(session, loc, body.geometry_json)
     except GeometryBindError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     loc.updated_at = datetime.now(UTC)

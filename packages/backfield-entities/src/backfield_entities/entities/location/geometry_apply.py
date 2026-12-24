@@ -106,12 +106,15 @@ def apply_canonical_geometry_to_substrates(
         gj = dict(canon.geometry_json) if isinstance(canon.geometry_json, dict) else None
         # Provenance policy: an identical shape keeps the place's own kind. A changed shape
         # takes the canonical's kind, which may be None. The kind is never derived from the
-        # shape here.
+        # shape here. The link to a stored boundary always comes from the canonical, because
+        # the editor chose the canonical's geography.
         if same_geometry_shape(gj, loc.geometry_json):
             kind = loc.geometry_kind
         else:
             kind = canon.geometry_kind
-        assign_geojson_geometry_exact_kind(session, loc, gj, kind=kind)
+        assign_geojson_geometry_exact_kind(
+            session, loc, gj, kind=kind, boundary_id=canon.boundary_id
+        )
         mark_geometry_editorial_override(loc)
         loc.updated_at = now
         session.add(loc)

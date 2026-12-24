@@ -15,8 +15,15 @@ from backfield_entities.entities.location.geometry_apply import (
     clear_geometry_editorial_override,
     substrate_has_editorial_geometry_override,
 )
+from backfield_entities.geo.area_disposition import (
+    ABSTAINED_AMBIGUOUS_BOUNDARY,
+    ABSTAINED_NO_BOUNDARY,
+    DISPOSITION_KEY,
+)
+from backfield_entities.geo.boundary_lookup import visible_boundary_geometry
 from backfield_entities.geo.geometry_bind import geometry_bind_value, geometry_is_geography_safe
 from backfield_entities.geo.geometry_kind import (
+    GEOMETRY_KIND_BOUNDARY,
     normalize_geometry_kind,
     resolve_stored_kind,
     same_geometry_shape,
@@ -83,7 +90,8 @@ def _router_audit_from_place_entry(entry: dict[str, Any]) -> dict[str, Any] | No
 
 def _place_extract_persist_fields_from_entry(entry: dict[str, Any]) -> dict[str, Any]:
     """Fields from the geocode ``entry`` merged into ``SubstrateLocation.source_details_json``."""
-    out: dict[str, Any] = {}
+    # Always written, so a later link or point replaces an earlier decision to store no shape.
+    out: dict[str, Any] = {DISPOSITION_KEY: entry.get(DISPOSITION_KEY)}
     comps = entry.get("components")
     if isinstance(comps, dict):
         out["place_extract_components"] = comps
@@ -578,6 +586,16 @@ def _geometry_kind_from_entry(entry: dict[str, Any]) -> str | None:
     return normalize_geometry_kind(result.get("geometry_kind"))
 
 
+def _boundary_id_from_entry(entry: dict[str, Any]) -> int | None:
+    """The stored boundary the geocode agent linked the place to, or None."""
+    geocode = entry.get("geocode") if isinstance(entry.get("geocode"), dict) else None
+    result = geocode.get("result") if geocode and isinstance(geocode.get("result"), dict) else None
+    boundary_id = result.get("boundary_id") if result else None
+    if isinstance(boundary_id, int) and not isinstance(boundary_id, bool):
+        return boundary_id
+    return None
+
+
 def _geocode_meta_from_entry(entry: dict[str, Any]) -> tuple[str | None, dict[str, Any] | None]:
     geocode = entry.get("geocode") if isinstance(entry.get("geocode"), dict) else None
     if not geocode:
@@ -685,6 +703,7 @@ def _apply_substrate_location_merge(
     geocode_type: str | None,
     geocode_layer: str | None = None,
     geometry_kind: str | None = None,
+    boundary_id: int | None = None,
     formatted_address: str | None,
     details: dict[str, Any],
     geometry_value: object | None,
@@ -694,6 +713,7 @@ def _apply_substrate_location_merge(
     h3_cell: str | None,
     h3_resolution: int | None,
     clear_geocode_identity: bool = False,
+    drop_unlinked_shape: bool = False,
 ) -> None:
     now = _utcnow()
     loc.name = display_name
@@ -713,6 +733,7 @@ def _apply_substrate_location_merge(
         loc.geocode_type = None
         loc.geocode_layer = None
         loc.geometry_kind = None
+        loc.boundary_id = None
         loc.formatted_address = None
         loc.geometry = None
         loc.geometry_type = None
@@ -736,6 +757,21 @@ def _apply_substrate_location_merge(
             # incoming kind, and a point's kind is None.
             if geometry_json and not same_geometry_shape(geometry_json, previous_geometry_json):
                 loc.geometry_kind = geometry_kind
+                loc.boundary_id = boundary_id
+            elif boundary_id is not None:
+                # The same outline, now known to be a stored boundary.
+                loc.geometry_kind = geometry_kind
+                loc.boundary_id = boundary_id
+            elif drop_unlinked_shape and geometry_json is None and loc.boundary_id is None:
+                # The place was found again by its Stylebook identity, and it still has an old
+                # box or the outline of a deleted boundary. A linked place keeps its link,
+                # because another mention may have named it more exactly.
+                loc.geometry = None
+                loc.geometry_type = None
+                loc.geometry_json = None
+                loc.geometry_kind = None
+                loc.h3_cell = None
+                loc.h3_resolution = None
     if geometry_json is not None and not clear_geocode_identity and not keep_editorial_geometry:
         loc.h3_cell = h3_cell
         loc.h3_resolution = h3_resolution
@@ -760,6 +796,7 @@ class _LocationEntryFields:
     geocode_type: str | None
     geocode_layer: str | None
     geometry_kind: str | None
+    boundary_id: int | None
     geocode_result: dict[str, Any] | None
     authoritative_rejection: bool
     external_source: str | None
@@ -796,6 +833,7 @@ def _location_fields_for_entry(
     geometry_kind = resolve_stored_kind(
         geocode_type, geometry_json, label=_geometry_kind_from_entry(entry)
     )
+    boundary_id = _boundary_id_from_entry(entry)
     disposition = str(entry.get("geocode_disposition") or "").strip().lower()
     authoritative_rejection = bucket == "needs_review" and (
         geocoded is False
@@ -811,6 +849,7 @@ def _location_fields_for_entry(
         formatted_address = None
         geocode_layer = None
         geometry_kind = None
+        boundary_id = None
         geocode_type = None
         geocode_result = None
 
@@ -844,6 +883,7 @@ def _location_fields_for_entry(
         geocode_type=geocode_type,
         geocode_layer=geocode_layer,
         geometry_kind=geometry_kind,
+        boundary_id=boundary_id,
         geocode_result=geocode_result,
         authoritative_rejection=authoritative_rejection,
         external_source=external_source,
@@ -869,14 +909,34 @@ def _upsert_location(
     normalized = fields.normalized
     location_type_str = fields.location_type_str
     geometry_json = fields.geometry_json
+    boundary_id = fields.boundary_id
+    boundary_geometry: dict[str, Any] | None = None
+    drop_unlinked_shape = entry.get(DISPOSITION_KEY) in (
+        ABSTAINED_NO_BOUNDARY,
+        ABSTAINED_AMBIGUOUS_BOUNDARY,
+    )
+    if boundary_id is not None:
+        boundary_geometry = visible_boundary_geometry(
+            session, project_id=project_id, boundary_id=boundary_id
+        )
+        if boundary_geometry is None:
+            # The boundary was removed after the agent found it. The place stays, with no shape.
+            logger.warning("Boundary %s for place %r is gone", boundary_id, fields.display_name)
+            boundary_id = None
+            drop_unlinked_shape = True
+        else:
+            geometry_json = boundary_geometry
     geometry_value = geometry_bind_value(session, geometry_json) if geometry_json else None
     geometry_type_str = fields.geometry_type_str
     h3_cell = fields.h3_cell
     h3_resolution = fields.h3_resolution
+    if boundary_geometry is not None:
+        geometry_type_str = str(boundary_geometry["type"])
+        h3_cell, h3_resolution = _h3_parts_from_geometry(boundary_geometry)
     formatted_address = fields.formatted_address
     geocode_type = fields.geocode_type
     geocode_layer = fields.geocode_layer
-    geometry_kind = fields.geometry_kind
+    geometry_kind = GEOMETRY_KIND_BOUNDARY if boundary_id is not None else fields.geometry_kind
     geocode_result = fields.geocode_result
     authoritative_rejection = fields.authoritative_rejection
     external_source = fields.external_source
@@ -928,6 +988,7 @@ def _upsert_location(
             geocode_type=geocode_type,
             geocode_layer=geocode_layer,
             geometry_kind=geometry_kind,
+            boundary_id=boundary_id,
             formatted_address=formatted_address,
             source_kind="agate_geocode",
             source_details_json=details,
@@ -968,6 +1029,7 @@ def _upsert_location(
                 geocode_type=geocode_type,
                 geocode_layer=geocode_layer,
                 geometry_kind=geometry_kind,
+                boundary_id=boundary_id,
                 formatted_address=formatted_address,
                 details=details,
                 geometry_value=geometry_value,
@@ -977,6 +1039,7 @@ def _upsert_location(
                 h3_cell=h3_cell,
                 h3_resolution=h3_resolution,
                 clear_geocode_identity=authoritative_rejection,
+                drop_unlinked_shape=drop_unlinked_shape,
             )
             session.add(loc)
             session.flush()
@@ -1024,6 +1087,7 @@ def _upsert_location(
         geocode_type=geocode_type,
         geocode_layer=geocode_layer,
         geometry_kind=geometry_kind,
+        boundary_id=boundary_id,
         formatted_address=formatted_address,
         details=details,
         geometry_value=geometry_value,
@@ -1033,6 +1097,7 @@ def _upsert_location(
         h3_cell=h3_cell,
         h3_resolution=h3_resolution,
         clear_geocode_identity=authoritative_rejection,
+        drop_unlinked_shape=drop_unlinked_shape,
     )
     session.add(loc)
     session.flush()

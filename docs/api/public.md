@@ -169,6 +169,9 @@ filter for “has a matching mention.” Entity connection lists use the standar
 `items` and `pagination` envelope, default to 25 items (maximum 100), and accept
 `to_entity_type` and repeatable `nature` (OR).
 
+`geometry_json` is null for a location that is linked to a stored boundary, such as a state or a
+county, because its outline can be hundreds of kilobytes. `geometry_type` is still set.
+
 People, organizations, and locations **list**, **search**, and **types** routes
 (and locations **geo-search**) accept an optional `stylebook_slug` query
 parameter. When omitted, catalog queries use the organization's default

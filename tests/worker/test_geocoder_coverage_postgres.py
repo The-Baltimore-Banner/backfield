@@ -171,6 +171,7 @@ def test_a_run_that_touched_no_article_reports_nothing() -> None:
             "articles": 1,
             "mentions": 0,
             "with_geometry": 0,
+            "shapeless_by_decision": 0,
         }
 
 

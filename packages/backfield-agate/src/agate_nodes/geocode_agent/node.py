@@ -111,7 +111,7 @@ class GeocodeAgentParams(BaseModel):
         default="",
         description=(
             "Provider model id for LLM geometry estimation when geocoders cannot resolve a "
-            "location (Overpass intersection helpers, region/street/natural bounding boxes)"
+            "location (Overpass intersection helpers, street bounding boxes)"
         ),
     )
     routerModel: str = Field(
@@ -397,6 +397,8 @@ async def _run_geocode_agent_pipeline_tracked(
     cache_resolve = raw_resolve if callable(raw_resolve) else None
     geocode_cache_bundle = meta.get("geocode_cache_bundle")
     cache_bundle = geocode_cache_bundle if isinstance(geocode_cache_bundle, dict) else None
+    raw_boundary_lookup = meta.get("boundary_lookup")
+    boundary_lookup = raw_boundary_lookup if callable(raw_boundary_lookup) else None
 
     # Configuration for timeout handling
     PER_LOCATION_TIMEOUT = params.perLocationTimeout
@@ -506,6 +508,7 @@ async def _run_geocode_agent_pipeline_tracked(
                     service_api_token=service_api_token,
                     cache_resolve=cache_resolve,
                     geocode_cache_bundle=cache_bundle,
+                    boundary_lookup=boundary_lookup,
                     use_cache_llm_ambiguous_sanity=params.useCacheLlmAdjudication,
                     use_cache_llm_miss_recall=params.useCacheLlmAdjudicationOnMissRecall,
                     evaluation_llm_model=eval_lm_model,
@@ -696,11 +699,14 @@ class GeocodeAgent:
         params: GeocodeAgentParams,
         ctx: AgateEnvContext,
     ) -> GeocodeAgentOutput:
-        from .runner import attach_geocode_cache_bundle
+        from .runner import attach_boundary_lookup, attach_geocode_cache_bundle, geocode_db_slots
 
+        db_slots = geocode_db_slots()
         attach_geocode_cache_bundle(
             ctx,
             use_cache=params.useCache,
             stylebook_id=params.stylebookId,
+            db_slots=db_slots,
         )
+        attach_boundary_lookup(ctx, db_slots=db_slots)
         return await run_geocode_agent_pipeline(inp, params, ctx)
