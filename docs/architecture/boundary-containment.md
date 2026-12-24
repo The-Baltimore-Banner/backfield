@@ -69,7 +69,7 @@ A location can name the stored boundary that it stands for, in `boundary_id` on 
 
 - **A link decides alone.** The geometry of a linked location is not read. When the overlap table has no row for the pair, there is no match, even where the two shapes cross on a map. Two boundaries from different vintages have no row, so a location linked to a 2026 county does not match a search for the 2027 county.
 - **A box has no share** because it is larger than the place it stands for. A share of the box is not a share of the place. A box that is wholly inside is contained, because the place is then inside too. An unlinked polygon with the kind `boundary`, and a polygon with no kind, follow the box rule, because their source is not known.
-- **A shape that only touches the search boundary is outside it.** A point on the line itself is in both neighbors.
+- **A shape that only touches the search boundary is outside it.** A point on the line itself, or a street that runs exactly along it, is contained in both neighbors. A set of points (MultiPoint) follows the point rule: it is contained when every point is, and otherwise it does not match.
 - **No cutoff hides a small share.** A location that is larger than the search boundary is also a partial match: a story linked to Maryland is a partial match in a search for Carroll County, with the small share of Maryland that the county covers.
 - **A mention's `extent` has no effect.** The result has the match and its share, so the caller can sort or leave out weak matches.
 - **An article takes its best match:** contained, then the highest share, then approximate. Cell counts use contained matches only.
