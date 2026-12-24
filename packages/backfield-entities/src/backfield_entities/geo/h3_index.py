@@ -86,8 +86,8 @@ def _haversine_km(lng1: float, lat1: float, lng2: float, lat2: float) -> float:
 def _point_inside_outline(geometry_json: dict[str, Any]) -> tuple[float, float] | None:
     """A (lat, lon) inside an area's outline, or None when the shape is not a usable outline.
 
-    The center of the box around an area can be outside the area: Baltimore city is inside the
-    box of Baltimore County. The centroid can be outside too (a crescent, a hole, a gap between
+    The center of the box around an area can be outside the area: the center of Maryland's box
+    is in Virginia. The centroid can be outside too (a crescent, a hole, a gap between
     islands), and then an interior point is used. A stored rectangle has no outline to follow.
     """
     if str(geometry_json.get("type") or "").lower() not in ("polygon", "multipolygon"):
