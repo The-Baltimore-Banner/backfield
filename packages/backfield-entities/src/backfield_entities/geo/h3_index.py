@@ -6,6 +6,13 @@ import math
 from dataclasses import dataclass
 from typing import Any
 
+from backfield_entities.geo.geometry_kind import is_axis_aligned_rectangle
+
+# Imported here and not inside the function: an image without shapely must fail at start, and
+# not store cells of a different kind.
+from shapely.errors import ShapelyError
+from shapely.geometry import shape
+
 POINT_H3_RESOLUTION = 11
 EARTH_RADIUS_KM = 6371.0
 
@@ -76,11 +83,38 @@ def _haversine_km(lng1: float, lat1: float, lng2: float, lat2: float) -> float:
     return 2 * EARTH_RADIUS_KM * math.asin(min(1.0, math.sqrt(a)))
 
 
+def _point_inside_outline(geometry_json: dict[str, Any]) -> tuple[float, float] | None:
+    """A (lat, lon) inside an area's outline, or None when the shape is not a usable outline.
+
+    The center of the box around an area can be outside the area: Baltimore city is inside the
+    box of Baltimore County. The centroid can be outside too (a crescent, a hole, a gap between
+    islands), and then an interior point is used. A stored rectangle has no outline to follow.
+    """
+    if str(geometry_json.get("type") or "").lower() not in ("polygon", "multipolygon"):
+        return None
+    if is_axis_aligned_rectangle(geometry_json):
+        return None
+    try:
+        outline = shape(geometry_json)
+        if outline.is_empty or not outline.is_valid:
+            return None
+        point = outline.centroid
+        if not outline.contains(point):
+            point = outline.representative_point()
+    except (ShapelyError, LookupError, TypeError, ValueError):
+        return None
+    return float(point.y), float(point.x)
+
+
 def _representative_lat_lon(geometry_json: dict[str, Any]) -> tuple[float, float] | None:
     gtype = str(geometry_json.get("type") or "")
     coords = geometry_json.get("coordinates")
     if gtype == "Point" and isinstance(coords, list) and len(coords) >= 2:
         return float(coords[1]), float(coords[0])
+
+    inside = _point_inside_outline(geometry_json)
+    if inside is not None:
+        return inside
 
     bbox = _bbox_from_geometry(geometry_json)
     if bbox is None:
@@ -149,15 +183,8 @@ def derive_h3_index(geometry_json: dict[str, Any] | None) -> H3IndexResult | Non
     return H3IndexResult(h3_cell=cell, h3_resolution=resolution)
 
 
-def apply_h3_fields(
-    *,
-    h3_cell: str | None = None,
-    h3_resolution: int | None = None,
-    geometry_json: dict[str, Any] | None = None,
-) -> tuple[str | None, int | None]:
-    """Resolve H3 metadata from explicit values or derived geometry."""
-    if h3_cell and h3_resolution is not None:
-        return h3_cell, h3_resolution
+def apply_h3_fields(*, geometry_json: dict[str, Any] | None) -> tuple[str | None, int | None]:
+    """The (cell, resolution) to store beside a geometry, or two Nones."""
     derived = derive_h3_index(geometry_json)
     if derived is None:
         return None, None

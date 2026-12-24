@@ -63,6 +63,7 @@ from backfield_entities.public.article_geo_search import (
 )
 from backfield_entities.public.article_hub import location_mentions_out_by_ids
 from backfield_entities.public.locations import _location_to_public_out
+from h3 import latlng_to_cell
 from sqlalchemy import func
 from sqlmodel import Session, select
 from worker.geocoder_health import collect_run_geometry_coverage, coverage_failure_reason
@@ -687,6 +688,55 @@ def test_a_reviewed_candidate_gives_its_record_the_link_unless_redrawn(
     assert record is not None
     assert record.boundary_id == (place.boundary_id if drawn is None else None)
     assert record.geometry_kind == "boundary"
+
+
+@requires_postgres
+def test_every_copy_of_an_outline_gets_the_same_map_cell(world: _World) -> None:
+    ids = world.state_map()
+    # Open on the east side, so the center of its box is outside it.
+    crescent = (
+        "MULTIPOLYGON(((-77 39,-76 39,-76 39.2,-76.8 39.2,-76.8 39.8,-76 39.8,-76 40,-77 40,"
+        "-77 39)))"
+    )
+    boundary = world.session.get(BackfieldBoundary, ids["place:Baltimore city"])
+    assert boundary is not None
+    boundary.geometry = func.ST_GeomFromText(crescent, 4326)
+    world.session.flush()
+    place = world.save(*world.geocode("city", "Baltimore, TL", city="Baltimore"))
+    in_the_crescent = (latlng_to_cell(39.5, -76.9, 4), 4)
+    assert (place.h3_cell, place.h3_resolution) == in_the_crescent
+
+    # A place that was saved under an older rule does not pass its cell on.
+    old_cell = latlng_to_cell(39.5, -76.5, 4)
+    place.h3_cell = old_cell
+    reviewed_id = _create_location(
+        world.session,
+        place,
+        stylebook_id=world.stylebook_id,
+        label="Reviewed",
+        kind=None,
+        geometry_json=None,
+        provenance="manual",
+    )
+    materialize_new_canonical_and_link(
+        world.session, stylebook_id=world.stylebook_id, location=place
+    )
+    merged = StylebookLocationCanonical(
+        stylebook_id=world.stylebook_id, label="Merged", slug=uuid4().hex
+    )
+    world.session.add(merged)
+    reviewed = world.session.get(StylebookLocationCanonical, reviewed_id)
+    created = world.session.get(StylebookLocationCanonical, place.stylebook_location_canonical_id)
+    assert reviewed is not None and created is not None and created.id != reviewed.id
+    _apply_source_geography(world.session, source=created, target=merged, overwrite_fields=True)
+    for record in (reviewed, created, merged):
+        assert record.boundary_id == place.boundary_id
+        assert (record.h3_cell, record.h3_resolution) == in_the_crescent
+
+    # The saved place itself gets the new cell when it is geocoded again.
+    assert place.h3_cell == old_cell
+    again = world.save(*world.geocode("city", "Baltimore, TL", city="Baltimore"))
+    assert (again.id, again.h3_cell) == (place.id, in_the_crescent[0])
 
 
 @requires_postgres

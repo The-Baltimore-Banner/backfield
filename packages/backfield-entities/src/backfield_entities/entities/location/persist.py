@@ -58,20 +58,6 @@ from backfield_entities.geo.h3_index import apply_h3_fields
 from backfield_entities.text.match_normalize import normalize_match_text
 
 
-def _h3_field_kwargs(
-    *,
-    geometry_json: dict[str, Any] | None,
-    h3_cell: str | None = None,
-    h3_resolution: int | None = None,
-) -> dict[str, Any]:
-    cell, resolution = apply_h3_fields(
-        h3_cell=h3_cell,
-        h3_resolution=h3_resolution,
-        geometry_json=geometry_json,
-    )
-    return {"h3_cell": cell, "h3_resolution": resolution}
-
-
 def assert_canonical_link_invariant(location: SubstrateLocation) -> None:
     """Debug invariant: ``linked`` iff FK set; other statuses require null FK."""
     if location.canonical_link_status == CANONICAL_LINK_LINKED:
@@ -351,6 +337,8 @@ def materialize_new_canonical_and_link(
     jur = stylebook_jurisdiction_fields_from_components(comps)
     dfields = stylebook_district_fields_from_components(comps)
     label = str(location.name)
+    # From the shape, not from the saved place: its cell may be older than the current rule.
+    h3_cell, h3_resolution = apply_h3_fields(geometry_json=gj)
 
     def _build_row(slug: str) -> StylebookLocationCanonical:
         return StylebookLocationCanonical(
@@ -372,11 +360,8 @@ def materialize_new_canonical_and_link(
             district_kind=dfields["district_kind"],
             district_number=dfields["district_number"],
             district_key=dfields["district_key"],
-            **_h3_field_kwargs(
-                geometry_json=dict(gj) if isinstance(gj, dict) else gj,
-                h3_cell=location.h3_cell,
-                h3_resolution=location.h3_resolution,
-            ),
+            h3_cell=h3_cell,
+            h3_resolution=h3_resolution,
         )
 
     canon = flush_new_canonical_with_slug_retry(
