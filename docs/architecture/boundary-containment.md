@@ -4,9 +4,9 @@ Containment search asks whether a location lies inside a stored boundary, such a
 
 ## Decision
 
-Containment uses no distance tolerance. The boundary store follows this design (see [The store](#the-store)). The polygon containment search is not built yet.
+Containment uses no distance tolerance. The boundary store follows this design (see [The store](#the-store)), and the search rules are in [Searching a stored boundary](#searching-a-stored-boundary). No public route uses the search yet.
 
-- A point, or a shape with no boundary link, is tested exactly against the stored polygon (`ST_CoveredBy` with no buffer).
+- A point, or another shape with no boundary link, is tested exactly against the stored polygon (`ST_CoveredBy` with no buffer).
 - At load time, the loader records every pair of boundaries that share area, with the share of each boundary's area inside the other. The store does not assume that one unit type nests inside another. A city can span counties, a county can lie inside a city (the five counties of New York City), and a city can equal its county (Baltimore).
 - Containment comes from those shares:
   - Same source and same vintage: A is inside B when at least 99.99% of A's area is inside B. A share at or below 0.01% is no overlap. Anything between is a real split.
@@ -53,6 +53,31 @@ Search reads the stored flags and does not recompute them. `nesting_level` is a 
 A declared-parent layer copies the containers of its parent when it runs. After a layer on that chain is reloaded with different shapes, run the declared-parent layers below it again.
 
 Shares are areas on the spheroid (`geography`), so they do not depend on a local projection. The measurements below used Maryland State Plane meters. On the 2026 Maryland place and county files, the spheroid shares differ from the State Plane shares by at most 0.0001 percentage points over 652 pairs. No pair changes its decision: 529 places are inside one county, 7 are split, and no share falls in a suspect band.
+
+## Searching a stored boundary
+
+One predicate decides how a location relates to the search boundary. It is in `packages/backfield-entities/src/backfield_entities/geo/boundary_match.py`. Article search (`match_articles_in_boundary`), cell counts (`aggregate_article_geo_cells_in_boundary`), and canonical location search (`match_locations_in_boundary`) all use it. The point-and-radius search and the bbox search do not use it.
+
+A location can name the stored boundary that it stands for, in `boundary_id` on `substrate_location` and `stylebook_location_canonical`. Nothing sets this link yet. Deleting a boundary clears the link and keeps the location.
+
+| Location | Contained | Partial |
+|---|---|---|
+| Linked to a stored boundary | It names the search boundary, or the overlap table records it as inside. | The table records only an overlap. The match has the table's share of the location's area. |
+| Point | The polygon covers it. | Never. |
+| Line, such as a street | The polygon covers the whole line. | Part of the line is inside. The match has that share of its length, in meters. |
+| Box, or any other shape with no link | The polygon covers the whole shape. | The shape overlaps. The match is approximate and has no share. |
+
+- **A link decides alone.** The geometry of a linked location is not read. When the overlap table has no row for the pair, there is no match, even where the two shapes cross on a map. Two boundaries from different vintages have no row, so a location linked to a 2026 county does not match a search for the 2027 county.
+- **A box has no share** because it is larger than the place it stands for. A share of the box is not a share of the place. A box that is wholly inside is contained, because the place is then inside too. An unlinked polygon with the kind `boundary`, and a polygon with no kind, follow the box rule, because their source is not known.
+- **A shape that only touches the search boundary is outside it.** A point on the line itself is in both neighbors.
+- **No cutoff hides a small share.** A location that is larger than the search boundary is also a partial match: a story linked to Maryland is a partial match in a search for Carroll County, with the small share of Maryland that the county covers.
+- **A mention's `extent` has no effect.** The result has the match and its share, so the caller can sort or leave out weak matches.
+- **An article takes its best match:** contained, then the highest share, then approximate. Cell counts use contained matches only.
+- **The search boundary must be visible** to the project's organization (`layer_visible_to`). Another organization's boundary gives the same error as one that does not exist.
+
+The predicate needs PostGIS. On SQLite the search raises an error, because an empty result would look like an answer.
+
+On the 2026 Maryland files, Baltimore city lies inside the box of Baltimore County. A search for the county by its polygon does not return a story at a point in the city, or a story linked to the city. A story linked to Mount Airy is partial in Carroll County (66.6%) and in Frederick County (33.4%), and contained in Maryland.
 
 ## Loading TIGER/Line
 

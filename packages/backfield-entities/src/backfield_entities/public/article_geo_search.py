@@ -25,6 +25,16 @@ from sqlmodel import Session, col, select
 from backfield_entities.entities.location.types import (
     PLACE_MENTION_EXTENT_WITHIN_PLACE,
 )
+from backfield_entities.geo.boundary_match import (
+    BOUNDARY_MATCH_COLUMNS,
+    BOUNDARY_MATCH_FILTER,
+    SEARCH_BOUNDARY_CTE,
+    BoundaryMatch,
+    best_boundary_match,
+    boundary_match_from_row,
+    boundary_match_join,
+    require_search_boundary,
+)
 from backfield_entities.public.article_hub import (
     PublicArticleLocationOut,
     location_mentions_out_by_ids,
@@ -83,6 +93,35 @@ class PublicArticleGeoSearchParams:
     pub_date_to: date | None = None
     limit: int = 25
     offset: int = 0
+
+
+@dataclass(frozen=True)
+class ArticleBoundaryParams:
+    """A search by one stored boundary, with the same article filters as the other modes."""
+
+    boundary_id: int
+    location_types: tuple[str, ...] = ()
+    natures: tuple[str, ...] = ()
+    meta_type: str | None = None
+    meta_category: str | None = None
+    exclude_meta_type: str | None = None
+    exclude_meta_category: str | None = None
+    meta_clauses: tuple[ArticleMetaClause, ...] = ()
+    pub_date_from: date | None = None
+    pub_date_to: date | None = None
+
+
+@dataclass(frozen=True)
+class ArticleBoundaryMatch:
+    """One article that a boundary search found.
+
+    ``match`` is the best of its mentions, so an article with one contained location is a
+    contained match even when another of its locations is partial.
+    """
+
+    article_id: int
+    match: BoundaryMatch
+    mentions: tuple[tuple[int, BoundaryMatch], ...]
 
 
 class PublicGeoBboxOut(BaseModel):
@@ -233,6 +272,32 @@ def _postgres_location_types_filter(
     return f"AND sl.location_type IN ({placeholders})"
 
 
+def _allowed_article_ids(
+    session: Session,
+    *,
+    project_id: int,
+    article_ids: set[int],
+    params: PublicArticleGeoSearchParams | ArticleBoundaryParams,
+) -> set[int]:
+    """The ids in ``article_ids`` that pass the metadata and date filters."""
+    article_filter_stmt = select(SubstrateArticle.id).where(
+        col(SubstrateArticle.id).in_(article_ids),
+        SubstrateArticle.project_id == project_id,
+        SubstrateArticle.deleted == false(),
+    )
+    article_filter_stmt = _apply_public_article_list_filters(
+        article_filter_stmt,
+        meta_type=params.meta_type,
+        meta_category=params.meta_category,
+        exclude_meta_type=params.exclude_meta_type,
+        exclude_meta_category=params.exclude_meta_category,
+        meta_clauses=params.meta_clauses,
+        pub_date_from=params.pub_date_from,
+        pub_date_to=params.pub_date_to,
+    )
+    return {int(aid) for aid in session.exec(article_filter_stmt).all()}
+
+
 def _postgres_matching_pairs(
     session: Session,
     *,
@@ -361,27 +426,80 @@ def _postgres_matching_pairs(
     if not rows:
         return []
 
-    article_ids = {int(row.article_id) for row in rows}
-    article_filter_stmt = select(SubstrateArticle.id).where(
-        col(SubstrateArticle.id).in_(article_ids),
-        SubstrateArticle.project_id == project_id,
-        SubstrateArticle.deleted == false(),
+    allowed_article_ids = _allowed_article_ids(
+        session,
+        project_id=project_id,
+        article_ids={int(row.article_id) for row in rows},
+        params=params,
     )
-    article_filter_stmt = _apply_public_article_list_filters(
-        article_filter_stmt,
-        meta_type=params.meta_type,
-        meta_category=params.meta_category,
-        exclude_meta_type=params.exclude_meta_type,
-        exclude_meta_category=params.exclude_meta_category,
-        meta_clauses=params.meta_clauses,
-        pub_date_from=params.pub_date_from,
-        pub_date_to=params.pub_date_to,
-    )
-    allowed_article_ids = {int(aid) for aid in session.exec(article_filter_stmt).all()}
     return [
         (int(row.mention_id), int(row.article_id))
         for row in rows
         if int(row.article_id) in allowed_article_ids
+    ]
+
+
+def match_articles_in_boundary(
+    session: Session,
+    *,
+    project_id: int,
+    params: ArticleBoundaryParams,
+) -> list[ArticleBoundaryMatch]:
+    """Find the articles with a location inside, or partly inside, one stored boundary.
+
+    ``backfield_entities.geo.boundary_match`` holds the rules. The result has every match, in
+    article order. The caller keeps contained and partial matches apart, sorts, and pages.
+
+    A mention's ``extent`` has no effect here. It keeps a story about one spot in a large area
+    from matching a small search nearby. Here such a story is a partial match with a share, so
+    the caller can see how weak it is.
+    """
+    require_search_boundary(session, project_id=project_id, boundary_id=params.boundary_id)
+    bind: dict[str, object] = {
+        "project_id": project_id,
+        "search_boundary_id": params.boundary_id,
+    }
+    location_type_filter = _postgres_location_types_filter(params.location_types, bind)
+    nature_filter = postgres_natures_in_filter(params.natures, bind, column_sql="lm.nature")
+    stmt = text(
+        f"""
+        WITH {SEARCH_BOUNDARY_CTE}
+        SELECT lm.id AS mention_id, lm.article_id, {BOUNDARY_MATCH_COLUMNS}
+        FROM substrate_location_mention lm
+        INNER JOIN substrate_article a ON a.id = lm.article_id
+        INNER JOIN substrate_location sl ON sl.id = lm.location_id
+        {boundary_match_join("sl")}
+        WHERE a.project_id = :project_id
+          AND a.deleted = false
+          AND lm.deleted = false
+          AND {BOUNDARY_MATCH_FILTER}
+          {location_type_filter}
+          {nature_filter}
+        ORDER BY lm.article_id, lm.id
+        """
+    )
+    rows = session.exec(stmt.bindparams(**bind)).all()
+    if not rows:
+        return []
+    allowed_article_ids = _allowed_article_ids(
+        session,
+        project_id=project_id,
+        article_ids={int(row.article_id) for row in rows},
+        params=params,
+    )
+    mentions_by_article: dict[int, list[tuple[int, BoundaryMatch]]] = {}
+    for row in rows:
+        article_id = int(row.article_id)
+        if article_id in allowed_article_ids:
+            match = boundary_match_from_row(row.match_class, row.match_share)
+            mentions_by_article.setdefault(article_id, []).append((int(row.mention_id), match))
+    return [
+        ArticleBoundaryMatch(
+            article_id=article_id,
+            match=best_boundary_match(match for _, match in mentions),
+            mentions=tuple(mentions),
+        )
+        for article_id, mentions in mentions_by_article.items()
     ]
 
 

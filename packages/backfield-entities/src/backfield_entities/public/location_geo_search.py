@@ -10,6 +10,15 @@ from sqlalchemy import text
 from sqlmodel import Session, col, select
 
 from backfield_entities.catalog.canonical_meta import AttrClause
+from backfield_entities.geo.boundary_match import (
+    BOUNDARY_MATCH_COLUMNS,
+    BOUNDARY_MATCH_FILTER,
+    SEARCH_BOUNDARY_CTE,
+    BoundaryMatch,
+    boundary_match_from_row,
+    boundary_match_join,
+    require_search_boundary,
+)
 from backfield_entities.public.article_geo_search import (
     MILES_TO_METERS,
     _haversine_miles,
@@ -233,6 +242,49 @@ def _postgres_geo_ids(
     )
     rows = session.exec(stmt.bindparams(**bind)).all()
     return [str(row.id) for row in rows]
+
+
+def match_locations_in_boundary(
+    session: Session,
+    *,
+    stylebook_id: int,
+    project_id: int,
+    boundary_id: int,
+    params: PublicLocationSearchParams,
+) -> list[tuple[str, BoundaryMatch]]:
+    """Find the active canonical locations inside, or partly inside, one stored boundary.
+
+    ``params`` gives the keyword filters. Its paging is not applied: the result has every match,
+    in label order, and the caller keeps contained and partial matches apart.
+    """
+    require_search_boundary(session, project_id=project_id, boundary_id=boundary_id)
+    stmt = text(
+        f"""
+        WITH {SEARCH_BOUNDARY_CTE}
+        SELECT slc.id, {BOUNDARY_MATCH_COLUMNS}
+        FROM stylebook_location_canonical slc
+        {boundary_match_join("slc")}
+        WHERE slc.stylebook_id = :stylebook_id
+          AND slc.status = 'active'
+          AND {BOUNDARY_MATCH_FILTER}
+        """
+    )
+    matches = {
+        str(row.id): boundary_match_from_row(row.match_class, row.match_share)
+        for row in session.exec(
+            stmt.bindparams(search_boundary_id=boundary_id, stylebook_id=stylebook_id)
+        ).all()
+    }
+    if not matches:
+        return []
+    filters = location_filters(stylebook_id=stylebook_id, project_id=project_id, params=params)
+    rows = session.exec(
+        select(StylebookLocationCanonical.id, StylebookLocationCanonical.label).where(
+            *filters, col(StylebookLocationCanonical.id).in_(matches)
+        )
+    ).all()
+    ordered = sorted(rows, key=lambda row: (row.label.lower(), str(row.id)))
+    return [(str(row.id), matches[str(row.id)]) for row in ordered]
 
 
 def search_public_locations_by_geo(
