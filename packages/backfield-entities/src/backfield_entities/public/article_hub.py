@@ -757,7 +757,8 @@ def location_mentions_out_by_ids(
             location_type=loc.location_type,
             formatted_address=loc.formatted_address,
             geometry_type=loc.geometry_type,
-            geometry_json=loc.geometry_json,
+            # A stored outline can be hundreds of kilobytes, and its layer has its own license.
+            geometry_json=None if loc.boundary_id is not None else loc.geometry_json,
             h3_cell=loc.h3_cell,
             h3_resolution=loc.h3_resolution,
             canonical=canon,

@@ -2709,6 +2709,78 @@ def test_a_caller_box_label_on_a_triangle_is_refused(
         app.dependency_overrides.pop(get_auth_dep, None)
 
 
+_LINKED_OUTLINE: dict[str, Any] = {
+    "type": "Polygon",
+    "coordinates": [[[-87.8, 41.7], [-87.6, 41.7], [-87.7, 41.9], [-87.8, 41.7]]],
+}
+_REDRAWN_OUTLINE: dict[str, Any] = {
+    "type": "Polygon",
+    "coordinates": [[[-87.8, 41.7], [-87.5, 41.7], [-87.7, 41.9], [-87.8, 41.7]]],
+}
+
+
+@pytest.mark.parametrize(
+    ("saved", "link"), [(_LINKED_OUTLINE, 9), (_REDRAWN_OUTLINE, None), (None, None)]
+)
+def test_only_a_changed_shape_loses_its_link_to_a_stored_boundary(
+    client: TestClient,
+    stylebook_test_engine: Engine,
+    saved: dict[str, Any] | None,
+    link: int | None,
+) -> None:
+    """Search reads the link and not the shape, so a redrawn shape must not keep the link."""
+    engine = stylebook_test_engine
+    cid, admin_id = _canonical_with_kind_and_admin(
+        engine, slug=f"link-{uuid4().hex[:8]}", geometry=_LINKED_OUTLINE, kind="boundary"
+    )
+    with Session(engine) as s:
+        canon = s.get(StylebookLocationCanonical, cid)
+        assert canon is not None
+        canon.boundary_id = 9
+        proj = s.exec(select(BackfieldProject).where(BackfieldProject.slug == "demo-proj")).one()
+        place = SubstrateLocation(
+            project_id=int(proj.id),
+            name="Linked",
+            normalized_name="linked",
+            location_type="city",
+            geometry_json=_LINKED_OUTLINE,
+            geometry_type="Polygon",
+            geometry_kind="boundary",
+            boundary_id=9,
+        )
+        s.add(canon)
+        s.add(place)
+        s.commit()
+        place_id = int(place.id)  # type: ignore[arg-type]
+
+    def _admin_auth() -> dict[str, Any]:
+        with Session(engine) as s:
+            u = s.get(BackfieldUser, admin_id)
+            assert u is not None
+            return _session_auth_for_user(u, org_id=1, org_role="org_admin")
+
+    r = client.patch(
+        f"/v1/locations/{place_id}/geometry?project_slug=demo-proj",
+        headers=_service_headers(),
+        json={"geometry_json": saved},
+    )
+    assert r.status_code == 200
+    app.dependency_overrides[get_auth_dep] = _admin_auth
+    try:
+        r = client.patch(
+            f"/v1/stylebooks/default/canonical-locations/{cid}/geometry",
+            json={"geometry_json": saved},
+        )
+        assert r.status_code == 200
+    finally:
+        app.dependency_overrides.pop(get_auth_dep, None)
+    with Session(engine) as s:
+        for row in (s.get(StylebookLocationCanonical, cid), s.get(SubstrateLocation, place_id)):
+            assert row is not None
+            assert row.geometry_json == saved
+            assert row.boundary_id == link
+
+
 def test_apply_canonical_geometry_to_linked_saved_places(
     client: TestClient, stylebook_test_engine: Engine
 ) -> None:

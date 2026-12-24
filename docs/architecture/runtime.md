@@ -152,6 +152,10 @@ materialization. The project-scoped `substrate_location_cache` fingerprint looku
 available without a Stylebook id. Type, content, component, and jurisdiction sanity checks can
 reject a cache candidate so external geocoding or configured AI adjudication can run.
 
+The lookup of stored boundaries for areas does not depend on the cache setting. It runs after the
+cache and before external geocoding, and a cached box never replaces its answer (see
+[`boundary-containment.md`](boundary-containment.md#linking-a-place)).
+
 GeocodeAgent does not fall back to the organization's default Stylebook for canonical cache
 operations. Runs without worker project context skip the database cache. When no database bundle
 is attached, a cache-enabled node can still use an injected `cache_resolve` callable or a

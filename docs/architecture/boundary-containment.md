@@ -58,7 +58,7 @@ Shares are areas on the spheroid (`geography`), so they do not depend on a local
 
 One predicate decides how a location relates to the search boundary. It is in `packages/backfield-entities/src/backfield_entities/geo/boundary_match.py`. Article search (`match_articles_in_boundary`), cell counts (`aggregate_article_geo_cells_in_boundary`), and canonical location search (`match_locations_in_boundary`) all use it. The point-and-radius search and the bbox search do not use it.
 
-A location can name the stored boundary that it stands for, in `boundary_id` on `substrate_location` and `stylebook_location_canonical`. Nothing sets this link yet. Deleting a boundary clears the link and keeps the location.
+A location can name the stored boundary that it stands for, in `boundary_id` on `substrate_location` and `stylebook_location_canonical`. The geocode agent sets this link (see [Linking a place](#linking-a-place)). Deleting a boundary clears the link and keeps the location.
 
 | Location | Contained | Partial |
 |---|---|---|
@@ -78,6 +78,37 @@ A location can name the stored boundary that it stands for, in `boundary_id` on 
 The predicate needs PostGIS. On SQLite the search raises an error, because an empty result would look like an answer.
 
 On the 2026 Maryland files, Baltimore city lies inside the box of Baltimore County. A search for the county by its polygon does not return a story at a point in the city, or a story linked to the city. A story linked to Mount Airy is partial in Carroll County (66.6%) and in Frederick County (33.4%), and contained in Maryland.
+
+## Linking a place
+
+The geocode agent decides the shape of an area before it asks any geocoder. An area is a country, state, county, city, neighborhood, region, natural place, road span, or political district. A street is a line, so it does not follow these rules.
+
+- **A boundary exists:** the place is linked to it. The agent's output has the link and not the outline, because the outline of a state is hundreds of kilobytes. The worker copies the outline to the location when it saves the place. If the boundary was removed in the meantime, the place is saved with no link and no shape.
+- **No boundary exists:** the agent abstains. The place keeps its name, type, and Stylebook identity, and has no geometry. It is not sent to review. If the place was saved earlier with a box, the box is removed, unless an editor chose it. A place that is already linked keeps its link. A bounding box from a geocoder or a language model is not stored, because it also covers the neighbors of the place.
+- **The lookup fails:** the place goes to review with the error. A failure is never recorded as "no boundary".
+
+`geocode_disposition` on the place entry, and in `source_details_json` of the location, records the decision: `linked_boundary`, `abstained_no_boundary`, `abstained_ambiguous_boundary`, or `abstained_no_boundary_lookup` (the run had no database). The check that a run got enough geometry, and the check that a new run does not erase an article's geography, do not count an abstention as a geocoder failure.
+
+Two shapes are kept without a link. A shape that an editor drew in the Stylebook stays as it is. A natural place that is small enough for a point keeps its point.
+
+The lookup (`packages/backfield-entities/src/backfield_entities/geo/boundary_lookup.py`) compares names and never shapes:
+
+- The location type selects the unit. A `city` is a `city` or a `cdp` boundary, and a `county` is a `county` boundary.
+- A county or a city needs its state, and is looked up inside the newest stored state with that name. A neighborhood also needs its city.
+- Names are compared without case, accents, and punctuation, and `St.` equals `Saint`.
+- A county matches its full name first, and then the name with a word such as "County". So a county called "Baltimore" is Baltimore County, and never Baltimore city.
+- A city matches with or without its description ("Mount Airy", "Mount Airy town"). When several places share a name, the extracted county chooses, and then an incorporated place comes before a Census designated place. The county only breaks a tie, because an extracted county is often wrong.
+- When more than one boundary is left, there is no link.
+
+**Every write of a location's shape sets or clears the link.** `assign_geojson_geometry` clears it. `assign_geojson_geometry_exact_kind` requires the caller to state it.
+
+A location holds a copy of the outline. When a layer is loaded again with a changed shape, the copy does not change until the place is geocoded again. A search by stored boundary is not affected, because it reads the link. The point-and-radius search and the bbox search read the copy.
+
+When a boundary is deleted, a Stylebook record that was linked to it keeps the copy of the outline. The agent then reads the copy as a shape that an editor drew, and does not link the record again.
+
+A shared name can give the wrong unit. In Maryland, Bel Air, Chevy Chase, and Queen Anne are each a town and a Census designated place, and a mention with no county gets the town.
+
+The public article and location routes return no `geometry_json` for a linked place. They return its `geometry_type`. The cleanup routes return the outline, because an edit needs the values before and after.
 
 ## Loading TIGER/Line
 

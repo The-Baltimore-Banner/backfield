@@ -27,6 +27,7 @@ import os
 from dataclasses import dataclass
 
 from backfield_db import SubstrateLocation, SubstrateLocationMention
+from backfield_entities.geo.area_disposition import shapeless_by_decision
 from sqlalchemy import func
 from sqlmodel import Session, select
 
@@ -121,6 +122,32 @@ def count_article_geometry(session: Session, *, article_id: int) -> int:
     )
 
 
+def count_article_shapeless_by_decision(session: Session, *, article_id: int) -> int:
+    """Live mentions of areas that have no geometry because no stored boundary exists.
+
+    The geocode agent stores no box for an area. When an older article is processed again, its
+    boxes go away on purpose, and that is not a failed geocoder.
+    """
+    if article_id <= 0:
+        return 0
+    return int(
+        session.scalar(
+            select(func.count())
+            .select_from(SubstrateLocationMention)
+            .join(
+                SubstrateLocation,
+                SubstrateLocation.id == SubstrateLocationMention.location_id,
+            )
+            .where(
+                SubstrateLocationMention.article_id == int(article_id),
+                SubstrateLocationMention.deleted == False,  # noqa: E712
+                shapeless_by_decision(),
+            )
+        )
+        or 0
+    )
+
+
 def assert_geography_retained(
     session: Session, *, article_id: int, before: int
 ) -> GeographyRetention:
@@ -138,6 +165,9 @@ def assert_geography_retained(
         # case and must not be blocked.
         return retention
     if after >= before * ratio:
+        return retention
+    decided = count_article_shapeless_by_decision(session, article_id=article_id)
+    if after + decided >= before * ratio:
         return retention
     if count_article_mentions(session, article_id=article_id) == 0:
         # The replacement carried no places at all, so this is a deliberate
@@ -179,6 +209,7 @@ __all__ = [
     "assert_geography_retained",
     "count_article_geometry",
     "count_article_mentions",
+    "count_article_shapeless_by_decision",
     "loss_is_forced",
     "retain_ratio",
 ]

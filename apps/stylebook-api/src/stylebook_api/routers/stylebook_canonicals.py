@@ -605,7 +605,11 @@ def patch_canonical_location_geometry(
         unchanged = same_geometry_shape(body.geometry_json, canon.geometry_json)
         if unchanged:
             assign_geojson_geometry_exact_kind(
-                session, canon, body.geometry_json, kind=canon.geometry_kind
+                session,
+                canon,
+                body.geometry_json,
+                kind=canon.geometry_kind,
+                boundary_id=canon.boundary_id,
             )
         else:
             assign_geojson_geometry(

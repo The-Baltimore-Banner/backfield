@@ -81,7 +81,12 @@ def _canonical_to_stylebook_match_dict(canon: StylebookLocationCanonical) -> dic
         "bbox": None,
         "canonical_location_type": canon.location_type,
         "formatted_address": canon.formatted_address,
-        "confidence": {"source": "canonical_db", "canonical_id": cid},
+        "confidence": {
+            "source": "canonical_db",
+            "canonical_id": cid,
+            "geometry_kind": canon.geometry_kind,
+            "boundary_id": canon.boundary_id,
+        },
     }
 
 

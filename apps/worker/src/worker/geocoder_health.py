@@ -256,6 +256,7 @@ def collect_run_geometry_coverage(session: Any, run_id: str) -> dict[str, int]:
     do carry ``geocode``; the 3 that do not are identity-resolved countries.)
     """
     from backfield_db import AgateProcessedItem, SubstrateLocation, SubstrateLocationMention
+    from backfield_entities.geo.area_disposition import shapeless_by_decision
     from sqlalchemy import func
     from sqlmodel import select
 
@@ -299,10 +300,27 @@ def collect_run_geometry_coverage(session: Any, run_id: str) -> dict[str, int]:
         )
         or 0
     )
+    by_decision = int(
+        session.scalar(
+            select(func.count())
+            .select_from(SubstrateLocationMention)
+            .join(
+                SubstrateLocation,
+                SubstrateLocation.id == SubstrateLocationMention.location_id,
+            )
+            .where(
+                SubstrateLocationMention.article_id.in_(article_ids),
+                SubstrateLocationMention.deleted == False,  # noqa: E712
+                shapeless_by_decision(),
+            )
+        )
+        or 0
+    )
     return {
         "articles": len(article_ids),
         "mentions": mentions,
         "with_geometry": with_geometry,
+        "shapeless_by_decision": by_decision,
     }
 
 
@@ -316,10 +334,15 @@ def coverage_failure_reason(
     ``health`` gates the check: when a run called no geocoder at all there is
     nothing to say about geocoder coverage, and judging it on how much geometry
     its articles happen to carry would fail graphs that never geocode.
+
+    An area with no stored boundary has no geometry on purpose. It says nothing about the
+    geocoder, so it is not counted.
     """
     if health is not None and not health:
         return None
-    mentions = int(coverage.get("mentions") or 0)
+    mentions = int(coverage.get("mentions") or 0) - int(
+        coverage.get("shapeless_by_decision") or 0
+    )
     if mentions < DEFAULT_MIN_COVERAGE_MENTIONS:
         return None
     with_geometry = int(coverage.get("with_geometry") or 0)

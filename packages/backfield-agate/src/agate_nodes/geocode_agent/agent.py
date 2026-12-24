@@ -12,8 +12,9 @@ from .nodes import (
     resolve_cache_or_miss,
     route_strategy_node,
 )
+from .nodes.area_boundary import link_area_boundary_node
 from .nodes.cache_adjudication import adjudicate_stylebook_cache_node
-from .types import AgentState, CacheResolveFn, normalized_geocode_hints
+from .types import AgentState, BoundaryLookupFn, CacheResolveFn, normalized_geocode_hints
 
 
 def create_geocoding_agent():
@@ -41,17 +42,19 @@ def create_geocoding_agent():
 
 
 def create_advanced_geocoding_agent():
-    """Advanced graph: cache → Stylebook adjudication → route_strategy → external geocode → …"""
+    """Advanced graph: cache → adjudication → stored boundary → route → external geocode → …"""
     workflow = StateGraph(AgentState)
     workflow.add_node("resolve_cache_or_miss", resolve_cache_or_miss)
     workflow.add_node("adjudicate_stylebook_cache", adjudicate_stylebook_cache_node)
+    workflow.add_node("link_area_boundary", link_area_boundary_node)
     workflow.add_node("route_strategy", route_strategy_node)
     workflow.add_node("orchestrate_external_geocode", orchestrate_external_geocode)
     workflow.add_node("consolidate", consolidate_node)
     workflow.add_node("output", output_node)
     workflow.set_entry_point("resolve_cache_or_miss")
     workflow.add_edge("resolve_cache_or_miss", "adjudicate_stylebook_cache")
-    workflow.add_edge("adjudicate_stylebook_cache", "route_strategy")
+    workflow.add_edge("adjudicate_stylebook_cache", "link_area_boundary")
+    workflow.add_edge("link_area_boundary", "route_strategy")
     workflow.add_edge("route_strategy", "orchestrate_external_geocode")
     workflow.add_edge("orchestrate_external_geocode", "consolidate")
     workflow.add_edge("consolidate", "output")
@@ -78,6 +81,7 @@ async def run_geocoding_agent(
     service_api_token: str | None = None,
     cache_resolve: CacheResolveFn | None = None,
     geocode_cache_bundle: dict[str, Any] | None = None,
+    boundary_lookup: BoundaryLookupFn | None = None,
     use_cache_llm_ambiguous_sanity: bool = True,
     use_cache_llm_miss_recall: bool = False,
     evaluation_llm_model: str | None = None,
@@ -135,6 +139,7 @@ async def run_geocoding_agent(
         "service_api_token": service_api_token,
         "cache_resolve": cache_resolve,
         "geocode_cache_bundle": geocode_cache_bundle,
+        "boundary_lookup": boundary_lookup,
         "use_cache_llm_ambiguous_sanity": use_cache_llm_ambiguous_sanity,
         "use_cache_llm_miss_recall": use_cache_llm_miss_recall,
         "final_output": None,
@@ -171,6 +176,7 @@ async def run_advanced_geocoding_agent(
     service_api_token: str | None = None,
     cache_resolve: CacheResolveFn | None = None,
     geocode_cache_bundle: dict[str, Any] | None = None,
+    boundary_lookup: BoundaryLookupFn | None = None,
     use_cache_llm_ambiguous_sanity: bool = True,
     use_cache_llm_miss_recall: bool = False,
     evaluation_llm_model: str | None = None,
@@ -205,6 +211,7 @@ async def run_advanced_geocoding_agent(
         "service_api_token": service_api_token,
         "cache_resolve": cache_resolve,
         "geocode_cache_bundle": geocode_cache_bundle,
+        "boundary_lookup": boundary_lookup,
         "use_cache_llm_ambiguous_sanity": use_cache_llm_ambiguous_sanity,
         "use_cache_llm_miss_recall": use_cache_llm_miss_recall,
         "final_output": None,

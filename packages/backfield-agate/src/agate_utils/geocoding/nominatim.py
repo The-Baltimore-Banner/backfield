@@ -346,8 +346,10 @@ class NominatimGeocoder:
             language: Preferred language for results
 
         Returns:
-            List of raw result dictionaries (possibly empty)
+            List of raw result dictionaries (possibly empty). An empty list can also mean that
+            the service did not answer; ``last_search_failed`` tells the two apart.
         """
+        self.last_search_failed = True
         self._enforce_rate_limit()
         params = {
             "q": query,
@@ -367,6 +369,7 @@ class NominatimGeocoder:
         cached = get_cached_search(cache_key)
         if cached is not None:
             logger.debug("Nominatim search answered from the shared cache")
+            self.last_search_failed = False
             return cached
         if provider_cooldown_active("nominatim"):
             logger.debug("Nominatim cooling down; skipping search")
@@ -387,6 +390,7 @@ class NominatimGeocoder:
                         # terminal outcome or the invariant breaks.
                         record_geocoder_match("nominatim", bool(cached))
                         logger.debug("Nominatim search answered from the shared cache")
+                        self.last_search_failed = False
                         return cached
                     response = requests.get(
                         "https://nominatim.openstreetmap.org/search",
@@ -409,6 +413,7 @@ class NominatimGeocoder:
                     return []
                 record_geocoder_match("nominatim", bool(results))
                 store_cached_search(cache_key, results)
+                self.last_search_failed = False
                 return results
             except GateWaitTimeout:
                 record_geocoder_failed_call("nominatim")

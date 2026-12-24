@@ -295,6 +295,8 @@ def _create_location(
         geometry_json=dict(gj) if isinstance(gj, dict) else gj,
         geometry_type=geometry_type,
         geometry=canon_geometry,
+        geometry_kind=None if bind_body_geometry else loc.geometry_kind,
+        boundary_id=None if bind_body_geometry else loc.boundary_id,
         country_code=jur["country_code"],
         subdivision_code=jur["subdivision_code"],
         city_name=jur["city_name"],

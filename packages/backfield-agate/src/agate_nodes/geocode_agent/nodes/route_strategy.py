@@ -85,7 +85,8 @@ async def route_strategy_node(state: AgentState) -> AgentState:
         state.get("country_terminal_identity") is not None
         and (state.get("geocoding_result") is not None or bool(state.get("skip_external_geocode")))
     )
-    if state.get("geocoding_result") is not None or country_dispatch_complete:
+    area_decided = state.get("area_boundary") is not None
+    if state.get("geocoding_result") is not None or country_dispatch_complete or area_decided:
         state["router_audit"] = None
         state.pop("allow_web_search", None)
         return state

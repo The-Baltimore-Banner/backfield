@@ -29,6 +29,7 @@ from ..models import (
 )
 from ..models.point.address import is_mail_only_address
 from ..types import AgentState, normalized_geocode_hints
+from .area_boundary import abstain_without_shape, link_area_boundary_node
 
 logger = logging.getLogger(__name__)
 
@@ -717,6 +718,8 @@ async def orchestrate_external_geocode(state: AgentState) -> AgentState:
                 allow_web = True if raw_allow is None else bool(raw_allow)
                 geocode_kwargs["brave_search_api_key"] = brave_search_api_key
                 geocode_kwargs["allow_web_search"] = allow_web
+            if isinstance(model, NaturalPlace):
+                geocode_kwargs["allow_box"] = False
             if isinstance(model, StreetRoad):
                 geocode_kwargs["original_text"] = state.get("original_text", "")
 
@@ -724,6 +727,9 @@ async def orchestrate_external_geocode(state: AgentState) -> AgentState:
 
         state["geocoding_result"] = result
         state["geocoding_model"] = model
+        if isinstance(model, NaturalPlace) and result is None and not model.search_failed:
+            abstain_without_shape(state)
+            return state
 
         if isinstance(model, Place):
             search_audit: dict[str, Any] = {}
@@ -782,14 +788,14 @@ async def orchestrate_external_geocode(state: AgentState) -> AgentState:
 
 async def orchestrate_geocode(state: AgentState) -> AgentState:
     """
-    Baseline graph entry: cache resolution then external geocoding when needed.
+    Baseline graph entry: cache, then a stored boundary for an area, then external geocoding.
     """
     from .cache_adjudication import adjudicate_stylebook_cache_node
 
     await resolve_cache_or_miss(state)
-    if state.get("geocoding_result") is not None:
-        return state
-    await adjudicate_stylebook_cache_node(state)
+    if state.get("geocoding_result") is None:
+        await adjudicate_stylebook_cache_node(state)
+    await link_area_boundary_node(state)
     if state.get("geocoding_result") is not None:
         return state
     return await orchestrate_external_geocode(state)

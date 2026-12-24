@@ -1,0 +1,35 @@
+"""What the geocode agent decided about the shape of an area.
+
+The agent writes one of these values on a place entry as ``geocode_disposition``, and the worker
+keeps it in ``substrate_location.source_details_json``. Without it, a place that has no shape on
+purpose looks the same as a place whose geocoder failed.
+"""
+
+from __future__ import annotations
+
+from backfield_db import SubstrateLocation
+from sqlalchemy import ColumnElement, and_
+from sqlmodel import col
+
+DISPOSITION_KEY = "geocode_disposition"
+
+LINKED_BOUNDARY = "linked_boundary"
+ABSTAINED_NO_BOUNDARY = "abstained_no_boundary"
+ABSTAINED_AMBIGUOUS_BOUNDARY = "abstained_ambiguous_boundary"
+#: No database was attached to the run, so nobody looked. This is not a decision.
+ABSTAINED_NO_LOOKUP = "abstained_no_boundary_lookup"
+#: A country is known by its ISO code. No boundary layer has countries yet.
+COUNTRY_IDENTITY = "accepted_authoritative_identity"
+
+SHAPELESS_BY_DECISION: frozenset[str] = frozenset(
+    {ABSTAINED_NO_BOUNDARY, ABSTAINED_AMBIGUOUS_BOUNDARY, COUNTRY_IDENTITY}
+)
+
+
+def shapeless_by_decision() -> ColumnElement[bool]:
+    """A filter on ``substrate_location``: no geometry, and the agent chose that."""
+    disposition = col(SubstrateLocation.source_details_json)[DISPOSITION_KEY].as_string()
+    return and_(
+        col(SubstrateLocation.geometry).is_(None),
+        disposition.in_(sorted(SHAPELESS_BY_DECISION)),
+    )

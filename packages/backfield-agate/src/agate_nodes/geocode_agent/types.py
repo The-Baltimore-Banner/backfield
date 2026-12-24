@@ -7,6 +7,17 @@ from agate_utils.geocoding.geocoding_types import GeocodingResult
 
 # Sync (run in ``asyncio.to_thread``): returns match dict for stylebook/cache converters, or None.
 CacheResolveFn = Callable[[str, str, dict[str, Any]], dict[str, Any] | None]
+# Sync, with the same arguments. Returns ``{"status": "linked" | "not_found" | "ambiguous",
+# "link": {"boundary_id", "reference", "name", "label"} | None}``.
+BoundaryLookupFn = Callable[[str, str, dict[str, Any]], dict[str, Any]]
+
+
+class AreaBoundaryOutcome(TypedDict):
+    """What the agent decided about the shape of an area, when it stores no shape itself."""
+
+    disposition: str
+    link: dict[str, Any] | None
+    canonical_id: str | None
 
 
 def normalized_geocode_hints(extra_fields: dict | None) -> str | None:
@@ -52,6 +63,9 @@ class AgentState(TypedDict, total=False):
     use_cache_llm_ambiguous_sanity: bool
     use_cache_llm_miss_recall: bool
     cache_adjudication_audit: dict[str, Any] | None
+    boundary_lookup: BoundaryLookupFn | None
+    area_boundary: AreaBoundaryOutcome | None
+    skip_external_geocode: bool
     final_output: dict | None
     # Optional per-run OpenAI model overrides (GeocodeAgent LangGraph).
     evaluation_llm_model: str | None

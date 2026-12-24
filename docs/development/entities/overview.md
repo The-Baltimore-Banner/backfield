@@ -72,7 +72,9 @@ result retains its reason and audit context but not provider identity, geometry,
 H3, or cache eligibility. It can still link to an existing canonical, or recommend
 a geography-free canonical for editorial acceptance; automatic ingest does not
 create that canonical.
-Recognized countries use ISO identity without requiring geometry; unknown country
+Recognized countries use ISO identity without requiring geometry. An area is linked to a stored
+boundary or saved with no geometry, and never gets a bounding box (see
+[`boundary-containment.md`](../../architecture/boundary-containment.md#linking-a-place)); unknown country
 labels never inherit a domestic default. Address displays must preserve the
 structured house number and street, and article-level reconciliation keeps
 co-located addresses and named places as distinct extraction identities.

@@ -163,6 +163,7 @@ jobs:
             tests/entities/test_boundary_store_postgres.py \
             tests/entities/test_boundary_load_postgres.py \
             tests/entities/test_boundary_match_postgres.py \
+            tests/worker/test_boundary_link_postgres.py \
             tests/entities/test_reembed_postgres.py \
             -q
       - name: Seed smoke user (fresh DB)

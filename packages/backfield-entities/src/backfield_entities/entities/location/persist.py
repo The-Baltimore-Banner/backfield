@@ -364,6 +364,8 @@ def materialize_new_canonical_and_link(
             geometry_json=dict(gj) if isinstance(gj, dict) else gj,
             geometry_type=location.geometry_type,
             geometry=location.geometry,
+            geometry_kind=location.geometry_kind,
+            boundary_id=location.boundary_id,
             country_code=jur["country_code"],
             subdivision_code=jur["subdivision_code"],
             city_name=jur["city_name"],

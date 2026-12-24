@@ -126,7 +126,8 @@ def _location_to_public_out(
         location_type=canon.location_type,
         formatted_address=canon.formatted_address,
         geometry_type=canon.geometry_type,
-        geometry_json=canon.geometry_json,
+        # A stored outline can be hundreds of kilobytes, and its layer has its own license.
+        geometry_json=None if canon.boundary_id is not None else canon.geometry_json,
         h3_cell=canon.h3_cell,
         h3_resolution=canon.h3_resolution,
         counts=PublicEntityCountsOut(mentions=mention_count, stories=story_count),
