@@ -135,6 +135,15 @@ The review comes from the stored rows, so a second run prints the same review:
 
 On the 2026 Maryland files the load gives 1 state, 24 counties, and 536 places, and 1,103 overlap rows. 529 places are inside one county and 7 are split, with the shares in the measurement below. Mount Airy town is 66.6% in Carroll County and 33.4% in Frederick County, and its parent is Maryland. Baltimore city (place `2404000`) and Baltimore city (county `24510`) are equivalent. Every county's parent is Maryland. No pair has a share in a suspect band. The largest area difference from the Census area is 0.0009% (Martin's Additions village). Maryland differs by 0.000007% and Baltimore city by 0.000015%. A wrong shape fails the check: Baltimore County's outline under Baltimore city's GEOID differs by 640%.
 
+## Checking linked places
+
+The Stylebook cleanup check for far-away linked places (`packages/backfield-entities/src/backfield_entities/quality/finders/location_geography_issues.py`) flags a place that is linked to a Stylebook location but lies far from it. What it measures depends on the shape of the Stylebook location:
+
+- **A real outline:** a place is flagged when it is more than 150 km from the outline. The distance is 0 inside. Santa Fe is in the rectangle around Texas and about 260 km from its outline, so it is flagged. Shreveport is just over the state line, so it is not.
+- **A rectangle, a point, or a line:** a place is flagged when it is outside the shape and more than 150 km from its center. On SQLite, the limit also grows with the size of the shape.
+
+A Polygon with one ring that is an axis-aligned rectangle is a rectangle. Every other Polygon and every MultiPolygon is an outline (`geo/outline.py`). `geometry_kind` does not decide, because it is empty on older rows. Against an outline, a linked area is measured from the center of its box.
+
 ## Why not a buffer
 
 The first plan widened the search polygon by a fixed distance, then tested `ST_CoveredBy`. The buffer was meant to absorb the drawing differences between two maps of the same line. It was set to 30 m from one pair of maps. A second pair did not confirm it:
