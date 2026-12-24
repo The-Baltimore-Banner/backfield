@@ -17,6 +17,12 @@ from backfield_entities.canonical.jurisdiction import (
     point_in_geojson_bbox,
 )
 from backfield_entities.canonical.link import CANONICAL_LINK_LINKED
+from backfield_entities.geo.geometry_kind import same_geometry_shape
+from backfield_entities.geo.outline import (
+    is_real_outline,
+    outline_distance_km,
+    real_outline_sql,
+)
 from backfield_entities.quality.dismissals import load_dismissed_keys
 from backfield_entities.quality.types import CleanupLocationGeographyIssueRow
 
@@ -35,6 +41,7 @@ class _CanonicalGeoCache:
     geometry_json: dict
     centroid: tuple[float, float]
     threshold_km: float
+    is_outline: bool
 
 
 def _missing_geometry_json_filter():
@@ -85,20 +92,34 @@ def substrate_is_distant_from_canonical(
     min_distance_km: float = DEFAULT_MIN_DISTANCE_KM,
 ) -> bool:
     """True when substrate geometry is clearly outside the canonical's geography."""
+    cache = _canonical_geo_cache(canonical_geometry_json)
+    return cache is not None and _is_distant(
+        substrate_geometry_json, cache, min_distance_km=min_distance_km
+    )
+
+
+def _is_distant(
+    substrate_geometry_json: dict,
+    canonical: _CanonicalGeoCache,
+    *,
+    min_distance_km: float = DEFAULT_MIN_DISTANCE_KM,
+) -> bool:
     sub_ll = _substrate_lon_lat(substrate_geometry_json)
     if sub_ll is None:
         return False
     lon, lat = sub_ll
-    if point_in_geojson_bbox(lon, lat, canonical_geometry_json):
+    if canonical.is_outline:
+        # The distance is from the edge and not from the center, so the size of the place does
+        # not matter and the diagonal factor is not used.
+        if outline_distance_km(lon, lat, canonical.geometry_json) <= min_distance_km:
+            return False
+        # The center of a shape that crosses the antimeridian (Alaska) is on the wrong side of
+        # the world. The same outline on both rows is never far from itself.
+        return not same_geometry_shape(substrate_geometry_json, canonical.geometry_json)
+    if point_in_geojson_bbox(lon, lat, canonical.geometry_json):
         return False
-    canon_centroid = geojson_bbox_centroid(canonical_geometry_json) or geojson_point_lon_lat(
-        canonical_geometry_json
-    )
-    if canon_centroid is None:
-        return False
-    threshold = max(min_distance_km, _distance_threshold_km(canonical_geometry_json))
-    dist_km = haversine_km(lon, lat, canon_centroid[0], canon_centroid[1])
-    return dist_km > threshold
+    dist_km = haversine_km(lon, lat, canonical.centroid[0], canonical.centroid[1])
+    return dist_km > max(min_distance_km, canonical.threshold_km)
 
 
 def _organization_project_ids(session: Session, *, organization_id: int) -> list[int]:
@@ -174,6 +195,7 @@ def _canonical_geo_cache(geometry_json: dict) -> _CanonicalGeoCache | None:
         geometry_json=geometry_json,
         centroid=centroid,
         threshold_km=_distance_threshold_km(geometry_json),
+        is_outline=is_real_outline(geometry_json),
     )
 
 
@@ -224,15 +246,7 @@ def _distant_linked_counts_sqlite(
             continue
         if not isinstance(sub_gj, dict) or not _has_geometry_json(sub_gj):
             continue
-        cache = geo_by_id[canonical_id]
-        sub_ll = _substrate_lon_lat(sub_gj)
-        if sub_ll is None:
-            continue
-        lon, lat = sub_ll
-        if point_in_geojson_bbox(lon, lat, cache.geometry_json):
-            continue
-        dist_km = haversine_km(lon, lat, cache.centroid[0], cache.centroid[1])
-        if dist_km > cache.threshold_km:
+        if _is_distant(sub_gj, geo_by_id[canonical_id]):
             distant_counts[canonical_id] = distant_counts.get(canonical_id, 0) + 1
     return distant_counts
 
@@ -298,6 +312,71 @@ _DISTANT_UNION = """
         """
 
 
+def _distant_cte(project_filter: str, exclude_filter: str) -> str:
+    """The ``distant`` CTE: one row for each canonical with far-away linked places.
+
+    The inner query works out the outline test and the geography value once for each canonical,
+    and ``OFFSET 0`` keeps the planner from moving them into the check of each linked row. That
+    cast of a state's outline for every row takes many times longer than the whole query. The
+    lateral join reads each outline once, so wide rows are never hashed or written to disk.
+
+    For a real outline the distance is from the outline (0 inside), and the center of a linked
+    area is the center of its box, as in :func:`_is_distant`. A linked shape that the outline
+    covers is never far: the box center of a shape that crosses the antimeridian (Alaska) is on
+    the wrong side of the world.
+    """
+    linked = f"""s.stylebook_location_canonical_id = c.id
+                  AND {project_filter}
+                  AND s.canonical_link_status = :linked_status
+                  AND s.geometry IS NOT NULL"""
+    return f"""
+        distant AS (
+            SELECT
+                c.id::text AS id,
+                c.slug AS slug,
+                c.label AS label,
+                c.location_type AS location_type,
+                c.status AS status,
+                'distant_linked_places'::text AS issue,
+                linked.distant_count::int AS distant_linked_count
+            FROM (
+                SELECT
+                    c.id, c.slug, c.label, c.location_type, c.status, c.geometry,
+                    CASE WHEN {real_outline_sql("c.geometry")}
+                        THEN c.geometry::geography
+                    END AS outline
+                FROM stylebook_location_canonical AS c
+                WHERE c.stylebook_id = :stylebook_id
+                  AND c.geometry IS NOT NULL
+                  {exclude_filter}
+                  AND EXISTS (SELECT 1 FROM substrate_location AS s WHERE {linked})
+                OFFSET 0
+            ) AS c
+            CROSS JOIN LATERAL (
+                SELECT COUNT(*) AS distant_count
+                FROM substrate_location AS s
+                WHERE {linked}
+                  AND CASE
+                        WHEN c.outline IS NULL THEN
+                            NOT ST_Covers(c.geometry, s.geometry)
+                            AND ST_DistanceSphere(
+                                  ST_Centroid(s.geometry),
+                                  ST_Centroid(c.geometry)
+                                ) > :min_distance_m
+                        WHEN ST_DWithin(
+                               c.outline,
+                               ST_Centroid(ST_Envelope(s.geometry))::geography,
+                               :min_distance_m,
+                               false
+                             ) THEN FALSE
+                        ELSE NOT ST_Covers(c.geometry, s.geometry)
+                      END
+            ) AS linked
+            WHERE linked.distant_count > 0
+        )
+    """
+
+
 def _count_distant_linked_postgres(
     session: Session,
     *,
@@ -312,23 +391,7 @@ def _count_distant_linked_postgres(
     if exclude_ids:
         exclude_filter = "AND c.id::text <> ALL(:exclude_ids)"
     stmt = text(
-        f"""
-        SELECT COUNT(DISTINCT c.id)
-        FROM stylebook_location_canonical AS c
-        INNER JOIN substrate_location AS s
-            ON s.stylebook_location_canonical_id = c.id
-        WHERE c.stylebook_id = :stylebook_id
-          AND {project_filter}
-          AND s.canonical_link_status = :linked_status
-          AND c.geometry IS NOT NULL
-          AND s.geometry IS NOT NULL
-          AND NOT ST_Covers(c.geometry, s.geometry)
-          AND ST_DistanceSphere(
-                ST_Centroid(s.geometry),
-                ST_Centroid(c.geometry)
-              ) > :min_distance_m
-          {exclude_filter}
-        """
+        f"WITH {_distant_cte(project_filter, exclude_filter)} SELECT COUNT(*) FROM distant"
     )
     params: dict[str, object] = {
         "stylebook_id": stylebook_id,
@@ -372,35 +435,12 @@ def _list_location_geography_issues_postgres(
     distant_exclude_filter = ""
     if exclude_ids:
         distant_exclude_filter = "AND c.id::text <> ALL(:exclude_ids)"
-    distant_cte = f"""
-        distant AS (
-            SELECT
-                c.id::text AS id,
-                c.slug AS slug,
-                c.label AS label,
-                c.location_type AS location_type,
-                c.status AS status,
-                'distant_linked_places'::text AS issue,
-                COUNT(s.id)::int AS distant_linked_count
-            FROM stylebook_location_canonical AS c
-            INNER JOIN substrate_location AS s
-                ON s.stylebook_location_canonical_id = c.id
-            WHERE c.stylebook_id = :stylebook_id
-              AND {project_filter}
-              AND s.canonical_link_status = :linked_status
-              AND c.geometry IS NOT NULL
-              AND s.geometry IS NOT NULL
-              AND NOT ST_Covers(c.geometry, s.geometry)
-              AND ST_DistanceSphere(
-                    ST_Centroid(s.geometry),
-                    ST_Centroid(c.geometry)
-                  ) > :min_distance_m
-              {distant_exclude_filter}
-            GROUP BY c.id, c.slug, c.label, c.location_type, c.status
-        )
-    """
     distant_union = _DISTANT_UNION if project_ids else ""
-    distant_cte_sql = distant_cte if project_ids else _EMPTY_DISTANT_CTE
+    distant_cte_sql = (
+        _distant_cte(project_filter, distant_exclude_filter)
+        if project_ids
+        else _EMPTY_DISTANT_CTE
+    )
 
     stmt = text(
         f"""
