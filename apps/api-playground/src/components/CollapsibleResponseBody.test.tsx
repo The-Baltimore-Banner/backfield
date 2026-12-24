@@ -43,6 +43,14 @@ describe("CollapsibleResponseBody", () => {
     expect(screen.getByText(/-87.65/)).toBeInTheDocument()
   })
 
+  it("collapses the line of a street", () => {
+    const geometry_json = { type: "LineString", coordinates: [[-76.61, 39.28], [-76.61, 39.29]] }
+    render(<CollapsibleResponseBody body={JSON.stringify({ geometry_json }, null, 2)} />)
+    expect(screen.getByLabelText("Show LineString geometry for geometry_json")).toHaveTextContent(
+      "LineString, 2 positions",
+    )
+  })
+
   it("keeps non-JSON and JSON without polygon geometry as plain preformatted text", () => {
     const { rerender } = render(<CollapsibleResponseBody body="Plain response" />)
     expect(screen.getByText("Plain response").tagName).toBe("PRE")

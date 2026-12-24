@@ -93,8 +93,13 @@ def lock_location_rows(
     project_id: int,
     fingerprints: Iterable[str],
     external_identities: Iterable[tuple[str, str]],
+    street_names: Iterable[str] = (),
 ) -> None:
-    """Lock locations matching by identity fingerprint or by (external source, external id)."""
+    """Lock locations matching by identity fingerprint or by (external source, external id).
+
+    ``street_names`` also locks every street with one of these normalized names, because a street
+    that is geocoded again replaces the box on its older rows.
+    """
     wanted_fingerprints = sorted(set(fingerprints))
     matches: list[ColumnElement[bool]] = []
     if wanted_fingerprints:
@@ -106,6 +111,14 @@ def lock_location_rows(
         )
         for source, external_id in sorted(set(external_identities))
     )
+    wanted_streets = sorted(set(street_names))
+    if wanted_streets:
+        matches.append(
+            and_(
+                col(SubstrateLocation.location_type) == "street_road",
+                col(SubstrateLocation.normalized_name).in_(wanted_streets),
+            )
+        )
     if not matches:
         return
     _lock_rows(

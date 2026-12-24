@@ -1,46 +1,123 @@
+"""Find the line of a street or road in OpenStreetMap.
+
+Nominatim is the only geocoder used here that returns a street's real shape. Pelias has a point
+and a box. A box around a street also covers every block beside it, so no box is ever returned.
+
+OpenStreetMap cuts one street into many ways (a new speed limit or a bridge starts a new one), so
+the street is all of the ways with its name, put back together.
+"""
+
 import asyncio
-import json
 import logging
+import math
 import re
-from pathlib import Path
 from typing import Any
 
 from agate_utils.geocoding.geocoding_types import (
     GeocodingResult,
     GeocodingResultData,
-    GeometryPolygon,
-    bbox_west_south_east_north_to_polygon_coordinates,
+    GeometryLine,
 )
-from agate_utils.geocoding.nominatim import geocode_address_raw
-from agate_utils.geocoding.pelias import geocode_search_candidates as pelias_search_candidates
-from agate_utils.geocoding.provider_health import record_geocoder_skipped_no_credential
-from agate_utils.llm import call_llm
+from agate_utils.geocoding.nominatim import NominatimGeocoder
+from backfield_entities.geo.area_disposition import (
+    ABSTAINED_AMBIGUOUS_LINE,
+    ABSTAINED_INCOMPLETE_LINE,
+    ABSTAINED_NO_LINE,
+)
+from shapely import affinity
+from shapely.geometry import mapping, shape
+from shapely.geometry.base import BaseGeometry
+from shapely.ops import linemerge
 
 from .area import Area
 
 logger = logging.getLogger(__name__)
 
-PROMPT_PATH = Path(__file__).parent.parent.parent / "prompts" / "create_street_road_bounding_box.md"
+#: The most results that Nominatim gives for one request.
+_PAGE_SIZE = 40
+#: Interstate 70 in Maryland is 418 ways, which is 11 pages.
+_MAX_PAGES = 12
+#: Without the city, only a name that is unique in the state is useful, so stop early.
+_MAX_PAGES_WITHOUT_CITY = 3
+_MAX_QUERY_NAMES = 5
+#: Pieces of one street that are farther apart than this count as different streets. The widest
+#: gap inside one road that we measured was 1.0 km, where a highway has another name on a bridge.
+_SAME_STREET_GAP_M = 1500.0
+_METERS_PER_DEGREE = 111_320.0
+#: About 5 m. It takes Interstate 70 from 3,600 positions to about 850.
+_SIMPLIFY_DEGREES = 0.00005
 
-_DIRECTIONAL_TOKENS = frozenset(
+#: The ``highway`` values that are streets. A track or a footpath can carry the name of an old
+#: road, and it is not the road that a story means.
+_STREET_WAY_TYPES = frozenset(
     {
-        "n",
-        "north",
-        "s",
-        "south",
-        "e",
-        "east",
-        "w",
-        "west",
-        "ne",
-        "nw",
-        "se",
-        "sw",
+        "motorway",
+        "trunk",
+        "primary",
+        "secondary",
+        "tertiary",
+        "motorway_link",
+        "trunk_link",
+        "primary_link",
+        "secondary_link",
+        "tertiary_link",
+        "unclassified",
+        "residential",
+        "living_street",
+        "pedestrian",
+        "service",
+        "road",
     }
 )
+_NAME_TAGS = frozenset({"name", "alt_name", "official_name", "short_name", "loc_name", "ref"})
+_CITY_FIELDS = (
+    "city",
+    "town",
+    "village",
+    "hamlet",
+    "municipality",
+    "borough",
+    "suburb",
+    "city_district",
+    "quarter",
+    "neighbourhood",
+)
+
+_DIRECTIONAL_TOKENS = frozenset({"n", "s", "e", "w", "ne", "nw", "se", "sw"})
+#: OpenStreetMap spells words out, and a story often does not. Both sides use the short form.
+#: "st" is both "street" and "saint", so both become "st".
+_SHORT_FORMS = {
+    "north": "n",
+    "south": "s",
+    "east": "e",
+    "west": "w",
+    "northeast": "ne",
+    "northwest": "nw",
+    "southeast": "se",
+    "southwest": "sw",
+    "street": "st",
+    "saint": "st",
+    "avenue": "ave",
+    "av": "ave",
+    "road": "rd",
+    "boulevard": "blvd",
+    "drive": "dr",
+    "lane": "ln",
+    "court": "ct",
+    "place": "pl",
+    "parkway": "pkwy",
+    "highway": "hwy",
+    "terrace": "ter",
+    "circle": "cir",
+    "square": "sq",
+    "turnpike": "tpke",
+    "expressway": "expy",
+    "mount": "mt",
+    "fort": "ft",
+}
 _NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
 _ROUTE_RE = re.compile(
-    r"^(?:(?P<scope>u\.?s\.?|us|united states|missouri|mo|illinois|il|"
+    r"^(?:(?P<scope>u\.?s\.?|us|united states|missouri|mo|maryland|md|illinois|il|"
     r"iowa|ia|kansas|ks|arkansas|ar|oklahoma|ok|texas|tx|"
     r"county|co|state|boone county|boone)\s+)?"
     r"(?:route|hwy|highway|rt|rte|interstate|i)\s+"
@@ -48,7 +125,7 @@ _ROUTE_RE = re.compile(
     flags=re.IGNORECASE,
 )
 _ROUTE_DASH_RE = re.compile(
-    r"^(?P<scope>mo|us|il|ia|ks|ar|ok|tx|i|cr)[-\s]+(?P<label>[a-z0-9]+)$",
+    r"^(?P<scope>mo|md|us|il|ia|ks|ar|ok|tx|i|cr)[-\s]+(?P<label>[a-z0-9]+)$",
     flags=re.IGNORECASE,
 )
 _INTERSTATE_RE = re.compile(
@@ -60,34 +137,19 @@ _COUNTY_ROUTE_RE = re.compile(
     flags=re.IGNORECASE,
 )
 
+_TRAILING_PARENTHETICAL_RE = re.compile(r"\s*\([^()]*\)\s*$")
+
+
+class _StreetSearchFailed(Exception):
+    """Nominatim did not answer, so nothing is known about the street."""
+
+
 ########## HELPER FUNCTIONS ##########
 
 
-def _load_prompt() -> str:
-    with PROMPT_PATH.open("r", encoding="utf-8") as handle:
-        return handle.read()
-
-
-def _validate_bbox(west: float, south: float, east: float, north: float) -> bool:
-    if not (-180 <= west <= 180) or not (-180 <= east <= 180):
-        return False
-    if not (-90 <= south <= 90) or not (-90 <= north <= 90):
-        return False
-    return west < east and south < north
-
-
-def _query_string(name: str, city: str, state: str, country: str) -> str:
-    parts = [name]
-    if city:
-        parts.append(city)
-    if state:
-        parts.append(state)
-    parts.append(country or "US")
-    return ", ".join(parts)
-
-
 def _tokenize(text: str) -> list[str]:
-    return [t for t in _NON_ALNUM_RE.sub(" ", (text or "").lower()).split() if t]
+    words = _NON_ALNUM_RE.sub(" ", (text or "").lower()).split()
+    return [_SHORT_FORMS.get(word, word) for word in words]
 
 
 def _route_aliases(name: str) -> set[str]:
@@ -123,6 +185,8 @@ def _route_aliases(name: str) -> set[str]:
             scope_aliases = {scope} if scope else set()
             if scope in {"missouri", "mo"}:
                 scope_aliases.update({"mo", "missouri"})
+            elif scope in {"maryland", "md"}:
+                scope_aliases.update({"md", "maryland"})
             elif scope in {"u.s.", "us", "united states"}:
                 scope_aliases.update({"us", "u.s."})
             elif scope in {"county", "co"} or "county" in scope:
@@ -200,339 +264,236 @@ def street_name_heads_compatible(requested: str, candidate: str) -> bool:
     return False
 
 
+def _way_has_name(way: dict[str, Any], requested: str) -> bool:
+    """True when a name or a route number of the way is the requested street."""
+    tags = way.get("namedetails") or {"name": way.get("name")}
+    for tag, value in tags.items():
+        kind = str(tag).split(":")[0]
+        if kind not in _NAME_TAGS:
+            continue
+        for part in str(value or "").split(";"):
+            # "Capital Beltway (Local)" is one carriageway of the Capital Beltway.
+            candidate = _TRAILING_PARENTHETICAL_RE.sub("", part)
+            if kind == "ref" and len(_tokenize(candidate)) < 2:
+                continue  # A bare "40" does not say whose route 40 it is.
+            if street_name_heads_compatible(requested, candidate):
+                return True
+    return False
+
+
+def _join_ways(ways: list[dict[str, Any]]) -> GeometryLine:
+    merged = linemerge([shape(way["geojson"]) for way in ways]).simplify(_SIMPLIFY_DEGREES)
+    line = mapping(merged)
+    if line["type"] == "LineString":
+        return GeometryLine("LineString", [list(position) for position in line["coordinates"]])
+    return GeometryLine(
+        "MultiLineString",
+        [[list(position) for position in part] for part in line["coordinates"]],
+    )
+
+
+def _split_streets(ways: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
+    """Group ways into streets: a way belongs to a street when it is near one of its ways."""
+    streets: list[list[tuple[dict[str, Any], BaseGeometry]]] = []
+    for way in ways:
+        # A degree of longitude is shorter than a degree of latitude, so scale to meters.
+        shrink = math.cos(math.radians(float(way["lat"])))
+        in_meters = affinity.scale(
+            shape(way["geojson"]),
+            _METERS_PER_DEGREE * shrink,
+            _METERS_PER_DEGREE,
+            origin=(0, 0),
+        )
+        joined = [(way, in_meters)]
+        apart = []
+        for street in streets:
+            if any(in_meters.distance(other) <= _SAME_STREET_GAP_M for _, other in street):
+                joined.extend(street)
+            else:
+                apart.append(street)
+        streets = [*apart, joined]
+    return [[way for way, _ in street] for street in streets]
+
+
 ########## STREET ROAD MODEL ##########
 
 
 class StreetRoad(Area):
     """Model for geocoding entire street/road spans."""
 
+    #: Why there is no line, when the search was answered. See ``area_disposition``.
+    _abstention: str | None = None
+    _search_failed: bool = False
+
     def __init__(self, name: str, city: str = "", state: str = "", country: str = "US", **kwargs):
         super().__init__(name=name, city=city, state_abbr=state, country=country, **kwargs)
-        self._geocode_hints: str | None = None
 
     ########## PRIVATE/HELPER METHODS ##########
 
-    def _city_agrees(self, conf: dict[str, Any]) -> bool:
-        expected_city = str(self.city or "").strip().lower()
-        if not expected_city:
-            return True
-        # Skip city gate when extract incorrectly copied the street into city.
-        if expected_city == str(self.name or "").strip().lower():
-            return True
-        candidates = [
-            str(conf.get("pelias_locality") or "").strip().lower(),
-            str(conf.get("pelias_localadmin") or "").strip().lower(),
-            str(conf.get("pelias_county") or "").strip().lower(),
-        ]
-        return any(expected_city and expected_city in cand for cand in candidates if cand)
+    def _stated_city(self) -> str:
+        city = str(self.city or "").strip()
+        # Extract sometimes copies the street into the city.
+        return "" if city.lower() == str(self.name or "").strip().lower() else city
 
-    def _state_agrees(self, conf: dict[str, Any]) -> bool:
-        expected = str(self.state_abbr or "").strip().upper()
-        if not expected:
-            return True
-        region_a = str(conf.get("pelias_region_a") or "").strip().upper()[:2]
-        if region_a and region_a == expected:
-            return True
-        region = str(conf.get("pelias_region") or "").strip().upper()
-        return bool(region and expected in region)
-
-    def _candidate_accepted(self, result: GeocodingResult) -> bool:
-        if not result or not result.result:
+    def _in_stated_state(self, way: dict[str, Any]) -> bool:
+        address = way.get("address") or {}
+        country = str(self.country or "").strip().upper()
+        way_country = str(address.get("country_code") or "").upper()
+        if country and way_country and way_country != country:
             return False
-        conf = result.result.confidence if isinstance(result.result.confidence, dict) else {}
-        if str(conf.get("pelias_layer") or "").strip().lower() != "street":
-            return False
-        if not self._state_agrees(conf):
-            return False
-        if not self._city_agrees(conf):
-            return False
-        cand_name = str(conf.get("pelias_name") or result.result.processed_str or "")
-        return street_name_heads_compatible(str(self.name or ""), cand_name)
+        state = str(self.state_abbr or "").strip()
+        if not state:
+            return True
+        codes = {str(v).upper() for k, v in address.items() if k.startswith("ISO3166-2")}
+        if codes:
+            return f"{way_country}-{state.upper()}" in codes
+        return _tokenize(str(address.get("state") or "")) == _tokenize(state)
 
-    def _union_pelias_street_bboxes(
-        self, candidates: list[GeocodingResult]
-    ) -> GeocodingResult | None:
-        accepted = [c for c in candidates if self._candidate_accepted(c)]
-        if not accepted:
-            return None
-
-        west_values: list[float] = []
-        south_values: list[float] = []
-        east_values: list[float] = []
-        north_values: list[float] = []
-        for cand in accepted:
-            conf = (
-                cand.result.confidence
-                if cand.result and isinstance(cand.result.confidence, dict)
-                else {}
-            )
-            bbox = conf.get("pelias_bbox")
-            if not isinstance(bbox, (list, tuple)) or len(bbox) != 4:
-                continue
-            try:
-                west, south, east, north = (
-                    float(bbox[0]),
-                    float(bbox[1]),
-                    float(bbox[2]),
-                    float(bbox[3]),
-                )
-            except (TypeError, ValueError):
-                continue
-            if not _validate_bbox(west, south, east, north):
-                continue
-            west_values.append(west)
-            south_values.append(south)
-            east_values.append(east)
-            north_values.append(north)
-
-        if not west_values:
-            return None
-
-        west = min(west_values)
-        south = min(south_values)
-        east = max(east_values)
-        north = max(north_values)
-        if not _validate_bbox(west, south, east, north):
-            return None
-
-        geometry = GeometryPolygon(
-            type="Polygon",
-            coordinates=bbox_west_south_east_north_to_polygon_coordinates(
-                [west, south, east, north]
-            ),
-        )
-        label = f"{self.name}, {self.city}, {self.state_abbr}".strip(", ")
-        result_data = GeocodingResultData(
-            id=f"pelias_street_union:{self.name.replace(' ', '_')}",
-            processed_str=label or self.name,
-            geometry=geometry,
-            confidence={
-                "method": "pelias_street_bbox_union",
-                "segment_count": len(west_values),
-                "accepted_candidates": len(accepted),
-            },
-        )
-        return GeocodingResult(
-            geocoder="pelias_street_union",
-            input_str=label or self.name,
-            result=result_data,
+    def _is_this_street(self, way: dict[str, Any]) -> bool:
+        return (
+            way.get("osm_type") == "way"
+            and way.get("category") == "highway"
+            and way.get("type") in _STREET_WAY_TYPES
+            and (way.get("geojson") or {}).get("type") in ("LineString", "MultiLineString")
+            and self._in_stated_state(way)
+            and _way_has_name(way, str(self.name or ""))
         )
 
-    async def _geocode_pelias_street(self, pelias_api_key: str) -> GeocodingResult | None:
-        query_names = [self.name, *_route_aliases(self.name)]
-        # Preserve insertion order while de-duplicating.
-        seen: set[str] = set()
-        ordered_names: list[str] = []
-        for name in query_names:
-            key = name.strip().lower()
-            if not key or key in seen:
-                continue
-            seen.add(key)
-            ordered_names.append(name.strip())
-
-        city_for_query = str(self.city or "").strip()
-        if city_for_query.lower() == str(self.name or "").strip().lower():
-            # Extract sometimes copies the street into city; omit it from the query.
-            city_for_query = ""
-
-        all_candidates: list[GeocodingResult] = []
-        for name in ordered_names[:6]:
-            text = ", ".join(p for p in [name, city_for_query, self.state_abbr or ""] if p)
-            try:
-                candidates = await pelias_search_candidates(
-                    text=text,
-                    api_key=pelias_api_key,
-                    size=8,
-                    layers="street",
-                    **{"boundary.country": str(self.country or "US").lower()},
-                )
-            except Exception as exc:
-                logger.warning("Pelias street search failed for %s: %s", text, exc)
-                continue
-            all_candidates.extend(candidates)
-
-        return self._union_pelias_street_bboxes(all_candidates)
-
-    async def _create_llm_bounding_box(
-        self, raw_json: str, original_text: str, openai_api_key: str
-    ) -> GeocodingResult | None:
-        try:
-            geocode_hints = (self._geocode_hints or "").strip() or "(none)"
-            prompt = _load_prompt().format(
-                street_name=self.name,
-                city=self.city,
-                state_abbr=self.state_abbr,
-                original_text=original_text,
-                geocode_hints=geocode_hints,
-                raw_nominatim_data=raw_json,
-            )
-
-            response = await asyncio.to_thread(
-                call_llm,
-                prompt=prompt,
-                model=self._geographic_estimation_litellm_model(),
-                openai_api_key=openai_api_key,
-                force_json=True,
-                model_config_id=self._geographic_estimation_model_config_id(),
-            )
-
-            bbox_data = json.loads(response.strip())
-            if not all(key in bbox_data for key in ("west", "south", "east", "north")):
-                logger.warning("LLM response missing required bounding box fields")
-                return None
-
-            west = float(bbox_data["west"])
-            south = float(bbox_data["south"])
-            east = float(bbox_data["east"])
-            north = float(bbox_data["north"])
-            if not _validate_bbox(west, south, east, north):
-                logger.warning("Invalid bounding box from LLM: %s", bbox_data)
-                return None
-
-            geometry = GeometryPolygon(
-                type="Polygon",
-                coordinates=bbox_west_south_east_north_to_polygon_coordinates(
-                    [west, south, east, north]
-                ),
-            )
-            result_data = GeocodingResultData(
-                id=f"street_road_llm_{self.name.replace(' ', '_')}",
-                processed_str=f"{self.name} (LLM bounding box)",
-                geometry=geometry,
-                confidence={
-                    "llm_reasoning": bbox_data.get("reasoning"),
-                    "selected_segments": bbox_data.get("selected_segments", []),
-                },
-            )
-
-            return GeocodingResult(
-                geocoder="nominatim_llm_raw",
-                input_str=f"{self.name} {self.city} {self.state_abbr}".strip(),
-                result=result_data,
-            )
-        except Exception as exc:  # pragma: no cover - defensive
-            logger.error("Error creating LLM bounding box from raw JSON: %s", exc)
-            return None
-
-    def _create_bbox_from_raw_data(self, raw_data: list[dict]) -> GeocodingResult | None:
-        if not raw_data:
-            return None
-
-        west_values: list[float] = []
-        south_values: list[float] = []
-        east_values: list[float] = []
-        north_values: list[float] = []
-
-        for segment in raw_data:
-            bbox = segment.get("boundingbox", [])
-            if len(bbox) == 4:
-                south, north, west, east = map(float, bbox)
-                west_values.append(west)
-                south_values.append(south)
-                east_values.append(east)
-                north_values.append(north)
-
-        if not west_values:
-            logger.warning("No valid bounding boxes found in raw data")
-            return None
-
-        west = min(west_values)
-        south = min(south_values)
-        east = max(east_values)
-        north = max(north_values)
-
-        if not _validate_bbox(west, south, east, north):
-            logger.warning("Combined bounding box invalid for %s", self.name)
-            return None
-
-        geometry = GeometryPolygon(
-            type="Polygon",
-            coordinates=bbox_west_south_east_north_to_polygon_coordinates(
-                [west, south, east, north]
-            ),
+    def _read_ways(
+        self, searcher: NominatimGeocoder, name: str, city: str, max_pages: int
+    ) -> tuple[list[dict[str, Any]], bool]:
+        """The ways of the street, and whether these are all of them."""
+        query = ", ".join(
+            part for part in (name, city, self.state_abbr, self.country or "US") if part
         )
-        result_data = GeocodingResultData(
-            id=f"street_road_combined_{self.name.replace(' ', '_')}",
-            processed_str=f"{self.name} (combined from {len(raw_data)} raw segments)",
-            geometry=geometry,
-            confidence={"method": "combined_all_raw_segments"},
-        )
+        seen: list[str] = []
+        ways: list[dict[str, Any]] = []
+        for _ in range(max_pages):
+            page = searcher.search_raw(
+                query,
+                limit=_PAGE_SIZE,
+                layer="address",
+                dedupe=0,  # By default, Nominatim shows one way for a street and hides the rest.
+                polygon_geojson=True,
+                exclude_place_ids=seen,
+            )
+            if searcher.last_search_failed:
+                raise _StreetSearchFailed(query)
+            found = [way for way in page if self._is_this_street(way)]
+            ways.extend(found)
+            if len(page) < _PAGE_SIZE or not found:
+                return ways, True
+            seen.extend(f"{str(row['osm_type'])[:1].upper()}{row['osm_id']}" for row in page)
+        return ways, False
 
-        return GeocodingResult(
-            geocoder="nominatim_raw_combined",
-            input_str=f"{self.name} {self.city} {self.state_abbr}".strip(),
-            result=result_data,
-        )
+    def _read_ways_by_any_name(
+        self, searcher: NominatimGeocoder, city: str, max_pages: int
+    ) -> tuple[list[dict[str, Any]], bool]:
+        # Nominatim finds a route by its number, "I 70", and not by "Interstate 70".
+        # "I 70" and "I-70" are one query, and the shortest form is the one on the map.
+        spellings = sorted(_route_aliases(self.name), reverse=True)
+        aliases = {tuple(_tokenize(alias)): alias for alias in spellings}
+        aliases.pop(tuple(_tokenize(self.name)), None)
+        shortest_first = sorted(aliases, key=lambda tokens: (len(tokens), len("".join(tokens))))
+        numbered = [aliases[tokens] for tokens in shortest_first if len(tokens) > 1]
+        for name in [self.name, *numbered][:_MAX_QUERY_NAMES]:
+            ways, complete = self._read_ways(searcher, name, city, max_pages)
+            if ways:
+                return ways, complete
+        return [], True
+
+    def _streets_of_city(self, ways: list[dict[str, Any]], city: str) -> list[list[dict[str, Any]]]:
+        """The streets that the stated city can mean.
+
+        All pieces in the city are one street, also across a gap. "Baltimore" for a road in
+        Baltimore County is common in a story, but a county can have several streets of one name,
+        so there each street counts on its own.
+        """
+        wanted = _tokenize(city)
+
+        def in_city(way: dict[str, Any]) -> bool:
+            address = way.get("address") or {}
+            return any(_tokenize(str(address.get(field) or "")) == wanted for field in _CITY_FIELDS)
+
+        def in_county(way: dict[str, Any]) -> bool:
+            county = _tokenize(str((way.get("address") or {}).get("county") or ""))
+            return wanted in (county, [token for token in county if token != "county"])
+
+        streets = _split_streets(ways)
+        # A street does not end at the city line, so its connected ways outside it stay.
+        of_city = [way for street in streets if any(map(in_city, street)) for way in street]
+        if of_city:
+            return [of_city]
+        return [street for street in streets if any(map(in_county, street))]
+
+    def _find_ways(self) -> list[dict[str, Any]]:
+        """All ways of the one street that is meant. When it is empty, ``_abstention`` says why."""
+        searcher = NominatimGeocoder(user_agent="agate/1.0")
+        city = self._stated_city()
+        streets: list[list[dict[str, Any]]] = []
+        complete = True
+        if city:
+            ways, complete = self._read_ways_by_any_name(searcher, city, _MAX_PAGES)
+            streets = self._streets_of_city(ways, city)
+        if not streets:
+            # A story can name a nearby city. Then the street counts only when no other street
+            # in the state has its name.
+            max_pages = _MAX_PAGES_WITHOUT_CITY if city else _MAX_PAGES
+            ways, complete = self._read_ways_by_any_name(searcher, "", max_pages)
+            streets = _split_streets(ways)
+        if not streets:
+            self._abstention = ABSTAINED_NO_LINE
+        elif len(streets) > 1 and (complete or city):
+            self._abstention = ABSTAINED_AMBIGUOUS_LINE
+        elif not complete:
+            self._abstention = ABSTAINED_INCOMPLETE_LINE
+        else:
+            return streets[0]
+        return []
 
     ########## PUBLIC METHODS ##########
 
-    async def geocode(
-        self,
-        pelias_api_key: str | None = None,
-        geocodio_api_key: str | None = None,
-        openai_api_key: str | None = None,
-        original_text: str | None = None,
-    ) -> GeocodingResult | None:
-        del geocodio_api_key  # unused — street spans use Pelias/Nominatim only
-        # A provider that was never asked is not a provider that found
-        # nothing. Without this the two are the same NULL geometry.
-        if not pelias_api_key:
-            record_geocoder_skipped_no_credential("pelias")
+    @property
+    def abstention(self) -> str | None:
+        return self._abstention
+
+    @property
+    def search_failed(self) -> bool:
+        return self._search_failed
+
+    async def geocode(self, **_: Any) -> GeocodingResult | None:
+        """Return the street's line, or None.
+
+        With None, ``search_failed`` tells an outage from an answer, and ``abstention`` is the
+        reason that the answer has no line.
+        """
         logger.info("Geocoding street/road: %s in %s, %s", self.name, self.city, self.state_abbr)
-
-        if pelias_api_key:
-            try:
-                pelias_result = await self._geocode_pelias_street(pelias_api_key)
-                if pelias_result is not None:
-                    logger.info("Pelias street bbox union success for %s", self.name)
-                    self.geocoding_result = pelias_result
-                    return pelias_result
-            except Exception as exc:
-                logger.warning("Pelias street geocode failed for %s: %s", self.name, exc)
-
         try:
-            city_for_query = str(self.city or "").strip()
-            if city_for_query.lower() == str(self.name or "").strip().lower():
-                city_for_query = ""
-            query = _query_string(self.name, city_for_query, self.state_abbr, self.country)
-            raw_json = geocode_address_raw(address=query, user_agent="agate/1.0", limit=20)
-            if not raw_json:
-                # Try route aliases when the extract used a verbose route name.
-                for alias in sorted(_route_aliases(self.name)):
-                    if alias == self.name:
-                        continue
-                    alt_query = _query_string(alias, city_for_query, self.state_abbr, self.country)
-                    raw_json = geocode_address_raw(
-                        address=alt_query, user_agent="agate/1.0", limit=20
-                    )
-                    if raw_json:
-                        query = alt_query
-                        break
-            if not raw_json:
-                logger.warning("No response from Nominatim for: %s", query)
+            ways = await asyncio.to_thread(self._find_ways)
+            if not ways:
+                logger.info("No line for street %s: %s", self.name, self._abstention)
                 return None
-
-            if openai_api_key and original_text:
-                llm_result = await self._create_llm_bounding_box(
-                    raw_json, original_text, openai_api_key
-                )
-                if llm_result:
-                    self.geocoding_result = llm_result
-                    return llm_result
-
-            try:
-                raw_data = json.loads(raw_json)
-            except json.JSONDecodeError as exc:
-                logger.error("Failed to parse Nominatim JSON response: %s", exc)
-                return None
-
-            bbox_result = self._create_bbox_from_raw_data(raw_data)
-            if bbox_result:
-                self.geocoding_result = bbox_result
-                return bbox_result
-
-            logger.warning("Failed to create bounding box from Nominatim response")
+            geometry = _join_ways(ways)
+        except _StreetSearchFailed:
+            logger.warning("Nominatim did not answer for street %s", self.name)
+            self._search_failed = True
             return None
         except Exception as exc:  # pragma: no cover - defensive
             logger.error("Error geocoding street/road %s: %s", self.name, exc)
+            self._search_failed = True
             return None
+
+        label = ", ".join(
+            part for part in (self.name, self._stated_city(), self.state_abbr) if part
+        )
+        self.geocoding_result = GeocodingResult(
+            geocoder="nominatim_street_line",
+            input_str=label,
+            result=GeocodingResultData(
+                id=f"street_line:{self.name.replace(' ', '_')}",
+                processed_str=label,
+                geometry=geometry,
+                confidence={"method": "osm_ways", "way_count": len(ways)},
+            ),
+        )
+        return self.geocoding_result

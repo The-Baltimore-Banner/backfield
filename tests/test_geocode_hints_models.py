@@ -59,21 +59,6 @@ def test_create_model_natural_includes_geocode_hints() -> None:
     assert "Geocode hints: Smaller kettle lake" in model.additional_context
 
 
-def test_create_model_street_road_sets_geocode_hints() -> None:
-    state = _state(
-        location_type="street_road",
-        location_text="8th Ave S",
-        location_components={
-            "street_road": {"name": "8th Ave S", "boundary": "Chicago, IL"},
-            "city": "Chicago",
-            "state": {"abbr": "IL"},
-        },
-        geocode_hints="South Side robbery corridor.",
-    )
-    model = _create_model("street_road", "8th Ave S", state["location_components"], state)
-    assert model._geocode_hints == "South Side robbery corridor."
-
-
 def test_create_model_intersection_sets_geocode_hints() -> None:
     state = _state(
         location_type="intersection_road",

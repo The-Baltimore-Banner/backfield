@@ -12,6 +12,24 @@ export type GeoJsonGeometry =
   | { type: 'Point'; coordinates: [number, number] }
   | { type: 'Polygon'; coordinates: [number, number][][] }
   | { type: 'MultiPolygon'; coordinates: [number, number][][][] }
+  | { type: 'LineString'; coordinates: [number, number][] }
+  | { type: 'MultiLineString'; coordinates: [number, number][][] }
+
+const GEOMETRY_TYPES: readonly unknown[] = [
+  'Point',
+  'Polygon',
+  'MultiPolygon',
+  'LineString',
+  'MultiLineString',
+]
+
+/** The separate lines of a street, or null for any other shape. */
+function linesOf(geometry: Record<string, unknown>): unknown[] | null {
+  const coords = geometry.coordinates
+  if (geometry.type === 'LineString') return [coords]
+  if (geometry.type === 'MultiLineString') return Array.isArray(coords) ? coords : []
+  return null
+}
 
 export function isPointGeometry(geometry: Record<string, unknown> | null): geometry is {
   type: 'Point'
@@ -65,8 +83,8 @@ function validateLngLat(lng: number, lat: number): boolean {
 export function validateGeometryObject(geometry: Record<string, unknown> | null): string | null {
   if (!geometry || typeof geometry !== 'object') return 'Geometry is missing.'
   const t = geometry.type
-  if (t !== 'Point' && t !== 'Polygon' && t !== 'MultiPolygon') {
-    return 'Geometry must be a point, an area, or a multi-area shape.'
+  if (!GEOMETRY_TYPES.includes(t)) {
+    return 'Geometry must be a point, a line, an area, or a multi-area shape.'
   }
   const coords = geometry.coordinates
   if (countPositions(coords, 0) > MAX_POSITIONS) {
@@ -90,6 +108,18 @@ export function validateGeometryObject(geometry: Record<string, unknown> | null)
     for (const pt of outer) {
       if (!Array.isArray(pt) || pt.length < 2) return 'Each corner must be a map position.'
       if (!validateLngLat(Number(pt[0]), Number(pt[1]))) return 'That area is outside the valid map range.'
+    }
+    return null
+  }
+  const lines = linesOf(geometry)
+  if (lines) {
+    if (lines.length < 1) return 'A line must have at least two positions.'
+    for (const line of lines) {
+      if (!Array.isArray(line) || line.length < 2) return 'A line must have at least two positions.'
+      for (const pt of line) {
+        if (!Array.isArray(pt) || pt.length < 2) return 'Each part of a line must be a map position.'
+        if (!validateLngLat(Number(pt[0]), Number(pt[1]))) return 'That line is outside the valid map range.'
+      }
     }
     return null
   }
@@ -324,7 +354,7 @@ export function extractStylebookGeometryFromReviewRow(
   const geometry = (link as Record<string, unknown>).geometry
   if (!geometry || typeof geometry !== 'object' || Array.isArray(geometry)) return null
   const type = (geometry as Record<string, unknown>).type
-  if (type !== 'Point' && type !== 'Polygon' && type !== 'MultiPolygon') return null
+  if (!GEOMETRY_TYPES.includes(type)) return null
   return geometry as Record<string, unknown>
 }
 
@@ -477,6 +507,22 @@ export function leafletBoundsFromGeometry(geometry: Record<string, unknown> | nu
     bump(coords[0], coords[1])
     if (!has) return null
     const pad = 0.02
+    return [
+      [minLat - pad, minLng - pad],
+      [maxLat + pad, maxLng + pad],
+    ]
+  }
+  const lines = linesOf(geometry)
+  if (lines) {
+    for (const line of lines) {
+      if (!Array.isArray(line)) continue
+      for (const pt of line) {
+        if (Array.isArray(pt) && pt.length >= 2) bump(pt[0], pt[1])
+      }
+    }
+    if (!has) return null
+    // A street that runs due north has no width, and bounds with no width cannot be shown.
+    const pad = 0.002
     return [
       [minLat - pad, minLng - pad],
       [maxLat + pad, maxLng + pad],
@@ -878,7 +924,8 @@ function pushGeometryFeatures(
     return
   }
   if (
-    (t === 'Polygon' || t === 'MultiPolygon') &&
+    t !== 'Point' &&
+    GEOMETRY_TYPES.includes(t) &&
     Array.isArray(geometry.coordinates) &&
     geometry.coordinates.length > 0
   ) {

@@ -13,7 +13,7 @@ BoundaryLookupFn = Callable[[str, str, dict[str, Any]], dict[str, Any]]
 
 
 class AreaBoundaryOutcome(TypedDict):
-    """What the agent decided about the shape of an area, when it stores no shape itself."""
+    """What the agent decided about the shape of an area or street, when the entry has none."""
 
     disposition: str
     link: dict[str, Any] | None
@@ -65,6 +65,8 @@ class AgentState(TypedDict, total=False):
     cache_adjudication_audit: dict[str, Any] | None
     boundary_lookup: BoundaryLookupFn | None
     area_boundary: AreaBoundaryOutcome | None
+    # The Stylebook record of a street whose stored box was dropped.
+    street_canonical_id: str | None
     skip_external_geocode: bool
     final_output: dict | None
     # Optional per-run OpenAI model overrides (GeocodeAgent LangGraph).

@@ -149,9 +149,19 @@ def test_handlers_prelock_existing_rows_by_identity(monkeypatch) -> None:
     monkeypatch.setattr(
         location_handler,
         "lock_location_rows",
-        _recorder("location", f="fingerprints", e="external_identities"),
+        _recorder("location", f="fingerprints", e="external_identities", s="street_names"),
     )
 
+    places = _city_places()
+    # A street without a line changes the older rows of the street, so they are locked too.
+    places["areas"]["other"] = [
+        {
+            "id": "s",
+            "location": "Light Street, Chicago, IL",
+            "type": "street_road",
+            "geocode_disposition": "abstained_no_line",
+        }
+    ]
     engine = create_engine("sqlite://", echo=False)
     SQLModel.metadata.create_all(engine)
     with Session(engine) as session:
@@ -166,7 +176,7 @@ def test_handlers_prelock_existing_rows_by_identity(monkeypatch) -> None:
             consolidated={
                 "text": "Mayor Jane Smith and Chicago City Hall spoke in Chicago.",
                 "url": "https://example.com/lock",
-                "places": _city_places(),
+                "places": places,
                 "people": [_sample_person_entry()],
                 "organizations": [_sample_organization_entry()],
             },
@@ -176,10 +186,13 @@ def test_handlers_prelock_existing_rows_by_identity(monkeypatch) -> None:
 
         person = session.exec(select(SubstratePerson)).one()
         organization = session.exec(select(SubstrateOrganization)).one()
-        location = session.exec(select(SubstrateLocation)).one()
+        location, street = session.exec(select(SubstrateLocation).order_by("id")).all()
 
     assert recorded["person"]["f"] == [person.identity_fingerprint]
     assert recorded["org"]["f"] == [organization.identity_fingerprint]
-    assert recorded["location"]["f"] == [location.identity_fingerprint]
+    assert recorded["location"]["f"] == sorted(
+        [location.identity_fingerprint, street.identity_fingerprint]
+    )
+    assert recorded["location"]["s"] == [street.normalized_name]
     assert recorded["location"]["e"] == [(location.external_source, location.external_id)]
     assert recorded["person"]["project_id"] == project_id

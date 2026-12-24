@@ -99,6 +99,22 @@ class GeometryPolygon:
 
 
 @dataclass
+class GeometryLine:
+    """A LineString, or a MultiLineString for a street that is in several pieces."""
+
+    type: str = "LineString"
+    coordinates: list[list[float]] | list[list[list[float]]] = None  # [longitude, latitude] pairs
+
+    def __post_init__(self):
+        """Validate the line geometry."""
+        if self.type not in ("LineString", "MultiLineString"):
+            raise ValueError(f"Not a line type: {self.type}")
+        lines = [self.coordinates] if self.type == "LineString" else self.coordinates
+        if not lines or any(not line or len(line) < 2 for line in lines):
+            raise ValueError("A line must have at least 2 positions")
+
+
+@dataclass
 class Confidence:
     """Represents confidence information for a geocoding result."""
 
@@ -113,7 +129,7 @@ class GeocodingResultData:
 
     id: str | None
     processed_str: str
-    geometry: GeometryPoint | GeometryPolygon
+    geometry: GeometryPoint | GeometryPolygon | GeometryLine
     confidence: dict  # Empty dict {} if no confidence available
 
 
@@ -154,6 +170,10 @@ class GeocodingResult:
             geometry = GeometryPoint(coordinates=geometry_data["coordinates"])
         elif geometry_data["type"] == "Polygon":
             geometry = GeometryPolygon(coordinates=geometry_data["coordinates"])
+        elif geometry_data["type"] in ("LineString", "MultiLineString"):
+            geometry = GeometryLine(
+                type=geometry_data["type"], coordinates=geometry_data["coordinates"]
+            )
         else:
             raise ValueError(f"Unsupported geometry type: {geometry_data['type']}")
 
@@ -177,7 +197,7 @@ class GeocodingResult:
         else:
             return (
                 f"GeocodingResult(geocoder='{self.geocoder}', input='{self.input_str}', "
-                "geometry=Polygon)"
+                f"geometry={self.result.geometry.type})"
             )
 
     def __repr__(self) -> str:
@@ -246,6 +266,8 @@ def cache_match_to_geocoding_result(
 
         if geom_type == "Point" and isinstance(coords, list) and len(coords) >= 2:
             geometry = GeometryPoint(coordinates=[float(coords[0]), float(coords[1])])
+        elif geom_type in ("LineString", "MultiLineString"):
+            geometry = GeometryLine(type=geom_type, coordinates=coords)
         elif geom_type in ["Polygon", "MultiPolygon"]:
             # Store full GeoJSON coordinates directly (not just bbox)
             if isinstance(coords, list) and len(coords) > 0:
@@ -320,6 +342,8 @@ def stylebook_match_to_geocoding_result(
 
         if geom_type == "Point" and len(coords) == 2:
             geometry = GeometryPoint(coordinates=[float(coords[0]), float(coords[1])])
+        elif geom_type in ("LineString", "MultiLineString"):
+            geometry = GeometryLine(type=geom_type, coordinates=coords)
         elif geom_type in ["Polygon", "MultiPolygon"]:
             # Store full GeoJSON coordinates directly (not just bbox)
             if isinstance(coords, list) and len(coords) > 0:

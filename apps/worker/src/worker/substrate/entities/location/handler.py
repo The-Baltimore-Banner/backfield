@@ -46,6 +46,7 @@ from worker.substrate.entities.location.upsert import (
     _iter_place_entries,
     _upsert_location,
     location_identities_for_entries,
+    replaced_street_names,
 )
 from worker.substrate.entities.lock_order import (
     lock_location_rows,
@@ -192,6 +193,7 @@ class LocationPersistHandler:
             project_id=ctx.project_id,
             fingerprints=fingerprints,
             external_identities=external_identities,
+            street_names=replaced_street_names(_iter_place_entries(places)),
         )
         for bucket, entry in _iter_place_entries(places):
             upserted = _upsert_location(

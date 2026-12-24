@@ -242,9 +242,16 @@ without a house number is incomplete and advances to the next provider.
 Resolved and review rows retain a sanitized audit of provider, result count,
 outcome, and selected source; raw snippets and URLs are not persisted.
 
-`street_road` geocoding tries Pelias `layers=street` first, unions accepted
-segment bboxes from Pelias metadata (city/state and street-name head gates),
-then falls back to the Nominatim + LLM bounding-box path.
+### Streets
+
+A street is stored as a `LineString`, or as a `MultiLineString` when it has several pieces, such as the two roadways of a highway. The model is `packages/backfield-agate/src/agate_nodes/geocode_agent/models/area/street_road.py`.
+
+- **Source.** The line comes from OpenStreetMap through Nominatim. Pelias returns only a point and a box for a street, so it is not asked.
+- **All pieces.** OpenStreetMap cuts a street into many ways. The search reads every way with the name (a page has 40, and it reads up to 12 pages), and joins them. When it cannot read all of them, it stores none, because a part would look like the whole street.
+- **Which street.** The name or the route number must agree, and also the state. Tracks and footpaths do not count. With a city, the street is the part that Nominatim files under that city, with the ways connected to it. So the line of "Lanham Severn Road, Bowie" stops near the edge of Bowie. When the city has no such street, a street counts only if its name is unique in the state.
+- **No line.** The place is saved with no shape, and `geocode_disposition` is `abstained_no_line`, `abstained_ambiguous_line` (several streets have the name), or `abstained_incomplete_line`. As for an area without a stored boundary, this is a decision and not a geocoder failure.
+- **The search fails:** the place goes to review, and older rows do not change.
+- **Older boxes.** A box in the location cache or on a Stylebook record does not stop the search. A new line, or a decision to store no shape, replaces the box on every saved row of the project with the same street name, except where an editor chose the shape. The Stylebook record itself does not change.
 
 ### Extract prompts
 
