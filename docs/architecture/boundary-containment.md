@@ -56,7 +56,7 @@ Shares are areas on the spheroid (`geography`), so they do not depend on a local
 
 ## Searching a stored boundary
 
-One predicate decides how a location relates to the search boundary. It is in `packages/backfield-entities/src/backfield_entities/geo/boundary_match.py`. Article search (`match_articles_in_boundary`), cell counts (`aggregate_article_geo_cells_in_boundary`), and canonical location search (`match_locations_in_boundary`) all use it. The point-and-radius search and the bbox search do not use it.
+One predicate decides how a location relates to the search boundary. It is in `packages/backfield-entities/src/backfield_entities/geo/boundary_match.py`. Article search (`match_articles_in_boundary`), cell counts (`aggregate_article_geo_cells_in_boundary`), and canonical location search (`match_locations_in_boundary`) all use it. The point-and-radius search and the bbox search do not use it (see [Searching by point and radius](#searching-by-point-and-radius)).
 
 A location can name the stored boundary that it stands for, in `boundary_id` on `substrate_location` and `stylebook_location_canonical`. The geocode agent sets this link (see [Linking a place](#linking-a-place)). Deleting a boundary clears the link and keeps the location.
 
@@ -78,6 +78,21 @@ A location can name the stored boundary that it stands for, in `boundary_id` on 
 The predicate needs PostGIS. On SQLite the search raises an error, because an empty result would look like an answer.
 
 On the 2026 Maryland files, Baltimore city lies inside the box of Baltimore County. A search for the county by its polygon does not return a story at a point in the city, or a story linked to the city. A story linked to Mount Airy is partial in Carroll County (66.6%) and in Frederick County (33.4%), and contained in Maryland.
+
+## Searching by point and radius
+
+A radius search asks what is near a point. The distance from a point to the state around it is zero, so distance alone would return every story about Maryland for a small circle anywhere in Maryland. The rule is in `packages/backfield-entities/src/backfield_entities/geo/radius_match.py`, and article search and canonical location search both use it.
+
+| Location | Matches when |
+|---|---|
+| Linked to a unit of government (`is_administrative`: a state, a county, or a city) | The whole unit is inside the circle, for every `extent`. |
+| Anything else: a point, a street, a neighborhood, a Census designated place, or a shape with no link | It is within the radius. A mention with the extent `within_place` also needs the whole shape inside the circle. |
+
+- **The stored unit type decides, never the size.** A half-mile town follows the same rule as a state.
+- **A story that is linked only to a city does not answer a small circle inside that city.** Search by the stored boundary to find it.
+- **A large Census designated place, such as Columbia, still matches by distance,** because it is not a unit of government.
+- **A box with no link still matches by distance,** also when it stands for a state. The rule applies to it after the place is geocoded again and linked.
+- The bbox search has no such rule. It returns a state when the box touches it.
 
 ## Linking a place
 
