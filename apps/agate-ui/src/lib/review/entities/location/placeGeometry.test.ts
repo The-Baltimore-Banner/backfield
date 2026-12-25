@@ -198,6 +198,14 @@ describe('leafletBoundsFromGeometry', () => {
     expect(b![0][0]).toBeLessThan(45)
     expect(b![1][0]).toBeGreaterThan(45)
   })
+
+  it('gives a street that runs due north a width', () => {
+    const b = leafletBoundsFromGeometry({ type: 'LineString', coordinates: [[-76.6, 39.2], [-76.6, 39.3]] })
+    expect(b).not.toBeNull()
+    expect(b![0][1]).toBeLessThan(-76.6)
+    expect(b![1][1]).toBeGreaterThan(-76.6)
+    expect(b![1][0]).toBeGreaterThan(39.3)
+  })
 })
 
 describe('extractGeometryFromPlace', () => {
@@ -332,6 +340,18 @@ describe('validateGeometryObject', () => {
   it('accepts valid point', () => {
     expect(validateGeometryObject({ type: 'Point', coordinates: [-90, 44] })).toBeNull()
   })
+
+  it('accepts a street in one or several pieces', () => {
+    const line = [[-76.6, 39.2], [-76.6, 39.3]]
+    expect(validateGeometryObject({ type: 'LineString', coordinates: line })).toBeNull()
+    expect(validateGeometryObject({ type: 'MultiLineString', coordinates: [line, line] })).toBeNull()
+  })
+
+  it('rejects a line with one position or a position outside the map', () => {
+    expect(validateGeometryObject({ type: 'LineString', coordinates: [[0, 0]] })).toMatch(/two positions/)
+    expect(validateGeometryObject({ type: 'MultiLineString', coordinates: [] })).toMatch(/two positions/)
+    expect(validateGeometryObject({ type: 'LineString', coordinates: [[0, 0], [200, 0]] })).toMatch(/range/)
+  })
 })
 
 describe('linked Stylebook geometry display', () => {
@@ -365,6 +385,22 @@ describe('linked Stylebook geometry display', () => {
     expect(extractEffectiveGeometryFromReviewRow(linkedRow)).toEqual(canonicalGeometry)
     expect(getReviewRowGeocodingSourceLabel(linkedRow)).toBe('Stylebook')
     expect(getGeocodingSourceLabel(linkedRow.location)).toBe('Estimated area')
+  })
+
+  it.each(['LineString', 'MultiLineString'])('draws a street stored as a %s', (type) => {
+    const line = [[-76.6, 39.2], [-76.6, 39.3]]
+    const geometry = { type, coordinates: type === 'LineString' ? line : [line] }
+    const row = {
+      ...linkedRow,
+      stylebook_link: { ...linkedRow.stylebook_link, geometry },
+    }
+    const drawn = buildVerificationLeafletCollections({
+      mergedRows: [row],
+      baselineByAnchor: new Map(),
+      selectedAnchor: 'ward-4',
+    })
+    expect(drawn.polygons.features).toHaveLength(1)
+    expect((drawn.polygons.features[0] as { geometry?: unknown }).geometry).toEqual(geometry)
   })
 
   it('draws canonical geometry outside edit mode and the run geometry while editing', () => {

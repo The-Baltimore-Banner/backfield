@@ -35,6 +35,8 @@ type GeoJsonGeometry =
   | { type: "Point"; coordinates: [number, number] }
   | { type: "Polygon"; coordinates: [number, number][][] }
   | { type: "MultiPolygon"; coordinates: [number, number][][][] }
+  | { type: "LineString"; coordinates: [number, number][] }
+  | { type: "MultiLineString"; coordinates: [number, number][][] }
 
 function isPointGeometry(geometry: Record<string, unknown> | null): geometry is {
   type: "Point"
@@ -105,7 +107,10 @@ function geometryToFeatureCollections(
   }
 
   if (
-    (type === "Polygon" || type === "MultiPolygon") &&
+    (type === "Polygon" ||
+      type === "MultiPolygon" ||
+      type === "LineString" ||
+      type === "MultiLineString") &&
     Array.isArray(g.coordinates) &&
     g.coordinates.length > 0
   ) {

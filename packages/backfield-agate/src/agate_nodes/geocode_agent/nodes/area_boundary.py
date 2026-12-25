@@ -13,7 +13,8 @@ any geocoder call, in both graphs:
 Two shapes are kept without a link, because they are not estimates of an outline: a shape that a
 person drew in the Stylebook, and a point for a natural feature that is too small for a box.
 
-A street is a line, not an area, so ``street_road`` does not come here.
+A street is a line, not an area, so ``street_road`` is not linked. This step only drops a box that
+the cache still has for the street, so that the street search runs again and finds the line.
 """
 
 from __future__ import annotations
@@ -104,6 +105,19 @@ def _may_stay_unlinked(result: Any, location_type: str) -> bool:
     return unlabeled and not is_axis_aligned_rectangle(geometry)
 
 
+def _drop_street_box(state: AgentState) -> None:
+    """Ignore a cached box of a street. A line, a point, and an editor's shape stay."""
+    cached = state.get("geocoding_result")
+    geometry = _geometry(cached)
+    if geometry is None or geometry["type"] not in ("Polygon", "MultiPolygon"):
+        return
+    if _is_editor_shape(cached) or _may_stay_unlinked(cached, "street_road"):
+        return
+    state["geocoding_result"] = None
+    state["geocoding_model"] = None
+    state["street_canonical_id"] = _canonical_id(cached)
+
+
 async def _look_up(state: AgentState, location_type: str) -> tuple[str, dict[str, Any] | None]:
     """The disposition and the link. An error in the lookup is raised, not read as "none"."""
     lookup = state.get("boundary_lookup")
@@ -126,6 +140,9 @@ async def _look_up(state: AgentState, location_type: str) -> tuple[str, dict[str
 async def link_area_boundary_node(state: AgentState) -> AgentState:
     """Decide the shape of an area before any geocoder is asked. Other types pass through."""
     location_type = (state.get("location_type") or "").strip().lower()
+    if location_type == "street_road":
+        _drop_street_box(state)
+        return state
     if not is_area_location_type(location_type):
         return state
     if state.get("geocoding_failure_reason") == "country_identity_unresolved":

@@ -117,7 +117,7 @@ def test_natural_country_filter_rejects_canada_when_us() -> None:
 
 def test_street_road_city_gate_skips_when_city_equals_street_name() -> None:
     road = StreetRoad(name="Missouri Route J", city="Missouri Route J", state="MO")
-    assert road._city_agrees({"pelias_locality": "Columbia", "pelias_county": "Boone"})
+    assert road._stated_city() == ""
 
 
 def test_natural_estimate_rejects_world_sized_bounding_box() -> None:

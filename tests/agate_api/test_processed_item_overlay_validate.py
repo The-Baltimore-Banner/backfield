@@ -71,3 +71,35 @@ def test_validate_user_added_location_geometry() -> None:
             }
         }
     )
+
+
+def _overlay(geometry: dict[str, object]) -> dict[str, object]:
+    return {"locations": {"by_anchor": {"a": {"geocode": {"result": {"geometry": geometry}}}}}}
+
+
+_LINE = [[-76.6, 39.2], [-76.6, 39.3]]
+
+
+@pytest.mark.parametrize(
+    "geometry",
+    [
+        {"type": "LineString", "coordinates": _LINE},
+        {"type": "MultiLineString", "coordinates": [_LINE, _LINE]},
+    ],
+)
+def test_validate_accepts_a_street(geometry: dict[str, object]) -> None:
+    validate_processed_item_overlay_geometry(_overlay(geometry))
+
+
+@pytest.mark.parametrize(
+    "geometry",
+    [
+        {"type": "LineString", "coordinates": [[0, 0]]},
+        {"type": "LineString", "coordinates": [[0, 0], [200, 0]]},
+        {"type": "MultiLineString", "coordinates": []},
+        {"type": "MultiLineString", "coordinates": _LINE},
+    ],
+)
+def test_validate_rejects_a_bad_line(geometry: dict[str, object]) -> None:
+    with pytest.raises(OverlayGeometryValidationError):
+        validate_processed_item_overlay_geometry(_overlay(geometry))

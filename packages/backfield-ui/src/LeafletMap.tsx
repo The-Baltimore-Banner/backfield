@@ -3,7 +3,7 @@ import type { MutableRefObject, ReactNode } from "react"
 import { createRoot, type Root } from "react-dom/client"
 import * as L from "leaflet"
 import { OSM_TILE_ATTRIBUTION, OSM_TILE_REFERRER_POLICY, OSM_TILE_URL } from "./mapTiles"
-import { CircleMarker, MapContainer, Marker, Polygon, Popup, Rectangle, TileLayer, useMap, useMapEvents } from "react-leaflet"
+import { CircleMarker, MapContainer, Marker, Polygon, Polyline, Popup, Rectangle, TileLayer, useMap, useMapEvents } from "react-leaflet"
 import "leaflet/dist/leaflet.css"
 
 type LngLat = [number, number] // [lng, lat]
@@ -15,6 +15,19 @@ type GeoJsonGeometry =
   | { type: "Point"; coordinates: [number, number] }
   | { type: "Polygon"; coordinates: [number, number][][] }
   | { type: "MultiPolygon"; coordinates: [number, number][][][] }
+  | { type: "LineString"; coordinates: [number, number][] }
+  | { type: "MultiLineString"; coordinates: [number, number][][] }
+
+/** Shapes the map can draw. Lines, such as streets, come in the `polygons` collection. */
+const DRAWABLE_TYPES = ["Point", "Polygon", "MultiPolygon", "LineString", "MultiLineString"]
+
+/** The separate lines of a street, or nothing for any other shape. */
+function lineParts(geometry: GeoJsonGeometry): [number, number][][] {
+  if (!Array.isArray(geometry.coordinates)) return []
+  if (geometry.type === "LineString") return [geometry.coordinates]
+  if (geometry.type === "MultiLineString") return geometry.coordinates
+  return []
+}
 
 type GeoJsonFeature<G extends GeoJsonGeometry = GeoJsonGeometry> = {
   type: "Feature"
@@ -180,7 +193,7 @@ function normalizeFeatureCollection(input: unknown): GeoJsonFeatureCollection {
     if (f.type !== "Feature") continue
     const geometry = f.geometry as any
     if (!geometry || typeof geometry !== "object") continue
-    if (geometry.type !== "Point" && geometry.type !== "Polygon" && geometry.type !== "MultiPolygon") continue
+    if (!DRAWABLE_TYPES.includes(geometry.type)) continue
     // Keep validation light here; rendering layer should be robust against odd rings.
     features.push(raw as GeoJsonFeature)
   }
@@ -223,6 +236,12 @@ function extractLatLngBounds(collections: GeoJsonFeatureCollection[], extraBound
           }
         }
         continue
+      }
+      for (const line of lineParts(g)) {
+        if (!Array.isArray(line)) continue
+        for (const coord of line) {
+          if (Array.isArray(coord) && coord.length >= 2) extend(coord[0], coord[1])
+        }
       }
       if (g.type === "MultiPolygon") {
         const polys = g.coordinates
@@ -1217,7 +1236,7 @@ export function LeafletMap({
     return normalizedPolygons.features
       .map((f) => {
         const g = f.geometry
-        if (g.type === "Polygon") return [f] as const
+        if (g.type === "Polygon") return [{ ...f, geometry: g }]
         if (g.type === "MultiPolygon") {
           const polys = g.coordinates
           if (!Array.isArray(polys)) return [] as const
@@ -1230,6 +1249,14 @@ export function LeafletMap({
       })
       .flat()
   }, [normalizedPolygons])
+
+  const linePaths = useMemo(
+    () =>
+      normalizedPolygons.features.flatMap((feature) =>
+        lineParts(feature.geometry).map((coordinates) => ({ feature, coordinates })),
+      ),
+    [normalizedPolygons],
+  )
 
   const previewLeafletBounds = useMemo(() => {
     if (!rectanglePreview) return null
@@ -1257,6 +1284,7 @@ export function LeafletMap({
   const hasAny =
     normalizedPoints.features.length > 0 ||
     polygonPaths.length > 0 ||
+    linePaths.length > 0 ||
     !!previewLeafletBounds ||
     !!editableLeafletBounds ||
     !!rectangleDraw?.enabled ||
@@ -1304,6 +1332,23 @@ export function LeafletMap({
       iconAnchor: [7, 7],
     })
   }, [editablePointCenter])
+
+  const clickHandlersFor = (feature: GeoJsonFeature) => ({
+    click: (e: any) => {
+      const latlng = e?.latlng
+      if (!latlng || !isFiniteNumber(latlng.lat) || !isFiniteNumber(latlng.lng)) return
+      if (showPopups) {
+        setPopup({
+          latlng: { lat: latlng.lat, lng: latlng.lng },
+          title: featureLabelOf(feature),
+          role: featureRoleOf(feature),
+          description: featureDescriptionOf(feature),
+          feature,
+        })
+      }
+      clickHandlerRef.current?.({ featureId: featureIdOf(feature), feature, latlng })
+    },
+  })
 
   if (!hasAny) {
     return (
@@ -1372,22 +1417,23 @@ export function LeafletMap({
               key={`${featureIdOf(feature) ?? "poly"}-${idx}`}
               positions={positions}
               pathOptions={{ color: "#1d4ed8", weight: 2, fillColor: "#3b82f6", fillOpacity: 0.2 }}
-              eventHandlers={{
-                click: (e: any) => {
-                  const latlng = e?.latlng
-                  if (!latlng || !isFiniteNumber(latlng.lat) || !isFiniteNumber(latlng.lng)) return
-                  if (showPopups) {
-                    setPopup({
-                      latlng: { lat: latlng.lat, lng: latlng.lng },
-                      title: featureLabelOf(feature),
-                      role: featureRoleOf(feature),
-                      description: featureDescriptionOf(feature),
-                      feature,
-                    })
-                  }
-                  clickHandlerRef.current?.({ featureId: featureIdOf(feature), feature, latlng })
-                },
-              }}
+              eventHandlers={clickHandlersFor(feature)}
+            />
+          )
+        })}
+
+        {linePaths.map(({ feature, coordinates }, idx) => {
+          if (!Array.isArray(coordinates)) return null
+          const positions = coordinates
+            .filter((c) => Array.isArray(c) && c.length >= 2 && isFiniteNumber(c[0]) && isFiniteNumber(c[1]))
+            .map((c) => [c[1], c[0]] as [number, number])
+          if (positions.length < 2) return null
+          return (
+            <Polyline
+              key={`${featureIdOf(feature) ?? "line"}-${idx}`}
+              positions={positions}
+              pathOptions={{ color: "#1d4ed8", weight: 4 }}
+              eventHandlers={clickHandlersFor(feature)}
             />
           )
         })}
@@ -1405,22 +1451,7 @@ export function LeafletMap({
               center={[lat, lng]}
               radius={6}
               pathOptions={{ color: "#ffffff", weight: 2, fillColor: "#ef4444", fillOpacity: 0.9 }}
-              eventHandlers={{
-                click: (e: any) => {
-                  const latlng = e?.latlng
-                  if (!latlng || !isFiniteNumber(latlng.lat) || !isFiniteNumber(latlng.lng)) return
-                  if (showPopups) {
-                    setPopup({
-                      latlng: { lat: latlng.lat, lng: latlng.lng },
-                      title: featureLabelOf(feature),
-                      role: featureRoleOf(feature),
-                      description: featureDescriptionOf(feature),
-                      feature,
-                    })
-                  }
-                  clickHandlerRef.current?.({ featureId: featureIdOf(feature), feature, latlng })
-                },
-              }}
+              eventHandlers={clickHandlersFor(feature)}
             />
           )
         })}

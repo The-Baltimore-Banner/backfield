@@ -111,7 +111,7 @@ class GeocodeAgentParams(BaseModel):
         default="",
         description=(
             "Provider model id for LLM geometry estimation when geocoders cannot resolve a "
-            "location (Overpass intersection helpers, street bounding boxes)"
+            "location (Overpass intersection helpers)"
         ),
     )
     routerModel: str = Field(

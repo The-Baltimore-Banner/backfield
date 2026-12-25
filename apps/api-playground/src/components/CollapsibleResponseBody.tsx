@@ -3,6 +3,10 @@ type JsonGeometry = {
   coordinates?: unknown
 }
 
+/** Shapes with many positions. A street is a line with up to a few hundred. */
+const COLLAPSIBLE_TYPES = ["Polygon", "MultiPolygon", "LineString", "MultiLineString"] as const
+type CollapsibleType = (typeof COLLAPSIBLE_TYPES)[number]
+
 type ResponseSegment =
   | { kind: "text"; text: string }
   | {
@@ -10,7 +14,7 @@ type ResponseSegment =
       text: string
       indentation: string
       propertyName: string
-      geometryType: "Polygon" | "MultiPolygon"
+      geometryType: CollapsibleType
       positionCount: number
       trailingComma: boolean
     }
@@ -55,7 +59,7 @@ function parseGeometryBlock(lines: string[], start: number): {
   end: number
   indentation: string
   propertyName: string
-  geometryType: "Polygon" | "MultiPolygon"
+  geometryType: CollapsibleType
   positionCount: number
   trailingComma: boolean
 } | null {
@@ -77,12 +81,13 @@ function parseGeometryBlock(lines: string[], start: number): {
 
   try {
     const geometry = JSON.parse(jsonText) as JsonGeometry
-    if (geometry.type !== "Polygon" && geometry.type !== "MultiPolygon") return null
+    const geometryType = COLLAPSIBLE_TYPES.find((type) => type === geometry.type)
+    if (!geometryType) return null
     return {
       end,
       indentation: opening[1],
       propertyName: opening[2],
-      geometryType: geometry.type,
+      geometryType,
       positionCount: countPositions(geometry.coordinates),
       trailingComma: lines[end].trimEnd().endsWith(","),
     }

@@ -1,6 +1,14 @@
 import { render } from "@testing-library/react"
-import { describe, expect, it } from "vitest"
+import { describe, expect, it, vi } from "vitest"
 import { LeafletMap, photonExtentToLeafletLatLngBounds } from "./LeafletMap"
+
+// jsdom has no SVG layout, so Leaflet cannot draw a path in it. The stand-in shows what it gets.
+vi.mock("react-leaflet", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("react-leaflet")>()),
+  Polyline: ({ positions }: { positions: unknown }) => (
+    <div data-testid="line">{JSON.stringify(positions)}</div>
+  ),
+}))
 
 describe("LeafletMap", () => {
   it("renders stable empty state for empty inputs", () => {
@@ -13,6 +21,23 @@ describe("LeafletMap", () => {
     const { getAllByText } = render(<LeafletMap points={bad} polygons={bad} />)
     // It may render empty-state after normalization; the key is “no crash”.
     expect(getAllByText("No geographic features.").length).toBeGreaterThan(0)
+  })
+
+  it.each([
+    ["LineString", [[-76.61, 39.28], [-76.61, 39.29]], ["[[39.28,-76.61],[39.29,-76.61]]"]],
+    [
+      "MultiLineString",
+      [[[-76.61, 39.28], [-76.61, 39.29]], [[-76.6, 39.28], [-76.6, 39.29]]],
+      ["[[39.28,-76.61],[39.29,-76.61]]", "[[39.28,-76.6],[39.29,-76.6]]"],
+    ],
+  ])("draws a street stored as a %s", (type, coordinates, drawn) => {
+    const street: any = {
+      type: "FeatureCollection",
+      features: [{ type: "Feature", properties: { id: "a" }, geometry: { type, coordinates } }],
+    }
+    const { container } = render(<LeafletMap points={null} polygons={street} fitToData />)
+    const lines = [...container.querySelectorAll("[data-testid=line]")]
+    expect(lines.map((line) => line.textContent)).toEqual(drawn)
   })
 
   it("renders with point editing enabled", () => {

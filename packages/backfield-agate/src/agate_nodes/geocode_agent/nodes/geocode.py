@@ -28,7 +28,7 @@ from ..models import (
     StreetRoad,
 )
 from ..models.point.address import is_mail_only_address
-from ..types import AgentState, normalized_geocode_hints
+from ..types import AgentState, AreaBoundaryOutcome, normalized_geocode_hints
 from .area_boundary import abstain_without_shape, link_area_boundary_node
 
 logger = logging.getLogger(__name__)
@@ -208,9 +208,7 @@ def _create_model(location_type: str, location_text: str, components: dict, stat
         city_name = components.get("city", "")
         state_info = components.get("state", {})
         state_abbr = state_info.get("abbr") if isinstance(state_info, dict) else ""
-        sr = StreetRoad(name=street_name, city=city_name, state=state_abbr, country=country_code)
-        sr._geocode_hints = _geocode_hints_for_context(state)
-        return sr
+        return StreetRoad(name=street_name, city=city_name, state=state_abbr, country=country_code)
 
     if location_type == "political_district":
         dist = components.get("district") if isinstance(components.get("district"), dict) else {}
@@ -689,12 +687,12 @@ async def orchestrate_external_geocode(state: AgentState) -> AgentState:
         geo_cfg = state.get("geographic_reasoning_ai_model_config_id")
         geo_est_lm = state.get("geographic_estimation_llm_model")
         geo_est_cfg = state.get("geographic_estimation_ai_model_config_id")
-        if isinstance(model, (Place, Address, Region, NaturalPlace, StreetRoad, Intersection)):
+        if isinstance(model, (Place, Address, Region, NaturalPlace, Intersection)):
             if geo_lm:
                 model._geographic_reasoning_llm_model = geo_lm
             if geo_cfg:
                 model._geographic_reasoning_ai_model_config_id = geo_cfg
-            if isinstance(model, (Intersection, Region, NaturalPlace, StreetRoad)):
+            if isinstance(model, (Intersection, Region, NaturalPlace)):
                 if geo_est_lm:
                     model._geographic_estimation_llm_model = geo_est_lm
                 if geo_est_cfg:
@@ -720,8 +718,6 @@ async def orchestrate_external_geocode(state: AgentState) -> AgentState:
                 geocode_kwargs["allow_web_search"] = allow_web
             if isinstance(model, NaturalPlace):
                 geocode_kwargs["allow_box"] = False
-            if isinstance(model, StreetRoad):
-                geocode_kwargs["original_text"] = state.get("original_text", "")
 
         result = await model.geocode(**geocode_kwargs)
 
@@ -730,6 +726,16 @@ async def orchestrate_external_geocode(state: AgentState) -> AgentState:
         if isinstance(model, NaturalPlace) and result is None and not model.search_failed:
             abstain_without_shape(state)
             return state
+        if isinstance(model, StreetRoad):
+            canonical_id = state.get("street_canonical_id")
+            if result is not None and canonical_id:
+                # The Stylebook record had only a box. The place is still that record.
+                result.result.confidence["canonical_id"] = canonical_id
+            elif result is None and model.abstention is not None and not model.search_failed:
+                state["area_boundary"] = AreaBoundaryOutcome(
+                    disposition=model.abstention, link=None, canonical_id=canonical_id
+                )
+                return state
 
         if isinstance(model, Place):
             search_audit: dict[str, Any] = {}

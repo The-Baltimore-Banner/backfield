@@ -19,9 +19,14 @@ from backfield_entities.geo.area_disposition import (
     ABSTAINED_AMBIGUOUS_BOUNDARY,
     ABSTAINED_NO_BOUNDARY,
     DISPOSITION_KEY,
+    STREET_ABSTENTIONS,
 )
 from backfield_entities.geo.boundary_lookup import visible_boundary_geometry
-from backfield_entities.geo.geometry_bind import geometry_bind_value, geometry_is_geography_safe
+from backfield_entities.geo.geometry_bind import (
+    assign_geojson_geometry_exact_kind,
+    geometry_bind_value,
+    geometry_is_geography_safe,
+)
 from backfield_entities.geo.geometry_kind import (
     GEOMETRY_KIND_BOUNDARY,
     normalize_geometry_kind,
@@ -74,6 +79,10 @@ _ADMIN_LOCATION_TYPES_DISAMBIGUATE_BY_NAME = frozenset(
 _STYLEBOOK_LOCATION_TYPES_DISAMBIGUATE_BY_NAME = (
     _FINE_GRAINED_LOCATION_TYPES_DISAMBIGUATE_BY_NAME | _ADMIN_LOCATION_TYPES_DISAMBIGUATE_BY_NAME
 )
+
+
+_LINE_GEOMETRY_TYPES = ("LineString", "MultiLineString")
+_POLYGON_GEOMETRY_TYPES = ("Polygon", "MultiPolygon")
 
 
 @dataclass(frozen=True)
@@ -276,7 +285,11 @@ def _delete_location_cache(
     query_text: str,
     location_type: str | None,
 ) -> None:
-    """Remove a previously accepted cache row after a review/rejection outcome."""
+    """Remove a previously accepted cache row.
+
+    This is for a review or rejection outcome, and for a street that has no line: the row can
+    still hold the street's old box.
+    """
     normalized_query = _normalize_name(query_text)
     if not normalized_query:
         return
@@ -475,6 +488,61 @@ def location_identities_for_entries(
         if fields.external_source and fields.external_id:
             external_identities.add((fields.external_source, fields.external_id))
     return fingerprints, external_identities
+
+
+def _replaces_street_box(bucket: str, entry: dict[str, Any]) -> bool:
+    """True when the entry is a new answer for a street: a line, or the decision to have no shape.
+
+    An entry in review is not an answer. The geocoder can be down, and then the older rows must
+    stay as they are.
+    """
+    if bucket == "needs_review" or str(entry.get("type") or "").lower() != "street_road":
+        return False
+    if entry.get(DISPOSITION_KEY) in STREET_ABSTENTIONS:
+        return True
+    geometry_json = _geometry_json_from_entry(entry)
+    return geometry_json is not None and geometry_json.get("type") in _LINE_GEOMETRY_TYPES
+
+
+def replaced_street_names(entries: Iterable[tuple[str, dict[str, Any]]]) -> set[str]:
+    """Normalized names of the streets whose older rows the entries' upserts can change."""
+    return {
+        _normalize_name(_display_name_for_place_entry(entry))
+        for bucket, entry in entries
+        if _replaces_street_box(bucket, entry)
+    }
+
+
+def _older_street_rows(
+    session: Session, *, project_id: int, normalized: str
+) -> list[SubstrateLocation]:
+    """Rows of the same street that hold a box or an editor's shape, locked.
+
+    A street used to be saved with the id of the box that a geocoder or a model made, so the
+    identity of the new line does not find these rows. A row with a Stylebook identity is left to
+    an entry with that identity. A row with an editor's shape comes first, so that the street
+    keeps that shape.
+    """
+    rows = session.exec(
+        select(SubstrateLocation)
+        .where(
+            col(SubstrateLocation.project_id) == project_id,
+            col(SubstrateLocation.location_type) == "street_road",
+            col(SubstrateLocation.normalized_name) == normalized,
+            col(SubstrateLocation.external_source).is_distinct_from("stylebook_location"),
+        )
+        .order_by(col(SubstrateLocation.id))
+        .with_for_update(key_share=True)
+        .execution_options(populate_existing=True)
+    ).all()
+    edited = [row for row in rows if substrate_has_editorial_geometry_override(row)]
+    boxed = [
+        row
+        for row in rows
+        if row.geometry_type in _POLYGON_GEOMETRY_TYPES
+        and not substrate_has_editorial_geometry_override(row)
+    ]
+    return [*edited, *boxed]
 
 
 def _iter_place_entries(places: dict[str, Any]) -> Iterable[tuple[str, dict[str, Any]]]:
@@ -716,6 +784,10 @@ def _apply_substrate_location_merge(
     drop_unlinked_shape: bool = False,
 ) -> None:
     now = _utcnow()
+    if location_type_str == "street_road" and substrate_has_editorial_geometry_override(loc):
+        # A street that was saved with no shape has the same identity as one in review. So an
+        # outage can find a row that an editor gave a shape, and must not clear it.
+        clear_geocode_identity = False
     loc.name = display_name
     loc.normalized_name = normalized
     loc.location_type = location_type_str or loc.location_type
@@ -966,6 +1038,28 @@ def _upsert_location(
         external_id=external_id,
         fingerprint=fingerprint,
     )
+    street_abstained = entry.get(DISPOSITION_KEY) in STREET_ABSTENTIONS
+    if update_existing and _replaces_street_box(bucket, entry):
+        older = _older_street_rows(session, project_id=project_id, normalized=normalized)
+        if loc is None and older:
+            loc = older[0]
+        for row in older:
+            if row is loc or substrate_has_editorial_geometry_override(row):
+                continue
+            assign_geojson_geometry_exact_kind(
+                session, row, geometry_json, kind=geometry_kind, boundary_id=None
+            )
+            row.geocode_type = geocode_type or row.geocode_type
+            row.formatted_address = formatted_address or row.formatted_address
+            row.source_details_json = {
+                **(row.source_details_json or {}),
+                DISPOSITION_KEY: entry.get(DISPOSITION_KEY),
+            }
+            row.updated_at = _utcnow()
+            session.add(row)
+    if street_abstained and loc is not None:
+        # An earlier line is not an estimate, so only a box goes away.
+        drop_unlinked_shape = loc.geometry_type in _POLYGON_GEOMETRY_TYPES
 
     details = {
         "graph_id": graph_id,
@@ -1045,7 +1139,7 @@ def _upsert_location(
             session.flush()
         else:
             loc = new_loc
-        if bucket != "needs_review":
+        if bucket != "needs_review" and not street_abstained:
             _upsert_location_cache(
                 session,
                 project_id=project_id,
@@ -1101,7 +1195,7 @@ def _upsert_location(
     )
     session.add(loc)
     session.flush()
-    if bucket != "needs_review":
+    if bucket != "needs_review" and not street_abstained:
         _upsert_location_cache(
             session,
             project_id=project_id,

@@ -388,14 +388,12 @@ def _build_model(case: dict[str, Any]) -> Any:
     if loc_type == "street_road":
         from agate_nodes.geocode_agent.models.area.street_road import StreetRoad
 
-        model = StreetRoad(
+        return StreetRoad(
             name=name,
             city=city or "",
             state=state_abbr or "",
             country=country or "US",
         )
-        model._geocode_hints = hints
-        return model
 
     if loc_type == "natural":
         from agate_nodes.geocode_agent.models.area.natural import NaturalPlace

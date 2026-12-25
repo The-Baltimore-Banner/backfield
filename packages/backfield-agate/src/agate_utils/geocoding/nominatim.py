@@ -10,6 +10,7 @@ import logging
 import os
 import threading
 import time
+from collections.abc import Sequence
 from typing import Any
 
 import requests
@@ -333,6 +334,8 @@ class NominatimGeocoder:
         language: str = "en",
         layer: str | None = None,
         dedupe: int | None = None,
+        polygon_geojson: bool = False,
+        exclude_place_ids: Sequence[str] = (),
     ) -> list[dict[str, Any]]:
         """
         Retrieve raw Nominatim search results for a query.
@@ -344,6 +347,8 @@ class NominatimGeocoder:
             extratags: Whether to include additional tags
             namedetails: Whether to include name translations/details
             language: Preferred language for results
+            polygon_geojson: Whether each result carries its real shape in ``geojson``
+            exclude_place_ids: OSM objects to leave out (``W123``), to get the next results
 
         Returns:
             List of raw result dictionaries (possibly empty). An empty list can also mean that
@@ -364,6 +369,10 @@ class NominatimGeocoder:
             params["layer"] = layer
         if dedupe is not None:
             params["dedupe"] = str(dedupe)
+        if polygon_geojson:
+            params["polygon_geojson"] = "1"
+        if exclude_place_ids:
+            params["exclude_place_ids"] = ",".join(exclude_place_ids)
 
         cache_key = search_cache_key(params)
         cached = get_cached_search(cache_key)

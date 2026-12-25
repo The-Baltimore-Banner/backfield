@@ -9,7 +9,7 @@ import math
 from typing import Any
 
 _MAX_POSITIONS = 4000
-_ALLOWED_TYPES = frozenset({"Point", "Polygon", "MultiPolygon"})
+_ALLOWED_TYPES = frozenset({"Point", "Polygon", "MultiPolygon", "LineString", "MultiLineString"})
 
 
 class OverlayGeometryValidationError(ValueError):
@@ -31,22 +31,26 @@ def _count_positions(coords: Any, depth: int) -> int:
     return n
 
 
-def _validate_ring(ring: list[Any], is_outer: bool) -> None:
-    if not isinstance(ring, list) or len(ring) < 1:
-        raise OverlayGeometryValidationError("polygon ring must be a non-empty coordinate array")
-    for pt in ring:
+def _validate_positions(positions: list[Any]) -> None:
+    for pt in positions:
         if (
             not isinstance(pt, list)
             or len(pt) < 2
             or not isinstance(pt[0], (int, float))
             or not isinstance(pt[1], (int, float))
         ):
-            raise OverlayGeometryValidationError("polygon ring points must be [lng, lat] pairs")
+            raise OverlayGeometryValidationError("coordinates must be [lng, lat] pairs")
         lng, lat = float(pt[0]), float(pt[1])
         if not math.isfinite(lng) or not math.isfinite(lat):
             raise OverlayGeometryValidationError("coordinates must be finite")
         if lng < -180.0 or lng > 180.0 or lat < -90.0 or lat > 90.0:
             raise OverlayGeometryValidationError("coordinates out of geographic bounds")
+
+
+def _validate_ring(ring: list[Any], is_outer: bool) -> None:
+    if not isinstance(ring, list) or len(ring) < 1:
+        raise OverlayGeometryValidationError("polygon ring must be a non-empty coordinate array")
+    _validate_positions(ring)
     if is_outer and len(ring) < 4:
         raise OverlayGeometryValidationError("polygon outer ring must have at least four positions")
 
@@ -55,7 +59,7 @@ def _validate_geometry_dict(g: dict[str, Any]) -> None:
     t = g.get("type")
     if not isinstance(t, str) or t not in _ALLOWED_TYPES:
         raise OverlayGeometryValidationError(
-            "geometry type must be Point, Polygon, or MultiPolygon",
+            "geometry type must be Point, LineString, MultiLineString, Polygon, or MultiPolygon",
         )
     coords = g.get("coordinates")
     npos = _count_positions(coords, 0)
@@ -70,6 +74,16 @@ def _validate_geometry_dict(g: dict[str, Any]) -> None:
             raise OverlayGeometryValidationError("coordinates must be finite")
         if lng < -180.0 or lng > 180.0 or lat < -90.0 or lat > 90.0:
             raise OverlayGeometryValidationError("coordinates out of geographic bounds")
+        return
+
+    if t in ("LineString", "MultiLineString"):
+        lines = [coords] if t == "LineString" else coords
+        if not isinstance(lines, list) or len(lines) < 1:
+            raise OverlayGeometryValidationError("MultiLineString must list at least one line")
+        for line in lines:
+            if not isinstance(line, list) or len(line) < 2:
+                raise OverlayGeometryValidationError("a line must have at least two positions")
+            _validate_positions(line)
         return
 
     if t == "Polygon":
