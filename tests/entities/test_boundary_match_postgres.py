@@ -51,7 +51,12 @@ from backfield_entities.public.article_geo_search import (
     match_articles_in_boundary,
     search_public_articles_by_geo,
 )
-from backfield_entities.public.location_geo_search import match_locations_in_boundary
+from backfield_entities.public.location_geo_search import (
+    PublicLocationGeoSearchMode,
+    PublicLocationGeoSearchParams,
+    match_locations_in_boundary,
+    search_public_locations_by_geo,
+)
 from backfield_entities.public.locations import PublicLocationSearchParams
 from sqlalchemy import func, text
 from sqlmodel import Session
@@ -676,3 +681,147 @@ def test_the_predicate_has_no_distance_tolerance() -> None:
 def test_the_location_alias_must_be_an_identifier() -> None:
     with pytest.raises(ValueError):
         boundary_match_join("sl; DROP TABLE x")
+
+
+# --- the search by point and radius -----------------------------------------------------------
+#
+# A linked state, county, or city matches a radius search only when the circle holds all of it.
+# Everything else matches by distance.
+
+_CITY_CENTER = (-76.7, 39.55)
+# A town of about half a mile by 0.7 miles. The circle around its corner holds a part of it.
+_TOWN = _multi(_ring(-76.71, 39.55, -76.70, 39.56))
+_TOWN_CORNER = (-76.70, 39.55)
+
+
+def _articles_near(
+    world: _World, center: tuple[float, float], radius_miles: float, **filters: object
+) -> set[int]:
+    items, _total = search_public_articles_by_geo(
+        world.session,
+        project_id=world.project_id,
+        params=PublicArticleGeoSearchParams(
+            mode=PublicArticleGeoSearchMode.point,
+            center_lng=center[0],
+            center_lat=center[1],
+            radius_miles=radius_miles,
+            **filters,  # type: ignore[arg-type]
+        ),
+    )
+    return {int(item.id) for item in items}
+
+
+def _canonicals_near(world: _World, center: tuple[float, float], radius_miles: float) -> list[str]:
+    items, _total = search_public_locations_by_geo(
+        world.session,
+        stylebook_id=world.stylebook_id,
+        project_id=world.project_id,
+        params=PublicLocationGeoSearchParams(
+            mode=PublicLocationGeoSearchMode.point,
+            center_lng=center[0],
+            center_lat=center[1],
+            radius_miles=radius_miles,
+        ),
+    )
+    return [str(item.id) for item in items]
+
+
+def _small_unit(world: _World, unit_type: str) -> str:
+    """Store the town's shape as ``unit_type`` and return its name in the world."""
+    name = f"small-{unit_type}"
+    world.boundary(world.layer(name, source=f"test-{uuid4().hex[:8]}"), unit_type, name, _TOWN)
+    return name
+
+
+@requires_postgres
+@pytest.mark.parametrize("extent", [None, "coextensive", "within_place"])
+def test_a_story_about_the_state_does_not_answer_a_small_radius(
+    world: _World, extent: str | None
+) -> None:
+    article_id = world.article(world.location(_STATE, link="state"), extent=extent)
+    assert article_id not in _articles_near(world, _CITY_CENTER, 2.0)
+    # The control: the same story is found when the circle holds the whole state.
+    assert article_id in _articles_near(world, (-76.5, 39.5), 100.0)
+
+
+@requires_postgres
+@pytest.mark.parametrize(
+    ("unit_type", "expected"),
+    [
+        ("state", False),
+        ("county", False),
+        ("city", False),
+        ("cdp", True),
+        ("neighborhood", True),
+    ],
+)
+def test_the_stored_unit_type_decides_and_not_the_size(
+    world: _World, unit_type: str, expected: bool
+) -> None:
+    """One small shape, crossed by the circle, under each unit type."""
+    name = _small_unit(world, unit_type)
+    article_id = world.article(world.location(_TOWN, link=name))
+    canonical_id = world.canonical(name, _TOWN, link=name)
+    assert (article_id in _articles_near(world, _TOWN_CORNER, 0.4)) is expected
+    assert (canonical_id in _canonicals_near(world, _TOWN_CORNER, 0.4)) is expected
+    # The control: every unit type matches when the circle holds the whole shape.
+    assert article_id in _articles_near(world, _TOWN_CORNER, 1.0)
+    assert canonical_id in _canonicals_near(world, _TOWN_CORNER, 1.0)
+
+
+@requires_postgres
+def test_a_neighborhood_near_the_center_still_matches(world: _World) -> None:
+    """The center is outside the neighborhood and less than a mile from it."""
+    article_id = world.article(world.location(_NEIGHBORHOOD, link="neighborhood"))
+    center = (-76.66, 39.53)
+    assert article_id in _articles_near(world, center, 1.0)
+    assert article_id not in _articles_near(world, center, 0.1)
+
+
+@requires_postgres
+def test_a_location_with_no_link_matches_by_distance(world: _World) -> None:
+    """The location type is a label from the text. Only the link says what the shape is."""
+    box = world.article(world.location(_STATE, location_type="state"))
+    point = world.article(world.location("POINT(-76.70 39.56)"))
+    canonical_id = world.canonical("unlinked", _STATE)
+    assert {box, point} <= _articles_near(world, _CITY_CENTER, 2.0)
+    assert canonical_id in _canonicals_near(world, _CITY_CENTER, 2.0)
+
+
+@requires_postgres
+def test_a_box_search_still_finds_the_state_around_it(world: _World) -> None:
+    article_id = world.article(world.location(_STATE, link="state"))
+    canonical_id = world.canonical("state", _STATE, link="state")
+    box = {"min_lng": -76.71, "min_lat": 39.54, "max_lng": -76.69, "max_lat": 39.56}
+    articles, _total = search_public_articles_by_geo(
+        world.session,
+        project_id=world.project_id,
+        params=PublicArticleGeoSearchParams(mode=PublicArticleGeoSearchMode.bbox, **box),
+    )
+    locations, _total = search_public_locations_by_geo(
+        world.session,
+        stylebook_id=world.stylebook_id,
+        project_id=world.project_id,
+        params=PublicLocationGeoSearchParams(mode=PublicLocationGeoSearchMode.bbox, **box),
+    )
+    assert article_id in {int(item.id) for item in articles}
+    assert canonical_id in {str(item.id) for item in locations}
+
+
+@requires_postgres
+def test_an_invalid_shape_does_not_fail_a_radius_search(world: _World) -> None:
+    """A stored ring can cross itself. One such row must not fail the whole search."""
+    crossed = "POLYGON((-76.71 39.54,-76.69 39.56,-76.69 39.54,-76.71 39.56,-76.71 39.54))"
+    article_id = world.article(world.location(crossed), extent="within_place")
+    assert article_id not in _articles_near(world, _CITY_CENTER, 0.5)
+    assert article_id in _articles_near(world, _CITY_CENTER, 2.0)
+
+
+@requires_postgres
+@pytest.mark.parametrize("radius_miles", [2900.0, 6000.0, 12500.0])
+def test_a_very_large_radius_still_finds_the_state(world: _World, radius_miles: float) -> None:
+    """PostGIS cannot draw a circle of this size, so the search must not depend on one."""
+    article_id = world.article(world.location(_STATE, link="state"), extent="within_place")
+    canonical_id = world.canonical("state", _STATE, link="state")
+    assert article_id in _articles_near(world, _CITY_CENTER, radius_miles)
+    assert canonical_id in _canonicals_near(world, _CITY_CENTER, radius_miles)

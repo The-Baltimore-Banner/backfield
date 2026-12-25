@@ -35,6 +35,11 @@ from backfield_entities.geo.boundary_match import (
     boundary_match_join,
     require_search_boundary,
 )
+from backfield_entities.geo.radius_match import (
+    MATCHES_BY_DISTANCE_SQL,
+    SEARCH_CIRCLE_SQL,
+    administrative_unit_join,
+)
 from backfield_entities.public.article_hub import (
     PublicArticleLocationOut,
     location_mentions_out_by_ids,
@@ -322,39 +327,29 @@ def _postgres_matching_pairs(
         # the center point itself. That measures geodesic distance on the WGS84
         # spheroid.
         #
-        # The proximity arm hands the radius to ST_DWithin as its distance, so
+        # The proximity test hands the radius to ST_DWithin as its distance, so
         # the search area is the centre point itself and the measurement is
         # geodesic on the WGS84 spheroid. That form also lets the geography
         # index do the work.
         #
-        # The containment arm needs a real polygon, because ST_CoveredBy
-        # against a bare point can never be true. ST_Buffer on a geography
-        # returns an inscribed polygon, so its edges sit slightly inside the
-        # radius asked for. Measured on PostGIS 3.6 at a 2-mile radius: 15.00 m
-        # inside at the middle of each edge at the default 32 sides, 0.47 m at
-        # quad_segs=32 (128 sides). Raising it further overshoots -- at 64 the
-        # edge lands 0.26 m OUTSIDE the true circle -- because the floor is set
-        # by the geography buffer's project/buffer/unproject round trip, not by
-        # segment count. So 32 is the sweet spot, and overshoot matters more
-        # than undershoot here: it would make containment too generous.
-        #
-        # (An earlier version of this comment said 13.3 m. That figure is wrong
-        # and does not reproduce at any radius or latitude tried; the closed
-        # form R*(1-cos(pi/32)) gives 15.50 m, just above the measurement.)
+        # The containment test needs a real polygon, SEARCH_CIRCLE_SQL. It applies to a
+        # within_place mention, and to every mention of a unit of government: see
+        # ``backfield_entities.geo.radius_match``.
         distance_sql = ":radius_meters"
-        contains_sql = "ST_CoveredBy(sl.geometry::geography, sa.area)"
-        area_cte = """
+        area_cte = (
+            """
         WITH search_area AS (
             SELECT ST_SetSRID(
                 ST_MakePoint(:center_lng, :center_lat), 4326
             )::geography AS geom,
-            ST_Buffer(
-                ST_SetSRID(ST_MakePoint(:center_lng, :center_lat), 4326)::geography,
-                :radius_meters,
-                32
-            ) AS area
+            """
+            + SEARCH_CIRCLE_SQL
+            + """ AS area
         )
         """
+        )
+        unit_join = administrative_unit_join("sl")
+        by_distance_sql = MATCHES_BY_DISTANCE_SQL
     else:
         assert params.min_lng is not None
         assert params.min_lat is not None
@@ -369,7 +364,9 @@ def _postgres_matching_pairs(
             }
         )
         distance_sql = "0"
-        # The containment arm compares GEOMETRIES here, not geographies, and
+        unit_join = ""
+        by_distance_sql = "true"
+        # The containment test below compares GEOMETRIES here, not geographies, and
         # that is deliberate. Cast to geography and the envelope's top and
         # bottom edges become great circles, which bow poleward of the
         # parallels the caller actually drew. Measured on PostGIS 3.6 at 39N: a
@@ -383,7 +380,6 @@ def _postgres_matching_pairs(
         # strictly tighter than the geography form, so containment stays a
         # subset of the ST_DWithin proximity arm above and cannot admit a row
         # that arm rejected.
-        contains_sql = "ST_CoveredBy(sl.geometry, sa.area)"
         area_cte = """
         WITH search_area AS (
             SELECT ST_SetSRID(
@@ -397,29 +393,42 @@ def _postgres_matching_pairs(
         )
         """
 
+    # Each location is tested once, and then joined to its mentions. The outline of a state has
+    # tens of thousands of points and thousands of mentions, so a test for each mention is slow.
     stmt = text(
         area_cte
         + """
+        , near_location AS MATERIALIZED (
+            SELECT sl.id, """
+        + by_distance_sql
+        + """ AS by_distance, """
+        + """ ST_CoveredBy(sl.geometry, sa.area) AS is_contained
+            FROM substrate_location sl
+            """
+        + unit_join
+        + """
+            CROSS JOIN search_area sa
+            WHERE sl.project_id = :project_id
+              AND sl.geometry IS NOT NULL
+              AND ST_DWithin(sl.geometry::geography, sa.geom, """
+        + distance_sql
+        + """)
+              """
+        + location_type_filter
+        + """
+        )
         SELECT lm.id AS mention_id, lm.article_id
         FROM substrate_location_mention lm
         INNER JOIN substrate_article a ON a.id = lm.article_id
-        INNER JOIN substrate_location sl ON sl.id = lm.location_id
-        CROSS JOIN search_area sa
+        INNER JOIN near_location nl ON nl.id = lm.location_id
         WHERE a.project_id = :project_id
           AND a.deleted = false
           AND lm.deleted = false
-          AND sl.geometry IS NOT NULL
-          AND ST_DWithin(sl.geometry::geography, sa.geom, """
-        + distance_sql
-        + """)
           AND (
-                lm.extent IS DISTINCT FROM :extent_within_place
-                OR """
-        + contains_sql
-        + """
+                nl.is_contained
+                OR (nl.by_distance AND lm.extent IS DISTINCT FROM :extent_within_place)
               )
         """
-        + location_type_filter
         + nature_filter
     )
     rows = session.exec(stmt.bindparams(**bind)).all()

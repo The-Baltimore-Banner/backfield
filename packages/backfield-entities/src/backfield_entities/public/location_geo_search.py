@@ -19,6 +19,11 @@ from backfield_entities.geo.boundary_match import (
     boundary_match_join,
     require_search_boundary,
 )
+from backfield_entities.geo.radius_match import (
+    MATCHES_BY_DISTANCE_SQL,
+    SEARCH_CIRCLE_SQL,
+    administrative_unit_join,
+)
 from backfield_entities.public.article_geo_search import (
     MILES_TO_METERS,
     _haversine_miles,
@@ -169,13 +174,22 @@ def _postgres_geo_ids(
         # out a row that the ordering would have ranked, so the two are now
         # consistent.
         distance_sql = ":radius_meters"
-        area_cte = """
+        area_cte = (
+            """
         WITH search_area AS (
             SELECT ST_SetSRID(
                 ST_MakePoint(:center_lng, :center_lat), 4326
-            )::geography AS geom
+            )::geography AS geom,
+            """
+            + SEARCH_CIRCLE_SQL
+            + """ AS area
         )
         """
+        )
+        unit_join = administrative_unit_join("slc")
+        unit_filter = (
+            f"AND ({MATCHES_BY_DISTANCE_SQL} OR ST_CoveredBy(slc.geometry, sa.area))"
+        )
         order_sql = """
         ORDER BY ST_Distance(
             slc.geometry::geography,
@@ -198,6 +212,8 @@ def _postgres_geo_ids(
             }
         )
         distance_sql = "0"
+        unit_join = ""
+        unit_filter = ""
         area_cte = """
         WITH search_area AS (
             SELECT ST_SetSRID(
@@ -228,6 +244,9 @@ def _postgres_geo_ids(
         + """
         SELECT slc.id
         FROM stylebook_location_canonical slc
+        """
+        + unit_join
+        + """
         CROSS JOIN search_area sa
         WHERE slc.stylebook_id = :stylebook_id
           AND slc.status = 'active'
@@ -236,6 +255,7 @@ def _postgres_geo_ids(
         + distance_sql
         + """)
         """
+        + unit_filter
         + location_type_filter
         + q_filter
         + order_sql

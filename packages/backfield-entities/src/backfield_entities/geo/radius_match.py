@@ -1,0 +1,62 @@
+"""SQL shared by the searches by point and radius.
+
+A radius search asks what is near a point. The distance from a point to a state that contains it
+is zero, so a distance test would return every story about Maryland for a small circle anywhere
+in Maryland. A location that is linked to a unit of government (a state, a county, or a city)
+therefore matches only when the whole unit is inside the circle. Every other location matches by
+distance.
+
+The stored unit type decides, and never the size of the shape: a town of half a square mile
+follows the same rule as a state. ``backfield_unit_type.is_administrative`` holds the answer. A
+Census designated place and a neighborhood are not units of government, so they match by
+distance. So does a location with no link, such as a box from before places were linked, because
+nothing says what the box stands for.
+"""
+
+from __future__ import annotations
+
+#: The circle as a polygon, for ``ST_CoveredBy``, which can never be true against a point.
+#:
+#: ``ST_Buffer`` on a geography returns an inscribed polygon, so its edges sit slightly inside
+#: the radius asked for. Measured on PostGIS 3.6 at a 2-mile radius: 15.00 m inside at the middle
+#: of each edge at the default 32 sides, and 0.47 m at quad_segs=32 (128 sides). At 64 the edge
+#: lands 0.26 m OUTSIDE the true circle, because the round trip of the geography buffer sets the
+#: floor and not the number of segments. An overshoot would make containment too generous, so 32
+#: is the best choice.
+#:
+#: The result is a geometry, so containment compares straight lines in degrees. On the 2026
+#: Maryland files that gives the same answer as geography for every unit and is about 200 times
+#: faster. At a 200-mile radius the two edges differ by about 4 m, and the polygon is already
+#: 97 m inside the circle there, so containment stays strict. A circle that crosses the 180th
+#: meridian is not a valid shape in degrees, so containment is not reliable there.
+#:
+#: Above 4,800 km (about 3,000 miles) the area is the whole world, so distance alone decides.
+#: ``ST_Buffer`` loses shape at that size: it leaves out Maryland at 6,000 miles from Baltimore,
+#: and raises an error at 12,000 miles.
+SEARCH_CIRCLE_SQL = """CASE
+                WHEN CAST(:radius_meters AS double precision) > 4800000
+                    THEN ST_MakeEnvelope(-180, -90, 180, 90, 4326)
+                ELSE ST_Buffer(
+                    ST_SetSRID(ST_MakePoint(:center_lng, :center_lat), 4326)::geography,
+                    :radius_meters,
+                    32
+                )::geometry
+            END"""
+
+
+def administrative_unit_join(location_alias: str) -> str:
+    """Joins that add the unit type ``ut`` of a linked location, or NULLs when it has no link.
+
+    ``location_alias`` is a table alias in the caller's SQL, never input from a request.
+    """
+    if not location_alias.isidentifier():
+        raise ValueError(f"Not a table alias: {location_alias!r}")
+    return f"""
+        LEFT JOIN backfield_boundary bd ON bd.id = {location_alias}.boundary_id
+        LEFT JOIN backfield_unit_type ut ON ut.key = bd.unit_type
+    """
+
+
+#: True when distance decides. ``IS NOT TRUE`` keeps a location with no link, whose value is
+#: NULL. ``NOT ut.is_administrative`` would drop it.
+MATCHES_BY_DISTANCE_SQL = "ut.is_administrative IS NOT TRUE"
