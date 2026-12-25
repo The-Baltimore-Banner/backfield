@@ -125,6 +125,18 @@ A shared name can give the wrong unit. In Maryland, Bel Air, Chevy Chase, and Qu
 
 The public article and location routes return no `geometry_json` for a linked place. They return its `geometry_type`. The cleanup routes return the outline, because an edit needs the values before and after.
 
+## The map cell of a place
+
+Each location stores one H3 cell, not a set of cells that covers it. The cell counts add a place to the one cell that its cell rolls up to. `packages/backfield-entities/src/backfield_entities/geo/h3_index.py` chooses the cell from the shape alone:
+
+- **An outline** (a valid Polygon or MultiPolygon that is not a rectangle) gets the cell of its centroid. When the centroid is outside the shape, it gets the cell of an interior point. This covers a crescent, a hole, and a gap between islands. The rule applies to every outline, also one that an editor drew.
+- **A rectangle, a line, and an invalid shape** get the cell of the center of their bounding box.
+- **The resolution** comes from the size of the bounding box in both cases. It decides the zoom levels at which a place is counted.
+
+The point is inside the outline. The center of the cell can be outside it, because a cell is often larger than the place. The cell of Baltimore County has its center in Baltimore city.
+
+A stored cell does not change until the shape is written again.
+
 ## Loading TIGER/Line
 
 `backfield boundaries load-tiger --state 24 --vintage 2026 --dir <directory>` loads the states, counties, and places of one state. The directory must hold `tl_<year>_us_state.zip`, `tl_<year>_us_county.zip`, and `tl_<year>_<state>_place.zip`, as the Census Bureau publishes them. The command does not download them; when a file is missing, it prints the file's URL. `--dry-run` loads, prints the review, and rolls back. `--json` prints the result as JSON.

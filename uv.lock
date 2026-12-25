@@ -507,6 +507,7 @@ dependencies = [
     { name = "number-parser" },
     { name = "pydantic", version = "2.12.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.15'" },
     { name = "pydantic", version = "2.14.4", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.15'" },
+    { name = "shapely" },
     { name = "sqlmodel" },
 ]
 
@@ -517,6 +518,7 @@ requires-dist = [
     { name = "h3", specifier = ">=4.3.1" },
     { name = "number-parser", specifier = ">=0.3.2,<0.4" },
     { name = "pydantic", specifier = ">=2.0.0" },
+    { name = "shapely", specifier = ">=2.0.0" },
     { name = "sqlmodel", specifier = ">=0.0.16" },
 ]
 

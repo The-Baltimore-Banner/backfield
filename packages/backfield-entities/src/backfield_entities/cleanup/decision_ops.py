@@ -47,6 +47,7 @@ from backfield_entities.entities.person.persist import (
     materialize_new_canonical_and_link as materialize_person,
 )
 from backfield_entities.geo.geometry_bind import GeometryBindError, assign_geojson_geometry
+from backfield_entities.geo.h3_index import apply_h3_fields
 
 LINKED_EXISTING_REASON = "linked_manual_accept_existing"
 LINKED_NEW_REASON = "linked_manual_accept_create_new"
@@ -284,6 +285,7 @@ def _create_location(
     comps = place_extract_components_from_entry(loc, None)
     jur = stylebook_jurisdiction_fields_from_components(comps)
     dfields = stylebook_district_fields_from_components(comps)
+    h3_cell, h3_resolution = apply_h3_fields(geometry_json=gj)
     canon = StylebookLocationCanonical(
         stylebook_id=stylebook_id,
         label=label,
@@ -297,6 +299,8 @@ def _create_location(
         geometry=canon_geometry,
         geometry_kind=None if bind_body_geometry else loc.geometry_kind,
         boundary_id=None if bind_body_geometry else loc.boundary_id,
+        h3_cell=h3_cell,
+        h3_resolution=h3_resolution,
         country_code=jur["country_code"],
         subdivision_code=jur["subdivision_code"],
         city_name=jur["city_name"],
