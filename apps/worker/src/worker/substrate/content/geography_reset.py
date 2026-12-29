@@ -22,6 +22,8 @@ class ArticleGeographyReplaceStats:
     kept_location_ids: frozenset[int] = frozenset()
     #: How many of the cleared mentions had a place with a shape.
     geometry_cleared: int = 0
+    #: How many of the kept mentions had a place with a shape.
+    geometry_kept: int = 0
 
 
 def replace_machine_geography_for_article(
@@ -58,6 +60,7 @@ def replace_machine_geography_for_article(
     geometry_cleared = count_article_geometry(
         session, article_id=article_id, except_location_ids=kept_location_ids
     )
+    geometry_kept = count_article_geometry(session, article_id=article_id) - geometry_cleared
     affected_location_ids: set[int] = set()
     cleared = 0
     for mention in mentions:
@@ -81,4 +84,5 @@ def replace_machine_geography_for_article(
         substrates_disposed=disposed,
         kept_location_ids=frozenset(kept_location_ids),
         geometry_cleared=geometry_cleared,
+        geometry_kept=geometry_kept,
     )

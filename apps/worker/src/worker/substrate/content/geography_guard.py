@@ -152,6 +152,7 @@ def assert_geography_retained(
     article_id: int,
     before: int,
     kept_location_ids: Collection[int] = (),
+    kept_geometry: int = 0,
     named_location_ids: Collection[int] = (),
 ) -> GeographyRetention:
     """Re-count after the persist and raise if too much geometry went missing.
@@ -161,6 +162,7 @@ def assert_geography_retained(
     ``kept_location_ids`` are the places that the replace left on the article because of an
     editor. ``before`` must not include them, and they are not counted here. Otherwise their
     shapes hide a failed geocoder, and a run with no places does not look like one.
+    ``kept_geometry`` is how many of them had a shape. One that lost its shape counts as cleared.
     ``named_location_ids`` are the places that the new run has. A kept place that the run names, and
     that has no shape without a decision, shows that the run is not one with no places.
     """
@@ -168,6 +170,8 @@ def assert_geography_retained(
     mentions, after, decided = _count_article_places(
         session, article_id=article_id, except_location_ids=kept_location_ids
     )
+    _, all_shaped, all_decided = _count_article_places(session, article_id=article_id)
+    before += max(0, kept_geometry - (all_shaped + all_decided - after - decided))
     retention = GeographyRetention(
         article_id=int(article_id), before=int(before), after=after, retain_ratio=ratio
     )

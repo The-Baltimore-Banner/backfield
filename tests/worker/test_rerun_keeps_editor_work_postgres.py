@@ -116,6 +116,19 @@ class _Desk:
         )
         assert changed.rowcount == 1
 
+    def association(self, name: str) -> tuple[Any, ...]:
+        """The role, the nature, and the marks of an editor, in the first story."""
+        return tuple(
+            self.sql(
+                "SELECT m.role_in_story, m.nature, m.edited, m.added "
+                "FROM substrate_location_mention m JOIN substrate_location l "
+                "ON l.id = m.location_id JOIN substrate_article a ON a.id = m.article_id "
+                "WHERE l.project_id = :p AND l.name = :name AND a.url = :url AND NOT m.deleted",
+                name=name,
+                url=self.story.url,
+            ).one()
+        )
+
     def run(self, *places: dict[str, Any], policy: str = "replace", url: str | None = None) -> Any:
         result = self.story.save(policy=policy, url=url, places=list(places))
         return next(row for row in result.domain_summaries if row.domain == "places")
@@ -234,8 +247,9 @@ def test_a_place_that_the_editor_removed_comes_back_as_a_machine_place(
     desk.run(_HILL, policy="smart_merge")
     desk.run(_HILL, policy="smart_merge", url=desk.other_url)
     desk.mark("Hill", "added = true, edited = true, deleted = true")
-    desk.run(_HILL, policy=policy)
-    assert desk.story.live() == ["Hill"]
+    bare = {key: value for key, value in _HILL.items() if key not in ("role_in_story", "nature")}
+    desk.run(bare, policy=policy)
+    assert desk.association("Hill") == (None, None, False, False)
     desk.run(_LAKE, policy=policy)
     assert desk.story.live() == ["Lake"]
 
@@ -246,11 +260,7 @@ def test_a_replace_updates_a_kept_place_that_the_new_run_names(desk: _Desk) -> N
     desk.mark("Hill", "edited = true, role_in_story = 'Old role'")
     summary = desk.run({**_HILL, "role_in_story": "New role"})
     assert desk.story.live() == ["Hill"]
-    role, edited = desk.sql(
-        "SELECT m.role_in_story, m.edited FROM substrate_location_mention m "
-        "JOIN substrate_location l ON l.id = m.location_id WHERE l.project_id = :p"
-    ).one()
-    assert (role, edited) == ("New role", True)
+    assert desk.association("Hill") == ("New role", "primary", True, False)
     assert (summary.added, summary.updated, summary.removed, summary.preserved) == (0, 1, 1, 0)
 
 
@@ -292,6 +302,18 @@ def test_a_failed_geocoder_is_seen_when_the_run_names_only_a_kept_place(
     before = desk.story.rows()
     with pytest.raises(DestructiveGeographyReplaceBlocked, match=r"2 geometry.* to 0"):
         desk.run(hill)
+    assert desk.story.rows() == before
+
+
+def test_a_replace_that_would_clear_the_shape_of_a_kept_place_is_refused(desk: _Desk) -> None:
+    """The boundary of the new result was removed before the save. That does not excuse a loss."""
+    desk.run(_HILL, _DALE, policy="smart_merge")
+    desk.mark("Hill", "edited = true")
+    before = desk.story.rows()
+    result = {"id": _HILL["geocode"]["result"]["id"], "boundary_id": 2**31 - 1}
+    gone = {**_HILL, "geocode": {"geocode_type": "boundary_store", "result": result}}
+    with pytest.raises(DestructiveGeographyReplaceBlocked, match=r"2 geometry.* to 0"):
+        desk.run(gone)
     assert desk.story.rows() == before
 
 
@@ -364,9 +386,6 @@ def test_a_smart_merge_keeps_what_an_editor_saves_on_a_place_that_it_names(desk:
         "UPDATE substrate_location_mention SET edited = true, role_in_story = 'Scene' "
         "WHERE location_id = :id"
     )
-    _rerun_while_an_editor_saves(desk, save, lambda: desk.run(_HILL, policy="smart_merge"))
-    role = desk.sql(
-        "SELECT m.role_in_story FROM substrate_location_mention m "
-        "JOIN substrate_location l ON l.id = m.location_id WHERE l.project_id = :p"
-    ).scalar_one()
-    assert role == "Scene"
+    hill = {**_HILL, "role_in_story": "Machine role"}
+    _rerun_while_an_editor_saves(desk, save, lambda: desk.run(hill, policy="smart_merge"))
+    assert desk.association("Hill") == ("Scene", "primary", True, False)

@@ -466,8 +466,9 @@ def _upsert_mention_and_occurrence(
             session.flush()
             return
         if mention.deleted:
-            # The editor's association is gone. This one is from the machine.
+            # The old association is gone. This one is from the machine, and has only its values.
             mention.edited = mention.added = False
+            mention.role_in_story = mention.nature = mention.review_data_json = None
         mention.deleted = False
         mention.role_in_story = role_str or mention.role_in_story
         mention.nature = nature_str or mention.nature
