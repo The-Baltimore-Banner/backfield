@@ -102,7 +102,10 @@ def _cache_row_answer_id(row: SubstrateLocationCache) -> str | None:
     """
     payload = row.response_payload_json
     result = payload.get("geocode_result") if isinstance(payload, dict) else None
-    raw = result.get("id") if isinstance(result, dict) else None
+    result = result if isinstance(result, dict) else {}
+    # A street line of a Stylebook record has the id of the line and the id of the record.
+    canonical_id = result.get("canonical_id")
+    raw = f"stylebook:{canonical_id}" if canonical_id else result.get("id")
     answer_id = str(raw).strip() if raw is not None else ""
     external_id = row.external_id or ""
     if answer_id and (external_id == answer_id or external_id.startswith(f"{answer_id}:")):
@@ -112,10 +115,10 @@ def _cache_row_answer_id(row: SubstrateLocationCache) -> str | None:
 
 def _cached_canonical_id(row: SubstrateLocationCache) -> str | None:
     """The Stylebook record that the row was answered from, or None."""
-    if row.external_source != "stylebook_location":
+    source, _, canonical_id = (_cache_row_answer_id(row) or "").partition(":")
+    if row.external_source != "stylebook_location" or source != "stylebook":
         return None
-    parts = (row.external_id or "").split(":")
-    return parts[1] if len(parts) > 1 and parts[1] else None
+    return canonical_id.partition(":")[0] or None
 
 
 def _is_active_canonical(session: Session, canonical_id: str, stylebook_id: int | None) -> bool:
@@ -139,9 +142,8 @@ def _substrate_cache_row_to_cache_match_dict(
     boundaries: list[dict[str, Any]] = [dict(gj)] if gj else []
     gt = str(row.geometry_type or (gj.get("type") if gj else "Polygon"))
     rid = int(row.id)  # type: ignore[arg-type]
-    canonical_id = _cached_canonical_id(row)
     return {
-        "id": f"stylebook:{canonical_id}" if canonical_id else _cache_row_answer_id(row) or rid,
+        "id": _cache_row_answer_id(row) or rid,
         "label": row.location_name,
         "name": row.location_name,
         "boundaries": boundaries,

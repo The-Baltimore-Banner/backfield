@@ -201,10 +201,67 @@ def test_a_cached_stylebook_answer_needs_an_active_record(stories: _Stories, sta
     assert len(stories.places()) == 1
 
 
-def test_a_row_that_a_cached_answer_changed_keeps_its_own_number(stories: _Stories) -> None:
-    """Older versions wrote the number of the row over the id. A place was saved with it."""
-    stories.save("https://e.test/1", _answer("7"), name=_STREET, kind="address")
+def test_a_place_that_was_removed_comes_back_with_its_id(stories: _Stories) -> None:
+    stories.save("https://e.test/1", _answer("one"), name=_STREET, kind="address")
+    [place] = stories.places()
+    external_id = place.external_id
+    cache_row = stories.session.exec(select(SubstrateLocationCache)).one()
+    cached = _row(cache_row)
+    # Its last story does not name it any more.
+    other = _answer("two", address="1 Elm St, Springfield, IL, USA")
+    stories.save("https://e.test/1", other, name="1 Elm St, Springfield, IL", kind="address")
+    assert external_id not in [p.external_id for p in stories.places()]
+
     answer = stories.cached(name=_STREET, kind="address")
     assert answer is not None
     stories.save("https://e.test/2", answer, name=_STREET, kind="address")
-    assert len(stories.places()) == 1
+    assert external_id in [p.external_id for p in stories.places()]
+    stories.session.refresh(cache_row)
+    assert _row(cache_row) == cached
+
+
+def test_a_cached_answer_does_not_replace_a_newer_shape(stories: _Stories) -> None:
+    stories.save("https://e.test/1", _answer("one"), name=_STREET, kind="address")
+    [place] = stories.places()
+    newer = {"type": "Point", "coordinates": [-89.7, 39.9]}
+    place.geometry_json = newer
+    stories.session.add(place)
+    stories.session.commit()
+
+    answer = stories.cached(name=_STREET, kind="address")
+    assert answer is not None
+    stories.save("https://e.test/2", answer, name=_STREET, kind="address")
+    [place] = stories.places()
+    assert place.geometry_json == newer
+
+
+def test_a_row_with_its_own_number_as_id_keeps_its_place(stories: _Stories) -> None:
+    """Older versions wrote the number of the row over the id, and saved a place with it."""
+    stories.save("https://e.test/1", _answer("first"), name=_STREET, kind="address")
+    [place] = stories.places()
+    cache_row = stories.session.exec(select(SubstrateLocationCache)).one()
+    number = cache_row.id
+    damaged_id = str(place.external_id).replace("first", str(number))
+    for row in (place, cache_row):
+        row.external_id = damaged_id
+        row.geocode_type = "cache"
+        stories.session.add(row)
+    cache_row.response_payload_json = {"geocode_result": {"id": number}}
+    stories.session.commit()
+
+    answer = stories.cached(name=_STREET, kind="address")
+    assert answer is not None
+    stories.save("https://e.test/2", answer, name=_STREET, kind="address")
+    assert [p.external_id for p in stories.places()] == [damaged_id]
+
+
+def test_a_newer_answer_does_not_get_the_id_of_an_older_one(stories: _Stories) -> None:
+    """An answer with no id leaves the older id on the row."""
+    stories.save("https://e.test/1", _answer("first"), name=_STREET, kind="address")
+    cache_row = stories.session.exec(select(SubstrateLocationCache)).one()
+    cache_row.external_source = "stylebook_location"
+    cache_row.external_id = "stylebook:old-record:main-st"
+    stories.session.add(cache_row)
+    stories.session.commit()
+    answer = stories.cached(name=_STREET, kind="address")
+    assert answer is not None and answer.result.id == cache_row.id
