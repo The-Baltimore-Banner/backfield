@@ -2943,6 +2943,7 @@ def test_replace_article_geography_disposes_orphan_linked_substrate_without_requ
         mention = SubstrateLocationMention(
             article_id=aid,
             location_id=lid,
+            source_kind="agate_geocode",
             deleted=False,
         )
         session.add(mention)
@@ -2996,8 +2997,12 @@ def test_replace_article_geography_keeps_substrate_when_other_stories_mention() 
         session.commit()
         session.refresh(loc)
         lid = int(loc.id)
-        session.add(SubstrateLocationMention(article_id=aid_a, location_id=lid, deleted=False))
-        session.add(SubstrateLocationMention(article_id=aid_b, location_id=lid, deleted=False))
+        for article_id in (aid_a, aid_b):
+            session.add(
+                SubstrateLocationMention(
+                    article_id=article_id, location_id=lid, source_kind="agate_geocode"
+                )
+            )
         session.commit()
 
         stats = replace_machine_geography_for_article(

@@ -227,6 +227,19 @@ def test_a_replace_does_not_bring_back_a_place_that_the_editor_removed(desk: _De
     assert desk.story.live() == ["Lake"]
 
 
+@pytest.mark.parametrize("policy", ["replace", "smart_merge"])
+def test_a_place_that_the_editor_removed_comes_back_as_a_machine_place(
+    desk: _Desk, policy: str
+) -> None:
+    desk.run(_HILL, policy="smart_merge")
+    desk.run(_HILL, policy="smart_merge", url=desk.other_url)
+    desk.mark("Hill", "added = true, edited = true, deleted = true")
+    desk.run(_HILL, policy=policy)
+    assert desk.story.live() == ["Hill"]
+    desk.run(_LAKE, policy=policy)
+    assert desk.story.live() == ["Lake"]
+
+
 def test_a_replace_updates_a_kept_place_that_the_new_run_names(desk: _Desk) -> None:
     """As for people and organizations: the association stays, with the values of the new run."""
     desk.run(_HILL, _DALE, policy="smart_merge")
@@ -262,11 +275,20 @@ def test_kept_places_do_not_hide_a_failed_geocoder(desk: _Desk) -> None:
     assert desk.story.rows() == before
 
 
-def test_a_failed_geocoder_is_seen_when_the_run_names_only_a_kept_place(desk: _Desk) -> None:
+@pytest.mark.parametrize("decided", [True, False])
+def test_a_failed_geocoder_is_seen_when_the_run_names_only_a_kept_place(
+    desk: _Desk, decided: bool
+) -> None:
     """The run is not empty, so the loss of the other shapes is not a decision to clear them."""
     hill = _place("Hill", None)
+    if decided:
+        hill["geocode_disposition"] = "abstained_no_boundary"
     desk.run(hill, _DALE, _LAKE, policy="smart_merge")
     desk.mark("Hill", "added = true")
+    if decided:
+        desk.run(hill)
+        assert desk.story.live() == ["Hill"]
+        return
     before = desk.story.rows()
     with pytest.raises(DestructiveGeographyReplaceBlocked, match=r"2 geometry.* to 0"):
         desk.run(hill)
@@ -283,7 +305,8 @@ def test_a_smart_merge_with_no_places_changes_nothing(desk: _Desk) -> None:
 
 
 _SAVES = {
-    "shape": "UPDATE substrate_location SET source_details_json = (source_details_json::jsonb "
+    "shape": "UPDATE substrate_location SET geometry = ST_GeomFromText('POINT(-76.9 39.9)', 4326), "
+    "source_details_json = (source_details_json::jsonb "
     """|| '{"geometry_editorial_override": true}')::json WHERE id = :id""",
     "association": "UPDATE substrate_location_mention SET edited = true WHERE location_id = :id",
 }
@@ -328,6 +351,10 @@ def test_a_rerun_sees_what_an_editor_saves_at_the_same_time(
     desk.run(_HILL, policy="smart_merge")
     _rerun_while_an_editor_saves(desk, _SAVES[work], lambda: desk.run(_LAKE, policy=policy))
     assert desk.names() == ["Hill", "Lake"]
+    place = desk.place("Hill")
+    assert place is not None
+    shape = ("POINT(-76.9 39.9)", "true") if work == "shape" else ("POINT(-76.51 39.21)", None)
+    assert (place[1], place[-1]) == shape
     assert desk.story.live() == (["Lake"] if work == "shape" else ["Hill", "Lake"])
 
 

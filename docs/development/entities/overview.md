@@ -228,8 +228,8 @@ The mark also keeps the saved place when no story names it anymore. When a story
 new result does not have the place, `smart_merge` and `replace` remove the place from the story,
 unless an editor added or changed it there. They delete a saved place that no other story uses, but
 not one with the mark. That place stays with its shape and its Stylebook link, and it has no story
-until a later one names it. An editor can still delete it. A result with no places at all clears the
-story with `replace`, and changes nothing with `smart_merge`.
+until a later one names it. An editor can still delete it. A result with no places at all
+removes every place that no editor added or changed with `replace`, and nothing with `smart_merge`.
 
 An older version did not set the mark when an editor drew a shape. A later story can still replace
 such a shape. To protect one, change its shape and save it. No column records who wrote a shape. But
