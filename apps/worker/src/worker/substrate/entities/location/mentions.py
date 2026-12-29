@@ -278,6 +278,7 @@ def retire_stale_article_mentions_for_rerun(
             continue
         if mention_is_from_an_editor(mention):
             continue
+        suppress_system_occurrences(session, mention_id=int(mention.id))  # type: ignore[arg-type]
         mention.deleted = True
         mention.updated_at = now
         session.add(mention)
@@ -337,12 +338,12 @@ def dispose_orphan_substrates_after_retired_mentions(
     return disposed
 
 
-def _suppress_prior_system_occurrences_for_mention(
+def suppress_system_occurrences(
     session: Session,
     *,
     mention_id: int,
 ) -> None:
-    """Soft-delete all prior system extraction occurrences before re-ingesting a fresh set."""
+    """Soft-delete the system extraction occurrences of a mention that is retired or saved again."""
     rows = session.exec(
         select(SubstrateLocationMentionOccurrence).where(
             col(SubstrateLocationMentionOccurrence.location_mention_id) == mention_id,
@@ -485,7 +486,7 @@ def _upsert_mention_and_occurrence(
         session.add(mention)
         session.flush()
 
-    _suppress_prior_system_occurrences_for_mention(
+    suppress_system_occurrences(
         session,
         mention_id=int(mention.id),
     )

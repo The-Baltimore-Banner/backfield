@@ -295,7 +295,7 @@ def _persist_pass(
             article_id=int(article.id),
             before=replace_stats.geometry_cleared,
             kept_location_ids=replace_stats.kept_location_ids,
-            kept_geometry=replace_stats.geometry_kept,
+            kept_with_shape=replace_stats.kept_with_shape,
             named_location_ids=named_location_ids,
         )
     if replace_stats is not None and (

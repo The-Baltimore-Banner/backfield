@@ -7,10 +7,11 @@ from dataclasses import dataclass
 from backfield_db import SubstrateLocationMention
 from sqlmodel import Session, col, select
 
-from worker.substrate.content.geography_guard import count_article_geometry
+from worker.substrate.content.geography_guard import places_of_article
 from worker.substrate.entities.location.mentions import (
     dispose_orphan_substrates_after_retired_mentions,
     mention_is_from_an_editor,
+    suppress_system_occurrences,
 )
 
 
@@ -22,8 +23,8 @@ class ArticleGeographyReplaceStats:
     kept_location_ids: frozenset[int] = frozenset()
     #: How many of the cleared mentions had a place with a shape.
     geometry_cleared: int = 0
-    #: How many of the kept mentions had a place with a shape.
-    geometry_kept: int = 0
+    #: The kept places that had a shape.
+    kept_with_shape: frozenset[int] = frozenset()
 
 
 def replace_machine_geography_for_article(
@@ -57,10 +58,11 @@ def replace_machine_geography_for_article(
         for mention in mentions
         if not mention.deleted and mention_is_from_an_editor(mention)
     }
-    geometry_cleared = count_article_geometry(
-        session, article_id=article_id, except_location_ids=kept_location_ids
-    )
-    geometry_kept = count_article_geometry(session, article_id=article_id) - geometry_cleared
+    with_shape = {
+        place.location_id
+        for place in places_of_article(session, article_id=article_id)
+        if place.has_shape
+    }
     affected_location_ids: set[int] = set()
     cleared = 0
     for mention in mentions:
@@ -68,6 +70,7 @@ def replace_machine_geography_for_article(
             continue
         if not mention.deleted:
             cleared += 1
+            suppress_system_occurrences(session, mention_id=int(mention.id))  # type: ignore[arg-type]
         mention.deleted = True
         session.add(mention)
         affected_location_ids.add(int(mention.location_id))
@@ -83,6 +86,6 @@ def replace_machine_geography_for_article(
         mentions_cleared=cleared,
         substrates_disposed=disposed,
         kept_location_ids=frozenset(kept_location_ids),
-        geometry_cleared=geometry_cleared,
-        geometry_kept=geometry_kept,
+        geometry_cleared=len(with_shape - kept_location_ids),
+        kept_with_shape=frozenset(with_shape & kept_location_ids),
     )

@@ -179,6 +179,13 @@ def test_a_drawn_shape_survives_a_rerun(desk: _Desk, policy: str, named_again: b
         assert desk.place("Hill") == drawn
         assert desk.story.live() == [place["id"] for place in again]
         assert desk.place("Dale") is None
+        evidence = desk.sql(
+            "SELECT bool_or(NOT o.suppressed) FROM substrate_location_mention_occurrence o "
+            "JOIN substrate_location_mention m ON m.id = o.location_mention_id "
+            "WHERE m.location_id = :id",
+            id=drawn[0],
+        ).scalar_one()
+        assert evidence is named_again
     # The next story that names the place finds it, with the shape.
     desk.run(_HILL, policy="smart_merge", url=desk.other_url)
     assert desk.place("Hill") == drawn
@@ -307,8 +314,11 @@ def test_a_failed_geocoder_is_seen_when_the_run_names_only_a_kept_place(
 
 def test_a_replace_that_would_clear_the_shape_of_a_kept_place_is_refused(desk: _Desk) -> None:
     """The boundary of the new result was removed before the save. That does not excuse a loss."""
-    desk.run(_HILL, _DALE, policy="smart_merge")
-    desk.mark("Hill", "edited = true")
+    # The decision about Lake, which the editor also keeps, does not explain the loss either.
+    lake = {**_place("Lake", None), "geocode_disposition": "abstained_no_boundary"}
+    desk.run(_HILL, _DALE, lake, policy="smart_merge")
+    for name in ("Hill", "Lake"):
+        desk.mark(name, "edited = true")
     before = desk.story.rows()
     result = {"id": _HILL["geocode"]["result"]["id"], "boundary_id": 2**31 - 1}
     gone = {**_HILL, "geocode": {"geocode_type": "boundary_store", "result": result}}
