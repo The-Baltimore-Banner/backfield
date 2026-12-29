@@ -11,6 +11,7 @@ from agate_nodes.geocode_agent.nodes.consolidate import consolidate_node
 from agate_utils.geocoding.geocoding_types import (
     GeocodingResult,
     GeocodingResultData,
+    GeometryLine,
     GeometryPoint,
     cache_match_to_geocoding_result,
 )
@@ -129,12 +130,15 @@ def _row(row: SubstrateLocation | SubstrateLocationCache) -> tuple[Any, ...]:
         # The ingest adds the name to an id of this kind, and must not add it again.
         (_STREET, "address", "mixed:address:polyline:15914670"),
         ("Springfield, IL", "city", "wof:85940429"),
+        ("Main St, Springfield, IL", "street_road", "street_line:Main_St"),
     ],
 )
 def test_cached_answers_find_the_saved_place(
     stories: _Stories, name: str, kind: str, answer_id: str
 ) -> None:
     answer = _answer(answer_id, address=f"{name}, USA")
+    if kind == "street_road":
+        answer.result.geometry = GeometryLine(coordinates=[[-89.65, 39.8], [-89.64, 39.8]])
     stories.save("https://e.test/1", answer, name=name, kind=kind)
     [place] = stories.places()
     [cache_row] = stories.session.exec(select(SubstrateLocationCache)).all()

@@ -1240,11 +1240,14 @@ def _upsert_location(
     if not update_existing:
         return LocationUpsertResult(location=loc, created=False, updated=False)
 
+    has_old_street_box = (
+        _replaces_street_box(bucket, entry) and loc.geometry_type in _POLYGON_GEOMETRY_TYPES
+    )
     if (
         geocode_type == _CACHE_GEOCODE_TYPE
         and bucket != "needs_review"
         and row_has_shape(loc)
-        and not _replaces_street_box(bucket, entry)
+        and not has_old_street_box
     ):
         _merge_cached_answer(
             loc,

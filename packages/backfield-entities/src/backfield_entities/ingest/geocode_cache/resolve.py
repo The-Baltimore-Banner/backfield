@@ -107,6 +107,8 @@ def _cache_row_answer_id(row: SubstrateLocationCache) -> str | None:
     canonical_id = result.get("canonical_id")
     raw = f"stylebook:{canonical_id}" if canonical_id else result.get("id")
     answer_id = str(raw).strip() if raw is not None else ""
+    if answer_id.startswith("stylebook:"):
+        answer_id = ":".join(answer_id.split(":")[:2])
     external_id = row.external_id or ""
     if answer_id and (external_id == answer_id or external_id.startswith(f"{answer_id}:")):
         return answer_id
