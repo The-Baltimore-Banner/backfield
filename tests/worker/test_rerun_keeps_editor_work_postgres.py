@@ -25,7 +25,10 @@ from sqlmodel import Session
 from stylebook_api.deps import get_auth, get_session
 from stylebook_api.entities.location import locations
 from stylebook_api.main import app
-from worker.substrate.content.geography_guard import DestructiveGeographyReplaceBlocked
+from worker.substrate.content.geography_guard import (
+    DestructiveGeographyReplaceBlocked,
+    assert_geography_retained,
+)
 
 from tests.worker.test_replace_is_all_or_nothing_postgres import (
     _place,
@@ -173,19 +176,23 @@ def test_a_drawn_shape_survives_a_rerun(desk: _Desk, policy: str, named_again: b
     drawn = desk.draw("Hill")
     assert "linked" in drawn
     again = [_HILL, _LAKE] if named_again else [_LAKE]
+    evidence = (
+        "SELECT o.id FROM substrate_location_mention_occurrence o "
+        "JOIN substrate_location_mention m ON m.id = o.location_mention_id "
+        "WHERE m.location_id = :id AND o.source_kind = 'system_extraction' AND NOT o.suppressed"
+    )
+    old = set(desk.sql(evidence, id=drawn[0]).scalars())
+    assert old
     # Twice, because a replace also looks at the places that the story had before.
     for _ in range(2):
         desk.run(*again, policy=policy)
         assert desk.place("Hill") == drawn
         assert desk.story.live() == [place["id"] for place in again]
         assert desk.place("Dale") is None
-        evidence = desk.sql(
-            "SELECT bool_or(NOT o.suppressed) FROM substrate_location_mention_occurrence o "
-            "JOIN substrate_location_mention m ON m.id = o.location_mention_id "
-            "WHERE m.location_id = :id",
-            id=drawn[0],
-        ).scalar_one()
-        assert evidence is named_again
+        new = set(desk.sql(evidence, id=drawn[0]).scalars())
+        assert len(new) == (1 if named_again else 0)
+        assert not new & old
+        old = new
     # The next story that names the place finds it, with the shape.
     desk.run(_HILL, policy="smart_merge", url=desk.other_url)
     assert desk.place("Hill") == drawn
@@ -325,6 +332,34 @@ def test_a_replace_that_would_clear_the_shape_of_a_kept_place_is_refused(desk: _
     with pytest.raises(DestructiveGeographyReplaceBlocked, match=r"2 geometry.* to 0"):
         desk.run(gone)
     assert desk.story.rows() == before
+
+
+def test_the_check_ignores_what_an_editor_does_at_the_same_time(desk: _Desk) -> None:
+    desk.run(_HILL, _DALE, _PORT, policy="smart_merge")
+    hill, dale, port = (int(desk.place(name)[0]) for name in ("Hill", "Dale", "Port"))  # type: ignore[index]
+    article_id = desk.sql(
+        "SELECT id FROM substrate_article WHERE url = :url", url=desk.story.url
+    ).scalar_one()
+
+    def check(before: int, kept: set[int], named: set[int]) -> None:
+        with Session(desk.engine) as session:
+            assert_geography_retained(
+                session,
+                article_id=article_id,
+                before=before,
+                kept_location_ids=kept,
+                kept_with_shape=kept,
+                named_location_ids=named,
+            )
+
+    desk.draw("Hill", None)
+    # An editor clears Hill, which stays. The run brings Dale in place of two old places.
+    check(2, {hill}, {dale})
+    # An editor adds Port. The run brings only Hill, with no shape, in place of two old places.
+    with pytest.raises(DestructiveGeographyReplaceBlocked, match=r"2 geometry.* to 0"):
+        check(2, set(), {hill})
+    # An editor adds Hill, with no shape. The run has no places.
+    check(2, {port}, set())
 
 
 def test_a_smart_merge_with_no_places_changes_nothing(desk: _Desk) -> None:

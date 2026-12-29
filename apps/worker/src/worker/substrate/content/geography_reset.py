@@ -64,12 +64,12 @@ def replace_machine_geography_for_article(
         if place.has_shape
     }
     affected_location_ids: set[int] = set()
-    cleared = 0
+    cleared_location_ids: set[int] = set()
     for mention in mentions:
         if int(mention.location_id) in kept_location_ids:
             continue
         if not mention.deleted:
-            cleared += 1
+            cleared_location_ids.add(int(mention.location_id))
             suppress_system_occurrences(session, mention_id=int(mention.id))  # type: ignore[arg-type]
         mention.deleted = True
         session.add(mention)
@@ -83,9 +83,9 @@ def replace_machine_geography_for_article(
         provenance="agate_rerun_geography_replace",
     )
     return ArticleGeographyReplaceStats(
-        mentions_cleared=cleared,
+        mentions_cleared=len(cleared_location_ids),
         substrates_disposed=disposed,
         kept_location_ids=frozenset(kept_location_ids),
-        geometry_cleared=len(with_shape - kept_location_ids),
+        geometry_cleared=len(with_shape & cleared_location_ids),
         kept_with_shape=frozenset(with_shape & kept_location_ids),
     )

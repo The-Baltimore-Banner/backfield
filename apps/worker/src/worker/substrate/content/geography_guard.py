@@ -127,9 +127,9 @@ def count_article_mentions(session: Session, *, article_id: int) -> int:
 def count_article_geometry(session: Session, *, article_id: int) -> int:
     """Live mentions of this article whose location has a shape, its own or a linked outline.
 
-    Mentions are counted, not locations: an article that loses one of two
-    mentions of the same place has lost half its geography even though the
-    ``substrate_location`` row survives for the other article that cites it.
+    Mentions are counted, not locations: an article that loses its mention of a
+    place has lost that geography even though the ``substrate_location`` row
+    survives for the other article that cites it.
     """
     return sum(place.has_shape for place in places_of_article(session, article_id=article_id))
 
@@ -155,7 +155,7 @@ def assert_geography_retained(
     before: int,
     kept_location_ids: Collection[int] = (),
     kept_with_shape: Collection[int] = (),
-    named_location_ids: Collection[int] = (),
+    named_location_ids: Collection[int] | None = None,
 ) -> GeographyRetention:
     """Re-count after the persist and raise if too much geometry went missing.
 
@@ -165,11 +165,16 @@ def assert_geography_retained(
     editor. ``before`` must not include them, and they are not counted here. Otherwise their
     shapes hide a failed geocoder, and a run with no places does not look like one.
     ``kept_with_shape`` are those that had a shape. One that lost it counts as cleared.
-    ``named_location_ids`` are the places that the new run has. A kept place that the run names, and
-    that has no shape without a decision, shows that the run is not one with no places.
+    ``named_location_ids`` are the places that the new run has. Only these are looked at: an editor
+    can add or change another place of the article at the same time. A kept place that the run
+    names, and that has no shape without a decision, shows that the run is not one with no places.
     """
     ratio = retain_ratio()
-    places = places_of_article(session, article_id=article_id)
+    places = [
+        place
+        for place in places_of_article(session, article_id=article_id)
+        if named_location_ids is None or place.location_id in named_location_ids
+    ]
     new = [place for place in places if place.location_id not in kept_location_ids]
     after = sum(place.has_shape for place in new)
     decided = sum(place.shapeless_by_decision for place in new)
@@ -190,7 +195,7 @@ def assert_geography_retained(
         return retention
     if after + decided >= before * ratio:
         return retention
-    if not new and not unexplained.intersection(kept_location_ids, named_location_ids):
+    if not new and not unexplained.intersection(kept_location_ids):
         # The replacement carried no places at all, so this is a deliberate
         # clear -- an editor emptying an article's geography, which the
         # ``replace`` policy exists to allow.
