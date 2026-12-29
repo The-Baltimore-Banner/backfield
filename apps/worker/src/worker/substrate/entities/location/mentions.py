@@ -420,11 +420,15 @@ def _upsert_mention_and_occurrence(
     secondary_tags = _parse_nature_secondary_tags(entry)
     extent_str = _extent_for_mention(session, location_id=location_id, entry=entry)
 
+    # Locked and read again: an editor can save it while a model answers.
     mention = session.exec(
-        select(SubstrateLocationMention).where(
+        select(SubstrateLocationMention)
+        .where(
             col(SubstrateLocationMention.article_id) == article_id,
             col(SubstrateLocationMention.location_id) == location_id,
         )
+        .with_for_update(key_share=True)
+        .execution_options(populate_existing=True)
     ).first()
 
     needs_review = bucket == "needs_review" or entry.get("geocoded") is False

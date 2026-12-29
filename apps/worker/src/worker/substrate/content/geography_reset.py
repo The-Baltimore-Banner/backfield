@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from backfield_db import SubstrateLocationMention
 from sqlmodel import Session, col, select
 
+from worker.substrate.content.geography_guard import count_article_geometry
 from worker.substrate.entities.location.mentions import (
     dispose_orphan_substrates_after_retired_mentions,
     mention_is_from_an_editor,
@@ -19,6 +20,8 @@ class ArticleGeographyReplaceStats:
     substrates_disposed: int
     #: Places that stay on the article because an editor added or changed the association.
     kept_location_ids: frozenset[int] = frozenset()
+    #: How many of the cleared mentions had a place with a shape.
+    geometry_cleared: int = 0
 
 
 def replace_machine_geography_for_article(
@@ -47,14 +50,20 @@ def replace_machine_geography_for_article(
         .execution_options(populate_existing=True)
     ).all()
 
+    kept_location_ids = {
+        int(mention.location_id)
+        for mention in mentions
+        if not mention.deleted and mention_is_from_an_editor(mention)
+    }
+    geometry_cleared = count_article_geometry(
+        session, article_id=article_id, except_location_ids=kept_location_ids
+    )
     affected_location_ids: set[int] = set()
-    kept_location_ids: set[int] = set()
     cleared = 0
     for mention in mentions:
+        if int(mention.location_id) in kept_location_ids:
+            continue
         if not mention.deleted:
-            if mention_is_from_an_editor(mention):
-                kept_location_ids.add(int(mention.location_id))
-                continue
             cleared += 1
         mention.deleted = True
         session.add(mention)
@@ -71,4 +80,5 @@ def replace_machine_geography_for_article(
         mentions_cleared=cleared,
         substrates_disposed=disposed,
         kept_location_ids=frozenset(kept_location_ids),
+        geometry_cleared=geometry_cleared,
     )

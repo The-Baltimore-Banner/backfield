@@ -11,7 +11,7 @@ to head.
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from threading import Thread
 from time import sleep
 from typing import Any
@@ -59,11 +59,31 @@ class _Desk:
         """The id and every column that describes the shape, or None when the place is gone."""
         found = self.sql(
             "SELECT id, ST_AsText(geometry), geometry_json::text, geometry_type, geometry_kind, "
-            "h3_cell, source_details_json->>'geometry_editorial_override' "
+            "h3_cell, stylebook_location_canonical_id, canonical_link_status, "
+            "source_details_json->>'geometry_editorial_override' "
             "FROM substrate_location WHERE project_id = :p AND name = :name",
             name=name,
         ).one_or_none()
         return tuple(found) if found is not None else None
+
+    def link(self, name: str) -> None:
+        """Link the place to a Stylebook record, as an editor does."""
+        record_id = str(uuid4())
+        self.sql(
+            "INSERT INTO stylebook_location_canonical "
+            "(id, stylebook_id, label, slug, location_type, status, created_at, updated_at) "
+            "VALUES (:id, :book, :name, :id, 'city', 'active', now(), now())",
+            id=record_id,
+            book=self.story.stylebook_id,
+            name=name,
+        )
+        linked = self.sql(
+            "UPDATE substrate_location SET stylebook_location_canonical_id = :id, "
+            "canonical_link_status = 'linked' WHERE project_id = :p AND name = :name",
+            id=record_id,
+            name=name,
+        )
+        assert linked.rowcount == 1
 
     def names(self) -> list[str]:
         return list(
@@ -136,7 +156,9 @@ def desk(engine: Engine, monkeypatch: pytest.MonkeyPatch) -> Iterator[_Desk]:
 @pytest.mark.parametrize("named_again", [True, False])
 def test_a_drawn_shape_survives_a_rerun(desk: _Desk, policy: str, named_again: bool) -> None:
     desk.run(_HILL, _DALE, policy="smart_merge")
+    desk.link("Hill")
     drawn = desk.draw("Hill")
+    assert "linked" in drawn
     again = [_HILL, _LAKE] if named_again else [_LAKE]
     # Twice, because a replace also looks at the places that the story had before.
     for _ in range(2):
@@ -240,33 +262,47 @@ def test_kept_places_do_not_hide_a_failed_geocoder(desk: _Desk) -> None:
     assert desk.story.rows() == before
 
 
+def test_a_failed_geocoder_is_seen_when_the_run_names_only_a_kept_place(desk: _Desk) -> None:
+    """The run is not empty, so the loss of the other shapes is not a decision to clear them."""
+    hill = _place("Hill", None)
+    desk.run(hill, _DALE, _LAKE, policy="smart_merge")
+    desk.mark("Hill", "added = true")
+    before = desk.story.rows()
+    with pytest.raises(DestructiveGeographyReplaceBlocked, match=r"2 geometry.* to 0"):
+        desk.run(hill)
+    assert desk.story.rows() == before
+
+
+def test_a_smart_merge_with_no_places_changes_nothing(desk: _Desk) -> None:
+    desk.run(_HILL, policy="smart_merge")
+    desk.run(policy="smart_merge")
+    assert desk.story.live() == ["Hill"]
+
+
 # --- an editor saves while the story runs again ---
 
 
-@pytest.mark.parametrize("policy", ["replace", "smart_merge"])
-@pytest.mark.parametrize("work", ["shape", "association"])
-def test_a_rerun_sees_what_an_editor_saves_at_the_same_time(
-    desk: _Desk, policy: str, work: str
-) -> None:
-    desk.run(_HILL, policy="smart_merge")
-    statement = {
-        "shape": "UPDATE substrate_location SET source_details_json = (source_details_json::jsonb "
-        """|| '{"geometry_editorial_override": true}')::json WHERE id = :id""",
-        "association": "UPDATE substrate_location_mention SET edited = true "
-        "WHERE location_id = :id",
-    }[work]
+_SAVES = {
+    "shape": "UPDATE substrate_location SET source_details_json = (source_details_json::jsonb "
+    """|| '{"geometry_editorial_override": true}')::json WHERE id = :id""",
+    "association": "UPDATE substrate_location_mention SET edited = true WHERE location_id = :id",
+}
+
+
+def _rerun_while_an_editor_saves(desk: _Desk, save: str, run: Callable[[], Any]) -> None:
+    """The run starts after the save and before its commit, so that it must wait for the editor."""
     place = desk.place("Hill")
     assert place is not None
     errors: list[BaseException] = []
 
     def rerun() -> None:
         try:
-            desk.run(_LAKE, policy=policy)
+            run()
         except BaseException as error:
             errors.append(error)
 
     with desk.engine.connect() as editor:
-        editor.execute(text(statement), {"id": place[0]})
+        editor.execute(text(save), {"id": place[0]})
         thread = Thread(target=rerun)
         thread.start()
         waits = "SELECT :pid = ANY(pg_blocking_pids(pid)) FROM pg_stat_activity"
@@ -280,6 +316,30 @@ def test_a_rerun_sees_what_an_editor_saves_at_the_same_time(
             pytest.fail("the rerun did not wait for the editor")
         editor.commit()
     thread.join(30)
+    assert not thread.is_alive()
     assert errors == []
+
+
+@pytest.mark.parametrize("policy", ["replace", "smart_merge"])
+@pytest.mark.parametrize("work", ["shape", "association"])
+def test_a_rerun_sees_what_an_editor_saves_at_the_same_time(
+    desk: _Desk, policy: str, work: str
+) -> None:
+    desk.run(_HILL, policy="smart_merge")
+    _rerun_while_an_editor_saves(desk, _SAVES[work], lambda: desk.run(_LAKE, policy=policy))
     assert desk.names() == ["Hill", "Lake"]
     assert desk.story.live() == (["Lake"] if work == "shape" else ["Hill", "Lake"])
+
+
+def test_a_smart_merge_keeps_what_an_editor_saves_on_a_place_that_it_names(desk: _Desk) -> None:
+    desk.run(_HILL, policy="smart_merge")
+    save = (
+        "UPDATE substrate_location_mention SET edited = true, role_in_story = 'Scene' "
+        "WHERE location_id = :id"
+    )
+    _rerun_while_an_editor_saves(desk, save, lambda: desk.run(_HILL, policy="smart_merge"))
+    role = desk.sql(
+        "SELECT m.role_in_story FROM substrate_location_mention m "
+        "JOIN substrate_location l ON l.id = m.location_id WHERE l.project_id = :p"
+    ).scalar_one()
+    assert role == "Scene"

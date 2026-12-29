@@ -94,12 +94,16 @@ def _active_mention_for_article_location(
     article_id: int,
     location_id: int,
 ) -> Any | None:
+    # Locked and read again: an editor can save it while the story runs.
     return session.exec(
-        select(SubstrateLocationMention).where(
+        select(SubstrateLocationMention)
+        .where(
             SubstrateLocationMention.article_id == int(article_id),
             SubstrateLocationMention.location_id == int(location_id),
             col(SubstrateLocationMention.deleted).is_(False),
         )
+        .with_for_update(key_share=True)
+        .execution_options(populate_existing=True)
     ).first()
 
 
@@ -465,6 +469,7 @@ class LocationPersistHandler:
             ),
             retired_mentions=retired_mentions,
             disposed_substrates=substrates_disposed,
+            named_location_ids=frozenset(touched_location_ids),
         )
 
 

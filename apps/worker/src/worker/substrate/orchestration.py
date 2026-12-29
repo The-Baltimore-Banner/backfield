@@ -19,7 +19,6 @@ from worker.substrate.canonical.model_answers import AnswersMissing, ModelAnswer
 from worker.substrate.content.article import _sync_images, _upsert_article
 from worker.substrate.content.geography_guard import (
     assert_geography_retained,
-    count_article_geometry,
 )
 from worker.substrate.content.geography_reset import (
     ArticleGeographyReplaceStats,
@@ -236,23 +235,16 @@ def _persist_pass(
         stylebook_id = None
 
     replace_stats: ArticleGeographyReplaceStats | None = None
-    geometry_before_replace: int | None = None
     if "places" in active_keys and policy == "replace" and article.id is not None:
-        # Count what this article has BEFORE anything is deleted. The check
-        # that uses it runs after the whole persist, so a replacement that
+        # This also counts the geometry BEFORE it is deleted. The check that
+        # uses the count runs after the whole persist, so a replacement that
         # turns out to carry nothing is rolled back instead of committed.
-        geometry_before_replace = count_article_geometry(
-            session, article_id=int(article.id)
-        )
         replace_stats = replace_machine_geography_for_article(
             session,
             project_id=int(project_id),
             article_id=int(article.id),
             stylebook_id=stylebook_id,
         )
-        # What is left is what an editor keeps. It was not replaced, so it says nothing about
-        # whether the new run found the rest again.
-        geometry_before_replace -= count_article_geometry(session, article_id=int(article.id))
 
     ctx = PersistContext(
         project_id=int(project_id),
@@ -270,6 +262,7 @@ def _persist_pass(
     domain_summaries: list[DomainReconciliationSummary] = []
     retired_mentions = 0
     disposed_substrates = 0
+    named_location_ids: frozenset[int] = frozenset()
 
     for key in active_keys:
         handler = get_persist_handler(key)
@@ -291,16 +284,18 @@ def _persist_pass(
         domain_summaries.append(summary)
         retired_mentions += handler_result.retired_mentions
         disposed_substrates += handler_result.disposed_substrates
+        named_location_ids |= handler_result.named_location_ids
 
-    if geometry_before_replace is not None and replace_stats is not None:
+    if replace_stats is not None:
         # Post-condition, inside the persist transaction: the fresh write has
         # run by now, so this compares what the article ended with against what
         # it started with. Raising rolls back the delete as well as the write.
         assert_geography_retained(
             session,
             article_id=int(article.id),
-            before=int(geometry_before_replace),
+            before=replace_stats.geometry_cleared,
             kept_location_ids=replace_stats.kept_location_ids,
+            named_location_ids=named_location_ids,
         )
     if replace_stats is not None and (
         replace_stats.mentions_cleared or replace_stats.substrates_disposed

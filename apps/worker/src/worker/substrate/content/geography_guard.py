@@ -119,14 +119,18 @@ def count_article_mentions(session: Session, *, article_id: int) -> int:
     return _count_article_places(session, article_id=article_id)[0]
 
 
-def count_article_geometry(session: Session, *, article_id: int) -> int:
+def count_article_geometry(
+    session: Session, *, article_id: int, except_location_ids: Collection[int] = ()
+) -> int:
     """Live mentions of this article whose location has a shape, its own or a linked outline.
 
     Mentions are counted, not locations: an article that loses one of two
     mentions of the same place has lost half its geography even though the
     ``substrate_location`` row survives for the other article that cites it.
     """
-    return _count_article_places(session, article_id=article_id)[1]
+    return _count_article_places(
+        session, article_id=article_id, except_location_ids=except_location_ids
+    )[1]
 
 
 def count_article_shapeless_by_decision(session: Session, *, article_id: int) -> int:
@@ -148,6 +152,7 @@ def assert_geography_retained(
     article_id: int,
     before: int,
     kept_location_ids: Collection[int] = (),
+    named_location_ids: Collection[int] = (),
 ) -> GeographyRetention:
     """Re-count after the persist and raise if too much geometry went missing.
 
@@ -156,6 +161,8 @@ def assert_geography_retained(
     ``kept_location_ids`` are the places that the replace left on the article because of an
     editor. ``before`` must not include them, and they are not counted here. Otherwise their
     shapes hide a failed geocoder, and a run with no places does not look like one.
+    ``named_location_ids`` are the places that the new run has. A kept place that the run names, and
+    that has no shape, shows that the run is not one with no places.
     """
     ratio = retain_ratio()
     mentions, after, decided = _count_article_places(
@@ -173,6 +180,12 @@ def assert_geography_retained(
     if after + decided >= before * ratio:
         return retention
     if mentions == 0:
+        kept_and_named, kept_and_shaped, _ = _count_article_places(
+            session,
+            article_id=article_id,
+            except_location_ids=set(kept_location_ids) - set(named_location_ids),
+        )
+    if mentions == 0 and kept_and_named == kept_and_shaped:
         # The replacement carried no places at all, so this is a deliberate
         # clear -- an editor emptying an article's geography, which the
         # ``replace`` policy exists to allow.
