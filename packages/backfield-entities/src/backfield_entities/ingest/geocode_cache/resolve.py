@@ -93,16 +93,59 @@ def _canonical_to_stylebook_match_dict(
     }
 
 
+def _cache_row_answer_id(row: SubstrateLocationCache) -> str | None:
+    """The id that the geocoder gave, or None when the row does not have it.
+
+    ``external_id`` can end with a suffix that the ingest makes from the name, and the ingest adds
+    it again to the id of each answer. So the id comes from the stored answer. The answer must
+    agree with ``external_id``, because a row can have an answer that is newer than its id.
+    """
+    payload = row.response_payload_json
+    result = payload.get("geocode_result") if isinstance(payload, dict) else None
+    result = result if isinstance(result, dict) else {}
+    # A street line of a Stylebook record has the id of the line and the id of the record.
+    canonical_id = result.get("canonical_id")
+    raw = f"stylebook:{canonical_id}" if canonical_id else result.get("id")
+    answer_id = str(raw).strip() if raw is not None else ""
+    if answer_id.startswith("stylebook:"):
+        answer_id = ":".join(answer_id.split(":")[:2])
+    external_id = row.external_id or ""
+    if answer_id and (external_id == answer_id or external_id.startswith(f"{answer_id}:")):
+        return answer_id
+    return None
+
+
+def _cached_canonical_id(row: SubstrateLocationCache) -> str | None:
+    """The Stylebook record that the row was answered from, or None."""
+    source, _, canonical_id = (_cache_row_answer_id(row) or "").partition(":")
+    if row.external_source != "stylebook_location" or source != "stylebook":
+        return None
+    return canonical_id.partition(":")[0] or None
+
+
+def _is_active_canonical(session: Session, canonical_id: str, stylebook_id: int | None) -> bool:
+    canonical = session.get(StylebookLocationCanonical, canonical_id)
+    return (
+        canonical is not None
+        and canonical.stylebook_id == stylebook_id
+        and (canonical.status or "").strip().lower() == "active"
+    )
+
+
 def _substrate_cache_row_to_cache_match_dict(
     session: Session, row: SubstrateLocationCache
 ) -> dict[str, Any]:
-    """Shape compatible with ``cache_match_to_geocoding_result``."""
+    """Shape compatible with ``cache_match_to_geocoding_result``.
+
+    ``id`` is the id of the first answer, so that the place is found again and not saved a second
+    time. A row without one gives its own number, which is always the same.
+    """
     gj = place_shape(session, row)
     boundaries: list[dict[str, Any]] = [dict(gj)] if gj else []
     gt = str(row.geometry_type or (gj.get("type") if gj else "Polygon"))
     rid = int(row.id)  # type: ignore[arg-type]
     return {
-        "id": rid,
+        "id": _cache_row_answer_id(row) or rid,
         "label": row.location_name,
         "name": row.location_name,
         "boundaries": boundaries,
@@ -354,6 +397,10 @@ def resolve_geocode_cache_strict_with_outcome(
         )
     ).first()
     if row is None or not row_has_shape(row):
+        return GeocodeCacheStrictOutcome(None, False, False)
+    cached_canonical_id = _cached_canonical_id(row)
+    if cached_canonical_id and not _is_active_canonical(session, cached_canonical_id, stylebook_id):
+        # The record was removed or merged, so its answer is not used again.
         return GeocodeCacheStrictOutcome(None, False, False)
     if isinstance(components, dict) and components:
         sane = _substrate_cache_passes_component_sanity(

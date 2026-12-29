@@ -36,7 +36,7 @@ from backfield_entities.geo.geometry_kind import (
     same_geometry_shape,
 )
 from backfield_entities.geo.h3_index import derive_h3_index
-from backfield_entities.geo.place_shape import place_shape
+from backfield_entities.geo.place_shape import place_shape, row_has_shape
 from backfield_entities.ingest.geocode_cache.fingerprint import (
     substrate_location_cache_query_fingerprint,
 )
@@ -84,6 +84,9 @@ _STYLEBOOK_LOCATION_TYPES_DISAMBIGUATE_BY_NAME = (
     _FINE_GRAINED_LOCATION_TYPES_DISAMBIGUATE_BY_NAME | _ADMIN_LOCATION_TYPES_DISAMBIGUATE_BY_NAME
 )
 
+
+# ``geocode_type`` of an answer that the agent read from ``substrate_location_cache``.
+_CACHE_GEOCODE_TYPE = "cache"
 
 _LINE_GEOMETRY_TYPES = ("LineString", "MultiLineString")
 _POLYGON_GEOMETRY_TYPES = ("Polygon", "MultiPolygon")
@@ -135,6 +138,10 @@ def _upsert_location_cache(
 ) -> None:
     normalized_query = _normalize_name(query_text)
     if not normalized_query:
+        return
+
+    if geocode_type == _CACHE_GEOCODE_TYPE:
+        # The answer came from a cache row, so that row stays as the geocoder's answer made it.
         return
 
     if geometry_value is None and geometry_json is None and not geocode_result:
@@ -1000,6 +1007,31 @@ def _location_fields_for_entry(
     )
 
 
+def _merge_cached_answer(
+    loc: SubstrateLocation,
+    *,
+    display_name: str,
+    normalized: str,
+    status: str,
+    details: dict[str, Any],
+    geocode_router_audit_json: dict[str, Any] | None,
+) -> None:
+    """Update a saved place from an answer that is older than the place.
+
+    A cached answer has the name in place of the address, does not say which geocoder gave the
+    first answer, and can have a shape from before the place got a better one. So the place keeps
+    its identity, address, geocoder and shape, and the reason for that shape.
+    """
+    kept = {DISPOSITION_KEY: (loc.source_details_json or {}).get(DISPOSITION_KEY)}
+    loc.name = display_name
+    loc.normalized_name = normalized
+    loc.status = status
+    loc.source_details_json = {**(loc.source_details_json or {}), **details, **kept}
+    if geocode_router_audit_json is not None:
+        loc.geocode_router_audit_json = geocode_router_audit_json
+    loc.updated_at = _utcnow()
+
+
 def _upsert_location(
     session: Session,
     *,
@@ -1209,6 +1241,27 @@ def _upsert_location(
 
     if not update_existing:
         return LocationUpsertResult(location=loc, created=False, updated=False)
+
+    has_old_street_box = (
+        _replaces_street_box(bucket, entry) and loc.geometry_type in _POLYGON_GEOMETRY_TYPES
+    )
+    if (
+        geocode_type == _CACHE_GEOCODE_TYPE
+        and bucket != "needs_review"
+        and row_has_shape(loc)
+        and not has_old_street_box
+    ):
+        _merge_cached_answer(
+            loc,
+            display_name=display_name,
+            normalized=normalized,
+            status=status,
+            details=details,
+            geocode_router_audit_json=router_audit,
+        )
+        session.add(loc)
+        session.flush()
+        return LocationUpsertResult(location=loc, created=False, updated=True)
 
     _apply_substrate_location_merge(
         loc,
