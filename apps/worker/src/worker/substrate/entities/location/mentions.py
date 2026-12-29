@@ -302,7 +302,7 @@ def dispose_orphan_substrates_after_retired_mentions(
     identities do not remain linked on a canonical with an empty Mentions group.
 
     A row with a shape that an editor drew stays, with its link and no mention. The shape belongs
-    to the place and not to the story, and the next story that names the place finds it.
+    to the place and not to the story, and the next story with the same identity finds it.
     """
     if not location_ids:
         return 0

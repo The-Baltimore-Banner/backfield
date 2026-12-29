@@ -362,7 +362,7 @@ def test_the_check_ignores_what_an_editor_does_at_the_same_time(desk: _Desk) -> 
     check(2, {port}, set())
 
 
-def test_a_smart_merge_with_no_places_changes_nothing(desk: _Desk) -> None:
+def test_a_smart_merge_with_no_places_removes_nothing(desk: _Desk) -> None:
     desk.run(_HILL, policy="smart_merge")
     desk.run(policy="smart_merge")
     assert desk.story.live() == ["Hill"]

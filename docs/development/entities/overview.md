@@ -227,10 +227,10 @@ the same way. The mark is `geometry_editorial_override` in `source_details_json`
 The mark also keeps the saved place when no story names it anymore. When a story runs again and the
 new result does not have the place, `smart_merge` and `replace` remove the place from the story,
 unless an editor added or changed it there. They delete a saved place that no other story uses, but
-not one with the mark. That place stays with its shape and its Stylebook link, and it has no story
-until a later one names it. An editor can still delete it. A result with no places at all
-removes every machine extraction that no editor changed with `replace`, and nothing with
-`smart_merge`.
+not one with the mark. That place stays with its shape and its Stylebook link. It has no story until
+a later one gets the same geocoder result; the same name is not enough. An editor can still delete
+it. A result with no places at all removes every machine extraction that no editor changed with
+`replace`, and nothing with `smart_merge`.
 
 An older version did not set the mark when an editor drew a shape. A later story can still replace
 such a shape. To protect one, change its shape and save it. No column records who wrote a shape. But
