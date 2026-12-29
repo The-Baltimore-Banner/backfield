@@ -211,8 +211,30 @@ reflected in API query parameters and UI filters:
 Location catalog geography can be copied onto selected linked saved places from Stylebook.
 That override stays on the saved-place row (including PostGIS and H3) so article geo-search
 follows the catalog shape. The next ingest of the same geocode finds the existing row by
-identity fingerprint and keeps the editorial geometry unless an authoritative geocode
-rejection clears it.
+identity fingerprint and keeps the editorial geometry.
+
+A shape that an editor draws on a saved place (`PATCH /v1/locations/{id}/geometry`) is protected in
+the same way. The mark is `geometry_editorial_override` in `source_details_json`:
+
+- **The editor saves a new shape.** The place gets the mark. A save of the shape that the place has
+  already does not set it.
+- **The geocoder rejects the place, or finds no shape.** The place keeps the shape and the mark. The
+  status can still change to `needs_review`.
+- **The editor clears the shape.** The mark goes away, so a later story that finds the place can
+  bring the geocoder's shape. This is also how an editor gives a place back to the geocoder.
+- **A boundary load removes the outline of a linked place.** The mark goes away with the shape.
+
+The mark protects a saved place that a story finds again. When a story runs again and it is the only
+one with the place, its `replace` policy, or a new result without the place, can delete the saved
+place and its shape.
+
+An older version did not set the mark when an editor drew a shape. A later story can still replace
+such a shape. To protect one, change its shape and save it. No column records who wrote a shape. But
+for a place that has its own shape and no `boundary_id`, `identity_fingerprint` is a hash that
+includes the shape of the story that last set the identity of the row. When the hash of the row's own
+values is the same, the row has that shape, and no other drawn shape can be lost. When it differs, a
+person must look: an edit of the name or the address changes it too, and so does the replacement of
+an old street box by a line.
 
 A place that is linked to a stored boundary has a `boundary_id` and no shape on its row. Read the
 shape of a place with `backfield_entities.geo.place_shape`, never from `geometry` or `geometry_json`
@@ -220,7 +242,7 @@ alone; see [boundary containment](../../architecture/boundary-containment.md#the
 
 Every stored geometry has a `geometry_kind` on its row: `boundary`, `viewport_box`, `llm_box`,
 `caller_box`, or `line`. A point has no kind (NULL). An LLM estimate is always `llm_box`. A
-rectangle drawn in the Stylebook editor is `caller_box`. The kind is set when the row is written.
+rectangle that an editor draws, on a Stylebook record or on a saved place, is `caller_box`. The kind is set when the row is written.
 Rows that existed before the column was added have no kind until the backfill runs. It needs a
 database that has the migration `banner_010_cache_boundary`, and stops without a change on an older
 one. To run it, set `BACKFIELD_DATABASE_URL_DIRECT` and run `uv run python -m backfield_entities.geo.geometry_kind_backfill`.
