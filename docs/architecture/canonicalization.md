@@ -191,7 +191,8 @@ array: omitted machine associations and their system-extraction occurrences are 
 editor-added, editor-modified, and non-extraction associations remain. For places, machine geography
 is cleared before upsert; for people and organizations, machine associations are pre-cleared the
 same way so a partial prior persist can be recovered without wedging the article. Shared substrate
-identities remain available to other articles; true orphans are unlinked and removed. When the last
+identities remain available to other articles; true orphans are unlinked and removed, except a place
+with a shape that an editor drew. When the last
 linked substrate for an ingest-only location, person, or organization canonical is disposed or
 unlinked, that empty catalog shell is pruned (manual, CSV, bundle, and review-queue rows stay).
 Stylebook unlink responses report that prune as ``canonical_pruned`` so the catalog UI can leave the

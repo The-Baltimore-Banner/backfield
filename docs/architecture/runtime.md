@@ -167,8 +167,9 @@ configured Stylebook HTTP URL and project slug.
 
 ## A replace is saved completely or not at all
 
-With the `replace` policy, Backfield Output deletes the old places, people, and organizations of an
-article and saves the new ones in one transaction. A run that fails, or stops, changes nothing.
+With the `replace` policy, Backfield Output deletes the old places, people, and organizations that
+the machine found in an article and saves the new ones in one transaction. It keeps what an editor
+added or changed. A run that fails, or stops, changes nothing.
 
 The run can need a model to match a name, and no transaction may stay open during that call. The
 steps are:

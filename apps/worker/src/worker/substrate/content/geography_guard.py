@@ -1,7 +1,7 @@
 """Refuse to let a destructive re-persist replace an article's geography with nothing.
 
 ``replace_article_geography_on_persist`` deletes first and writes second:
-``replace_machine_geography_for_article`` soft-deletes every mention for the
+``replace_machine_geography_for_article`` soft-deletes every machine mention for the
 article and disposes the orphaned ``substrate_location`` rows BEFORE the fresh
 persist runs. When the fresh persist has no geometry to write -- because the
 geocoder was down -- the article is left with less than it started with, and
@@ -27,13 +27,14 @@ from __future__ import annotations
 
 import logging
 import os
+from collections.abc import Collection
 from dataclasses import dataclass
 
 from backfield_db import SubstrateLocation, SubstrateLocationMention
 from backfield_entities.geo.area_disposition import EXCUSES_A_LOST_SHAPE, shapeless_by_decision
 from backfield_entities.geo.place_shape import has_shape
 from sqlalchemy import func
-from sqlmodel import Session, select
+from sqlmodel import Session, col, select
 
 logger = logging.getLogger(__name__)
 
@@ -82,7 +83,9 @@ def loss_is_forced() -> bool:
     return raw in ("1", "true", "yes", "on")
 
 
-def _count_article_places(session: Session, *, article_id: int) -> tuple[int, int, int]:
+def _count_article_places(
+    session: Session, *, article_id: int, except_location_ids: Collection[int] = ()
+) -> tuple[int, int, int]:
     """Live location mentions of the article: all, with a shape, and shapeless by decision.
 
     One statement, so that the counts see the same moment. Between two statements a load of
@@ -105,6 +108,7 @@ def _count_article_places(session: Session, *, article_id: int) -> tuple[int, in
         .where(
             SubstrateLocationMention.article_id == int(article_id),
             SubstrateLocationMention.deleted == False,  # noqa: E712
+            col(SubstrateLocationMention.location_id).not_in(except_location_ids),
         )
     ).one()
     return int(mentions), int(shaped), int(decided)
@@ -139,14 +143,24 @@ def count_article_shapeless_by_decision(session: Session, *, article_id: int) ->
 
 
 def assert_geography_retained(
-    session: Session, *, article_id: int, before: int
+    session: Session,
+    *,
+    article_id: int,
+    before: int,
+    kept_location_ids: Collection[int] = (),
 ) -> GeographyRetention:
     """Re-count after the persist and raise if too much geometry went missing.
 
     ``before`` must have been taken before the destructive delete ran.
+
+    ``kept_location_ids`` are the places that the replace left on the article because of an
+    editor. ``before`` must not include them, and they are not counted here. Otherwise their
+    shapes hide a failed geocoder, and a run with no places does not look like one.
     """
     ratio = retain_ratio()
-    mentions, after, decided = _count_article_places(session, article_id=article_id)
+    mentions, after, decided = _count_article_places(
+        session, article_id=article_id, except_location_ids=kept_location_ids
+    )
     retention = GeographyRetention(
         article_id=int(article_id), before=int(before), after=after, retain_ratio=ratio
     )

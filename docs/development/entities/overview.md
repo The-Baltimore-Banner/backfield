@@ -224,9 +224,11 @@ the same way. The mark is `geometry_editorial_override` in `source_details_json`
   bring the geocoder's shape. This is also how an editor gives a place back to the geocoder.
 - **A boundary load removes the outline of a linked place.** The mark goes away with the shape.
 
-The mark protects a saved place that a story finds again. When a story runs again and it is the only
-one with the place, its `replace` policy, or a new result without the place, can delete the saved
-place and its shape.
+The mark also keeps the saved place when no story names it anymore. When a story runs again and the
+new result does not have the place, `smart_merge` and `replace` remove the place from the story,
+unless an editor added or changed it there. They delete a saved place that no other story uses, but
+not one with the mark. That place stays with its shape and its Stylebook link, and it has no story
+until a later one names it. An editor can still delete it.
 
 An older version did not set the mark when an editor drew a shape. A later story can still replace
 such a shape. To protect one, change its shape and save it. No column records who wrote a shape. But
@@ -258,7 +260,8 @@ Backfield Output's `replace` policy is authoritative for machine extraction,
 including an emitted empty list: omitted article associations and their
 `system_extraction` occurrences are retired. Editor-added, editor-modified, and
 non-extraction associations are preserved, as are substrate identities still
-used by other articles.
+used by other articles. When the new result names a preserved place, person, or
+organization again, its association gets the values of the new result.
 
 ## Canonical connections
 

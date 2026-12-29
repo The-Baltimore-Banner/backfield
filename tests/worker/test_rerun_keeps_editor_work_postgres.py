@@ -1,0 +1,285 @@
+"""A story that runs again keeps the shapes that editors drew and the places that they changed.
+
+The stories go through the real persist, and the shapes through the Stylebook API, because the two
+must agree on the mark that protects a shape.
+
+These tests need ``BACKFIELD_DATABASE_URL_DIRECT`` pointing at PostgreSQL with PostGIS, migrated
+to head.
+"""
+
+# ruff: noqa: F811
+
+from __future__ import annotations
+
+from collections.abc import Iterator
+from threading import Thread
+from time import sleep
+from typing import Any
+from uuid import uuid4
+
+import pytest
+from backfield_db import BackfieldProject, BackfieldUser
+from fastapi.testclient import TestClient
+from sqlalchemy import Engine, text
+from sqlmodel import Session
+from stylebook_api.deps import get_auth, get_session
+from stylebook_api.entities.location import locations
+from stylebook_api.main import app
+from worker.substrate.content.geography_guard import DestructiveGeographyReplaceBlocked
+
+from tests.worker.test_replace_is_all_or_nothing_postgres import (
+    _place,
+    _Story,
+    engine,  # noqa: F401 (fixture)
+    pytestmark,  # noqa: F401 (needs Postgres)
+)
+
+_DRAWN = {
+    "type": "Polygon",
+    "coordinates": [[[-76.6, 39.2], [-76.5, 39.2], [-76.55, 39.3], [-76.6, 39.2]]],
+}
+_HILL = _place("Hill", (-76.51, 39.21))
+_DALE = _place("Dale", (-76.52, 39.22))
+_LAKE = _place("Lake", (-76.53, 39.23))
+_PORT = _place("Port", (-76.54, 39.24))
+
+
+class _Desk:
+    """An editor and the stories of one project."""
+
+    def __init__(self, engine: Engine, client: TestClient, story: _Story, slug: str) -> None:
+        self.engine, self.client, self.story, self.slug = engine, client, story, slug
+        self.other_url = f"{story.url}/other"
+
+    def sql(self, statement: str, **values: Any) -> Any:
+        with self.engine.begin() as connection:
+            return connection.execute(text(statement), {"p": self.story.project_id, **values})
+
+    def place(self, name: str) -> tuple[Any, ...] | None:
+        """The id and every column that describes the shape, or None when the place is gone."""
+        found = self.sql(
+            "SELECT id, ST_AsText(geometry), geometry_json::text, geometry_type, geometry_kind, "
+            "h3_cell, source_details_json->>'geometry_editorial_override' "
+            "FROM substrate_location WHERE project_id = :p AND name = :name",
+            name=name,
+        ).one_or_none()
+        return tuple(found) if found is not None else None
+
+    def names(self) -> list[str]:
+        return list(
+            self.sql(
+                "SELECT name FROM substrate_location WHERE project_id = :p ORDER BY 1"
+            ).scalars()
+        )
+
+    def draw(self, name: str, shape: dict[str, Any] | None = _DRAWN) -> tuple[Any, ...]:
+        place = self.place(name)
+        assert place is not None
+        response = self.client.patch(
+            f"/v1/locations/{place[0]}/geometry?project_slug={self.slug}",
+            json={"geometry_json": shape},
+        )
+        assert response.status_code == 200, response.text
+        drawn = self.place(name)
+        assert drawn is not None
+        assert drawn[-1] == ("true" if shape else None)
+        return drawn
+
+    def mark(self, name: str, change: str) -> None:
+        """Change the association of the first story with the place, as an editor's save does."""
+        changed = self.sql(
+            f"UPDATE substrate_location_mention m SET {change} FROM substrate_location l, "
+            "substrate_article a WHERE l.id = m.location_id AND a.id = m.article_id "
+            "AND l.project_id = :p AND l.name = :name AND a.url = :url",
+            name=name,
+            url=self.story.url,
+        )
+        assert changed.rowcount == 1
+
+    def run(self, *places: dict[str, Any], policy: str = "replace", url: str | None = None) -> Any:
+        result = self.story.save(policy=policy, url=url, places=list(places))
+        return next(row for row in result.domain_summaries if row.domain == "places")
+
+
+@pytest.fixture
+def desk(engine: Engine, monkeypatch: pytest.MonkeyPatch) -> Iterator[_Desk]:
+    monkeypatch.setattr(locations, "enqueue_semantic_reindex", lambda **_: None)
+    story = _Story(engine)
+    with Session(engine, expire_on_commit=False) as session:
+        project = session.get(BackfieldProject, story.project_id)
+        assert project is not None
+        user = BackfieldUser(email=f"{uuid4().hex}@example.com", password_hash="x")
+        session.add(user)
+        session.commit()
+
+    def one_session() -> Iterator[Session]:
+        with Session(engine) as session:
+            yield session
+
+    app.dependency_overrides[get_session] = one_session
+    app.dependency_overrides[get_auth] = lambda: {
+        "type": "session",
+        "user": user,
+        "token_data": {},
+        "organization_id": project.organization_id,
+        "org_role": "org_admin",
+        "is_admin": True,
+    }
+    try:
+        yield _Desk(engine, TestClient(app), story, project.slug)
+    finally:
+        app.dependency_overrides.pop(get_session, None)
+        app.dependency_overrides.pop(get_auth, None)
+
+
+@pytest.mark.parametrize("policy", ["replace", "smart_merge"])
+@pytest.mark.parametrize("named_again", [True, False])
+def test_a_drawn_shape_survives_a_rerun(desk: _Desk, policy: str, named_again: bool) -> None:
+    desk.run(_HILL, _DALE, policy="smart_merge")
+    drawn = desk.draw("Hill")
+    again = [_HILL, _LAKE] if named_again else [_LAKE]
+    # Twice, because a replace also looks at the places that the story had before.
+    for _ in range(2):
+        desk.run(*again, policy=policy)
+        assert desk.place("Hill") == drawn
+        assert desk.story.live() == [place["id"] for place in again]
+        assert desk.place("Dale") is None
+    # The next story that names the place finds it, with the shape.
+    desk.run(_HILL, policy="smart_merge", url=desk.other_url)
+    assert desk.place("Hill") == drawn
+    assert desk.story.live(url=desk.other_url) == ["Hill"]
+
+
+@pytest.mark.parametrize("policy", ["replace", "smart_merge"])
+def test_a_shape_that_the_editor_cleared_does_not_keep_the_place(desk: _Desk, policy: str) -> None:
+    desk.run(_HILL, policy="smart_merge")
+    desk.draw("Hill")
+    desk.draw("Hill", None)
+    desk.run(_LAKE, policy=policy)
+    assert desk.names() == ["Lake"]
+
+
+def test_a_replace_clears_only_its_own_story(desk: _Desk) -> None:
+    desk.run(_HILL, _DALE, policy="smart_merge")
+    desk.run(_HILL, _DALE, policy="smart_merge", url=desk.other_url)
+    drawn = desk.draw("Hill")
+    desk.run(_LAKE)
+    assert desk.story.live() == ["Lake"]
+    assert desk.story.live(url=desk.other_url) == ["Dale", "Hill"]
+    assert desk.place("Hill") == drawn
+
+
+def test_an_editor_can_still_remove_a_place_with_a_drawn_shape(desk: _Desk) -> None:
+    desk.run(_HILL, _DALE, policy="smart_merge")
+    drawn = desk.draw("Hill")
+    article_id = desk.sql(
+        "SELECT id FROM substrate_article WHERE url = :url", url=desk.story.url
+    ).scalar_one()
+    response = desk.client.delete(
+        f"/v1/locations/{drawn[0]}?project_slug={desk.slug}&article_id={article_id}"
+    )
+    assert response.status_code == 200, response.text
+    assert desk.names() == ["Dale"]
+
+
+@pytest.mark.parametrize("change", ["edited = true", "added = true", "source_kind = 'manual_add'"])
+def test_a_replace_keeps_the_places_that_an_editor_changed_in_the_story(
+    desk: _Desk, change: str
+) -> None:
+    desk.run(_HILL, _DALE, _PORT, policy="smart_merge")
+    desk.mark("Hill", change)
+    before = desk.place("Hill")
+    for removed in (2, 1):
+        summary = desk.run(_LAKE)
+        assert desk.story.live() == ["Hill", "Lake"]
+        assert desk.names() == ["Hill", "Lake"]
+        assert desk.place("Hill") == before
+        assert (summary.removed, summary.disposed, summary.preserved) == (removed, removed, 1)
+
+
+def test_a_replace_does_not_bring_back_a_place_that_the_editor_removed(desk: _Desk) -> None:
+    desk.run(_HILL, _DALE, policy="smart_merge")
+    desk.run(_HILL, policy="smart_merge", url=desk.other_url)
+    desk.mark("Hill", "edited = true, deleted = true")
+    desk.run(_LAKE)
+    assert desk.story.live() == ["Lake"]
+
+
+def test_a_replace_updates_a_kept_place_that_the_new_run_names(desk: _Desk) -> None:
+    """As for people and organizations: the association stays, with the values of the new run."""
+    desk.run(_HILL, _DALE, policy="smart_merge")
+    desk.mark("Hill", "edited = true, role_in_story = 'Old role'")
+    summary = desk.run({**_HILL, "role_in_story": "New role"})
+    assert desk.story.live() == ["Hill"]
+    role, edited = desk.sql(
+        "SELECT m.role_in_story, m.edited FROM substrate_location_mention m "
+        "JOIN substrate_location l ON l.id = m.location_id WHERE l.project_id = :p"
+    ).one()
+    assert (role, edited) == ("New role", True)
+    assert (summary.added, summary.updated, summary.removed, summary.preserved) == (0, 1, 1, 0)
+
+
+# --- the check for a failed geocoder looks only at what the replace cleared ---
+
+
+def test_a_run_with_no_places_can_clear_a_story_that_has_a_kept_place(desk: _Desk) -> None:
+    desk.run(_HILL, _DALE, _LAKE, _PORT, policy="smart_merge")
+    desk.mark("Hill", "edited = true")
+    summary = desk.run()
+    assert desk.names() == desk.story.live() == ["Hill"]
+    assert (summary.removed, summary.preserved) == (3, 1)
+
+
+def test_kept_places_do_not_hide_a_failed_geocoder(desk: _Desk) -> None:
+    desk.run(_HILL, _DALE, _LAKE, _PORT, policy="smart_merge")
+    for name in ("Hill", "Dale"):
+        desk.mark(name, "edited = true")
+    before = desk.story.rows()
+    with pytest.raises(DestructiveGeographyReplaceBlocked, match=r"2 geometry.* to 0"):
+        desk.run(_place("Lake", None), _place("Port", None))
+    assert desk.story.rows() == before
+
+
+# --- an editor saves while the story runs again ---
+
+
+@pytest.mark.parametrize("policy", ["replace", "smart_merge"])
+@pytest.mark.parametrize("work", ["shape", "association"])
+def test_a_rerun_sees_what_an_editor_saves_at_the_same_time(
+    desk: _Desk, policy: str, work: str
+) -> None:
+    desk.run(_HILL, policy="smart_merge")
+    statement = {
+        "shape": "UPDATE substrate_location SET source_details_json = (source_details_json::jsonb "
+        """|| '{"geometry_editorial_override": true}')::json WHERE id = :id""",
+        "association": "UPDATE substrate_location_mention SET edited = true "
+        "WHERE location_id = :id",
+    }[work]
+    place = desk.place("Hill")
+    assert place is not None
+    errors: list[BaseException] = []
+
+    def rerun() -> None:
+        try:
+            desk.run(_LAKE, policy=policy)
+        except BaseException as error:
+            errors.append(error)
+
+    with desk.engine.connect() as editor:
+        editor.execute(text(statement), {"id": place[0]})
+        thread = Thread(target=rerun)
+        thread.start()
+        waits = "SELECT :pid = ANY(pg_blocking_pids(pid)) FROM pg_stat_activity"
+        pid = editor.execute(text("SELECT pg_backend_pid()")).scalar_one()
+        for _ in range(200):
+            with desk.engine.connect() as watcher:
+                if True in watcher.execute(text(waits), {"pid": pid}).scalars().all():
+                    break
+            sleep(0.05)
+        else:
+            pytest.fail("the rerun did not wait for the editor")
+        editor.commit()
+    thread.join(30)
+    assert errors == []
+    assert desk.names() == ["Hill", "Lake"]
+    assert desk.story.live() == (["Lake"] if work == "shape" else ["Hill", "Lake"])

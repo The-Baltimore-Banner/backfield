@@ -250,6 +250,9 @@ def _persist_pass(
             article_id=int(article.id),
             stylebook_id=stylebook_id,
         )
+        # What is left is what an editor keeps. It was not replaced, so it says nothing about
+        # whether the new run found the rest again.
+        geometry_before_replace -= count_article_geometry(session, article_id=int(article.id))
 
     ctx = PersistContext(
         project_id=int(project_id),
@@ -289,7 +292,7 @@ def _persist_pass(
         retired_mentions += handler_result.retired_mentions
         disposed_substrates += handler_result.disposed_substrates
 
-    if geometry_before_replace is not None:
+    if geometry_before_replace is not None and replace_stats is not None:
         # Post-condition, inside the persist transaction: the fresh write has
         # run by now, so this compares what the article ended with against what
         # it started with. Raising rolls back the delete as well as the write.
@@ -297,6 +300,7 @@ def _persist_pass(
             session,
             article_id=int(article.id),
             before=int(geometry_before_replace),
+            kept_location_ids=replace_stats.kept_location_ids,
         )
     if replace_stats is not None and (
         replace_stats.mentions_cleared or replace_stats.substrates_disposed

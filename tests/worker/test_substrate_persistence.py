@@ -830,7 +830,7 @@ def test_smart_merge_preserves_editor_touched_stale_places() -> None:
         assert result.reconciliation_summary.removed == 0
 
 
-def test_replace_clears_editor_touched_places_and_allows_future_readd() -> None:
+def test_replace_clears_machine_places_and_allows_future_readd() -> None:
     engine = create_engine("sqlite://", echo=False)
     SQLModel.metadata.create_all(engine)
 
@@ -855,9 +855,6 @@ def test_replace_clears_editor_touched_places_and_allows_future_readd() -> None:
             },
             db_output_params={"reconciliation_policy": "smart_merge"},
         )
-        mention = session.exec(select(SubstrateLocationMention)).one()
-        mention.edited = True
-        session.add(mention)
         session.commit()
 
         result = persist_from_consolidated(

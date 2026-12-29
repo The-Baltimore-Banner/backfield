@@ -450,6 +450,7 @@ class LocationPersistHandler:
         if ctx.replace_stats is not None:
             removed = ctx.replace_stats.mentions_cleared
             disposed = ctx.replace_stats.substrates_disposed
+            preserved += len(ctx.replace_stats.kept_location_ids - touched_location_ids)
 
         return HandlerPersistResult(
             summary=DomainReconciliationSummary(

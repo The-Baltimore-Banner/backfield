@@ -15,6 +15,9 @@ from backfield_db.text_sanitize import strip_nul_bytes
 from backfield_entities.entities.linking.substrate_actions import (
     dispose_orphan_substrate_without_requeue,
 )
+from backfield_entities.entities.location.geometry_apply import (
+    substrate_has_editorial_geometry_override,
+)
 from backfield_entities.entities.location.types import (
     PLACE_MENTION_EXTENT_COEXTENSIVE,
     PLACE_MENTION_EXTENT_VALUES,
@@ -238,6 +241,12 @@ def _parse_nature_secondary_tags(entry: dict[str, Any]) -> list[str]:
     return uniq
 
 
+def mention_is_from_an_editor(mention: SubstrateLocationMention) -> bool:
+    """True when an editor added or changed the association, so that a re-run must keep it."""
+    source_kind = str(mention.source_kind or "").strip()
+    return bool(mention.edited or mention.added) or source_kind not in ("", "agate_geocode")
+
+
 def retire_stale_article_mentions_for_rerun(
     session: Session,
     *,
@@ -249,11 +258,16 @@ def retire_stale_article_mentions_for_rerun(
     Keeps mentions for ``touched_location_ids`` (current ingest) and user-edited rows.
     Returns ``(mentions_retired, location_ids_with_retired_mentions)``.
     """
+    # Locked and read again: an editor can save one of these while the story runs.
     mentions = session.exec(
-        select(SubstrateLocationMention).where(
+        select(SubstrateLocationMention)
+        .where(
             col(SubstrateLocationMention.article_id) == article_id,
             col(SubstrateLocationMention.deleted).is_(False),
         )
+        .order_by(col(SubstrateLocationMention.id))
+        .with_for_update(key_share=True)
+        .execution_options(populate_existing=True)
     ).all()
     retired = 0
     retired_location_ids: set[int] = set()
@@ -262,10 +276,7 @@ def retire_stale_article_mentions_for_rerun(
         lid = int(mention.location_id)
         if lid in touched_location_ids:
             continue
-        if mention.edited or mention.added:
-            continue
-        sk = str(mention.source_kind or "").strip()
-        if sk and sk != "agate_geocode":
+        if mention_is_from_an_editor(mention):
             continue
         mention.deleted = True
         mention.updated_at = now
@@ -288,11 +299,14 @@ def dispose_orphan_substrates_after_retired_mentions(
 
     Used after :func:`retire_stale_article_mentions_for_rerun` so superseded geocode
     identities do not remain linked on a canonical with an empty Mentions group.
+
+    A row with a shape that an editor drew stays, with its link and no mention. The shape belongs
+    to the place and not to the story, and the next story that names the place finds it.
     """
     if not location_ids:
         return 0
     disposed = 0
-    for lid in location_ids:
+    for lid in sorted(location_ids):
         remaining = int(
             session.scalar(
                 select(func.count())
@@ -306,8 +320,13 @@ def dispose_orphan_substrates_after_retired_mentions(
         )
         if remaining > 0:
             continue
-        loc = session.get(SubstrateLocation, int(lid))
+        # Locked and read again: an editor can draw the shape while the story runs.
+        loc = session.get(
+            SubstrateLocation, int(lid), with_for_update=True, populate_existing=True
+        )
         if loc is None or int(loc.project_id) != int(project_id):
+            continue
+        if substrate_has_editorial_geometry_override(loc):
             continue
         dispose_orphan_substrate_without_requeue(
             session,
