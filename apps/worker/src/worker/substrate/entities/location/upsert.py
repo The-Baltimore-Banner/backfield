@@ -85,6 +85,9 @@ _STYLEBOOK_LOCATION_TYPES_DISAMBIGUATE_BY_NAME = (
 )
 
 
+# ``geocode_type`` of an answer that the agent read from ``substrate_location_cache``.
+_CACHE_GEOCODE_TYPE = "cache"
+
 _LINE_GEOMETRY_TYPES = ("LineString", "MultiLineString")
 _POLYGON_GEOMETRY_TYPES = ("Polygon", "MultiPolygon")
 
@@ -135,6 +138,10 @@ def _upsert_location_cache(
 ) -> None:
     normalized_query = _normalize_name(query_text)
     if not normalized_query:
+        return
+
+    if geocode_type == _CACHE_GEOCODE_TYPE:
+        # The answer came from a cache row, so that row stays as the geocoder's answer made it.
         return
 
     if geometry_value is None and geometry_json is None and not geocode_result:
@@ -998,6 +1005,11 @@ def _location_fields_for_entry(
     )
 
 
+def _merged_fingerprint(loc: SubstrateLocation, fingerprint: str, *, from_cache: bool) -> str:
+    """A cached answer does not change the address, so the stored fingerprint stays correct."""
+    return (loc.identity_fingerprint or fingerprint) if from_cache else fingerprint
+
+
 def _upsert_location(
     session: Session,
     *,
@@ -1050,6 +1062,12 @@ def _upsert_location(
     external_id = fields.external_id
     fingerprint = fields.fingerprint
     geocoded = entry.get("geocoded")
+
+    # A cached answer has the name in place of the address, and it does not say which geocoder gave
+    # the first answer. So a place that is saved already keeps its own values.
+    from_cache = geocode_type == _CACHE_GEOCODE_TYPE
+    merged_geocode_type = None if from_cache else geocode_type
+    merged_formatted_address = None if from_cache else formatted_address
 
     router_audit = _router_audit_from_place_entry(entry)
 
@@ -1157,12 +1175,12 @@ def _upsert_location(
                 status=status,
                 external_source=external_source,
                 external_id=external_id,
-                fingerprint=fingerprint,
-                geocode_type=geocode_type,
+                fingerprint=_merged_fingerprint(loc, fingerprint, from_cache=from_cache),
+                geocode_type=merged_geocode_type,
                 geocode_layer=geocode_layer,
                 geometry_kind=geometry_kind,
                 boundary_id=boundary_id,
-                formatted_address=formatted_address,
+                formatted_address=merged_formatted_address,
                 details=details,
                 geometry_value=geometry_value,
                 geometry_type_str=geometry_type_str,
@@ -1216,12 +1234,12 @@ def _upsert_location(
         status=status,
         external_source=external_source,
         external_id=external_id,
-        fingerprint=fingerprint,
-        geocode_type=geocode_type,
+        fingerprint=_merged_fingerprint(loc, fingerprint, from_cache=from_cache),
+        geocode_type=merged_geocode_type,
         geocode_layer=geocode_layer,
         geometry_kind=geometry_kind,
         boundary_id=boundary_id,
-        formatted_address=formatted_address,
+        formatted_address=merged_formatted_address,
         details=details,
         geometry_value=geometry_value,
         geometry_type_str=geometry_type_str,
