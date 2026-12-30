@@ -779,17 +779,17 @@ def maybe_prune_ingest_orphan_location_canonical(
             is_location_catalog_editorial_provenance(str(row.provenance)) for row in alias_rows
         ):
             return False
-        _delete_pruned_location_canonical(session, stylebook_id=stylebook_id, canon=canon)
+        delete_unused_location_canonical(session, stylebook_id=stylebook_id, canon=canon)
         return True
 
     if not removed_substrate_ingest_alias:
         return False
 
-    _delete_pruned_location_canonical(session, stylebook_id=stylebook_id, canon=canon)
+    delete_unused_location_canonical(session, stylebook_id=stylebook_id, canon=canon)
     return True
 
 
-def _delete_pruned_location_canonical(
+def delete_unused_location_canonical(
     session: Session,
     *,
     stylebook_id: int,

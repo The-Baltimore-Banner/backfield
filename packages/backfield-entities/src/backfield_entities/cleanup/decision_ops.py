@@ -33,7 +33,7 @@ from backfield_entities.entities.linking.substrate_actions import (
     link_substrate_to_canonical_atomic as link_location_to_canonical,
 )
 from backfield_entities.entities.location.persist import refresh_aliases_for_linked_location
-from backfield_entities.entities.location.place_name_reviews import mark_place_name_solved
+from backfield_entities.entities.location.place_name_reviews import mark_place_edited
 from backfield_entities.entities.location.types import PLACE_EXTRACT_LOCATION_TYPES
 from backfield_entities.entities.organization.persist import (
     link_substrate_to_canonical_atomic as link_organization_to_canonical,
@@ -166,7 +166,7 @@ def link_candidate(
     ]
     session.add(candidate)
     if models.name == "locations":
-        mark_place_name_solved(session, candidate)
+        mark_place_edited(session, candidate)
     return str(canonical.id)
 
 
@@ -219,7 +219,7 @@ def create_candidate_canonical(
     ]
     session.add(candidate)
     if models.name == "locations":
-        mark_place_name_solved(session, candidate)
+        mark_place_edited(session, candidate)
     return canonical_id
 
 

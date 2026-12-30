@@ -1,5 +1,6 @@
 import { NavLink } from "react-router-dom"
 import { useProjectCatalogScope } from "@/lib/catalogNavigation"
+import { useCanEditStylebook } from "@/lib/stylebookEditContext"
 import { cn } from "@/lib/utils"
 
 const tabClass = ({ isActive }: { isActive: boolean }) =>
@@ -12,6 +13,7 @@ const tabClass = ({ isActive }: { isActive: boolean }) =>
 
 export function StylebookHomeTabs() {
   const { catalogBasePath, catalogScopeSuffix } = useProjectCatalogScope()
+  const canEdit = useCanEditStylebook()
   const cleanupPath = `${catalogBasePath}/cleanup${catalogScopeSuffix}`
   const recentPath = `${catalogBasePath}/recent${catalogScopeSuffix}`
 
@@ -26,6 +28,14 @@ export function StylebookHomeTabs() {
       <NavLink to={recentPath} className={tabClass}>
         Recent
       </NavLink>
+      {canEdit ? (
+        <NavLink
+          to={`${catalogBasePath}/place-names${catalogScopeSuffix}`}
+          className={tabClass}
+        >
+          Place names
+        </NavLink>
+      ) : null}
     </nav>
   )
 }

@@ -32,6 +32,7 @@ from sqlmodel import Session, col, select
 
 from backfield_entities.geo.boundary_lookup import CountyUnit, find_counties
 from backfield_entities.geo.place_write_lock import hold_place_writes
+from backfield_entities.ingest.article_external_identity import same_story
 
 #: The slug of the one organization whose stories may ask a model. Empty means nobody.
 FALLBACK_ORGANIZATION_ENV = "BACKFIELD_PLACE_NAME_FALLBACK_ORGANIZATION"
@@ -60,17 +61,17 @@ class ReviewReason(StrEnum):
 #: What an editor reads. The codes are for the program.
 REVIEW_MESSAGES: dict[ReviewReason, str] = {
     ReviewReason.undone: "An editor undid the answer for this name.",
-    ReviewReason.not_sure: "The model was not sure which place the story means.",
-    ReviewReason.bad_answer: "The model gave an answer that is not possible for this place.",
-    ReviewReason.call_failed: "The model did not answer.",
-    ReviewReason.spelling_not_confirmed: "The check of the spelling did not agree.",
-    ReviewReason.spelling_check_failed: "The check of the spelling did not answer.",
+    ReviewReason.not_sure: "The AI was not sure which place the story means.",
+    ReviewReason.bad_answer: "The AI gave an answer that is not possible for this place.",
+    ReviewReason.call_failed: "The AI did not answer.",
+    ReviewReason.spelling_not_confirmed: "The AI read this spelling in two different ways.",
+    ReviewReason.spelling_check_failed: "The AI did not answer a second question about it.",
     ReviewReason.spelling_conflict: "This spelling already has another meaning.",
     ReviewReason.still_missing: "The state or county is still missing.",
     ReviewReason.point_elsewhere: "The point on the map is in another state or country.",
     ReviewReason.point_unknown: "The state of the point on the map is not known.",
     ReviewReason.other_boundary: "A place with the same name has another outline.",
-    ReviewReason.geocoder: "The geocoder found no good match.",
+    ReviewReason.geocoder: "The map search found no good match.",
 }
 
 
@@ -311,6 +312,18 @@ def has_undone_answer(session: Session, scope: AnswerScope, *, term: str = "") -
     """
     if any(row.status == PLACE_ANSWER_UNDONE for row in _story_rows(session, scope)):
         return True
+    # The story can be known by another name now, when no article was saved with the first one.
+    answer = StylebookPlaceNameAnswer
+    undone = session.exec(
+        select(answer).where(
+            col(answer.organization_id) == scope.organization_id,
+            col(answer.story_key) != "",
+            col(answer.name_key) == spelling_key(scope.original_name),
+            col(answer.status) == PLACE_ANSWER_UNDONE,
+        )
+    ).all()
+    if any(same_story((row.story_key, *row.story_keys), scope.story_keys) for row in undone):
+        return True
     spelling = _spelling_row(session, scope, term)
     return spelling is not None and spelling.status == PLACE_ANSWER_UNDONE
 
@@ -371,6 +384,7 @@ def save_answer(
     row = StylebookPlaceNameAnswer(
         organization_id=scope.organization_id,
         story_key="" if term else scope.story_keys[0],
+        story_keys=[] if term else list(scope.story_keys),
         text_hash="" if term else scope.text_hash,
         location_type="" if term else scope.location_type,
         kind=scope.kind,

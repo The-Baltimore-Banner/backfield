@@ -57,7 +57,7 @@ _TESTS = str(Path(__file__).parent) + "/"
 CALLER_TAKES_THE_LOCK = frozenset(
     {
         "_before_state",
-        "_delete_pruned_location_canonical",
+        "delete_unused_location_canonical",
         "_guarded_update",
         "_lock_substrate_location_row",
         "_reset_substrate_links_for_stylebook_delete",

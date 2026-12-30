@@ -83,6 +83,7 @@ def mark_geometry_editorial_override(location: SubstrateLocation) -> None:
     )
     details[GEOMETRY_EDITORIAL_OVERRIDE_KEY] = True
     location.source_details_json = details
+    location.edited_by_person = True
 
 
 class NoGeographyToApplyError(ValueError):

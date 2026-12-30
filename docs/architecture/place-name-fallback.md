@@ -39,7 +39,8 @@ After an answer, the name is checked again. A city in the United States or Canad
 
 | Table | Holds |
 |---|---|
-| `stylebook_place_name_answer` | One row for each answer. A learned spelling has an empty story, text hash, and type. An answer never changes. It is `active` or `undone`. |
+| `stylebook_place_name_answer` | One row for each answer. A learned spelling has an empty story, text hash, and type. An answer never changes. It is `active` or `undone`, and `undo_id` names its undo. An answer for one story also has every name that the story was known by (`story_keys`). |
+| `stylebook_place_name_undo` | One row for each undo: who, when, what it removed, and what it kept. |
 | `substrate_place_name_answer_use` | One row for each place of a story that needed the fallback: the answer, the reason for review, the codes, and the ids of the rows that it uses, with a flag for each row that it added. It is history, so the ids are not foreign keys. |
 | `substrate_location_mention_source` | Why a story has a mention now: the rules read a name (`use_id` is empty), or a use record. A new run replaces the sources of the old one. Mentions from before this table have none. |
 
@@ -74,3 +75,32 @@ When a person edits, links, or draws it, the mention stays with the story in lat
 ## The lock
 
 Each transaction that writes a saved answer, a place row, a mention, a catalog record of a place, or a search entry of a place takes the lock of the organization first (`geo/place_write_lock.py`). A story save looks for an undone answer again under that lock. No model, geocoder, or other service is called while it is held.
+
+## The page and the undo
+
+The Stylebook has a page with the learned spellings, the answers for one story, and the places that went to review. It shows all projects of the organization, also while the fallback is off. `?answer=<id>` and `?place=<use id>` show one entry, and these links stay valid, because neither row is ever deleted.
+
+An editor of any Stylebook of the organization, or an administrator of the organization, can open it and undo an answer. The answers belong to the organization and not to one Stylebook. The server checks this in each route.
+
+An undo is one transaction (`entities/location/place_name_undo.py`):
+
+1. It takes the lock of the organization and sets the answer to `undone`. For an answer for one story, it also undoes the other answers for that name in the story, whatever text or type they are for. A learned spelling stays active. The story is the one that used the answer. When a run stopped before it saved a use, the names decide, and an id of the source counts more than a URL.
+2. It removes the sources that name the answer. Each of them that belonged to a live mention becomes a place for review in its story, with the reason `answer_undone`.
+3. It removes each mention that has no source left. A mention that a person edited or added stays.
+4. It looks at each place row and catalog record that a use of the answer names, also an old use. It removes a row with the mark `added_by_place_answer` when nothing else needs it and no person changed it. A later undo looks at the rows that stay again.
+5. It deletes the search entries of the changed rows, and lists the stories in `substrate_location_search_rebuild`.
+
+| Row | It stays when |
+|---|---|
+| Place | A person changed it (`edited_by_person`, or a drawn shape), or a live mention uses it |
+| Catalog record | A person or an agent changed it (`stylebook_activity`, metadata, or an alias that the machine did not write), a saved place is linked to it, or it has an open connection with evidence from a person or from another story |
+
+The undo never changes an alias of a record that stays. An answered place can also have changed the extent of another mention, because it was inside that place. The undo decides these extents again.
+
+A preview is the same undo, rolled back. So it holds the lock of the organization for a short time, and no story is saved then.
+
+### An undo while other work runs
+
+- A story save looks for undone answers again under the lock. When it waits for a model, it gives the lock up. After the wait it looks again, and it takes over the places for review that the undo added. When the undo removed a place that the rules read in this story, the save adds it again.
+- An index job writes a vector only when the text of the entry is still the text that it sent to the provider. When the text changed, it starts again.
+- An index job of a project also builds the entries of all stories in `substrate_location_search_rebuild` of that project. The undo starts one, and the page starts one when a request is older than five minutes. A request is deleted when its entries are ready.

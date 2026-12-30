@@ -24,7 +24,7 @@ from backfield_entities.entities.linking.substrate_actions import (
     unlink_substrate_from_canonical,
 )
 from backfield_entities.entities.location.geometry_apply import save_edited_place_geometry
-from backfield_entities.entities.location.place_name_reviews import mark_place_name_solved
+from backfield_entities.entities.location.place_name_reviews import mark_place_edited
 from backfield_entities.entities.location.types import PLACE_EXTRACT_LOCATION_TYPES
 from backfield_entities.geo.boundary_lock import hold_boundary_shapes, lock_shapes
 from backfield_entities.geo.geometry_bind import GeometryBindError
@@ -428,6 +428,7 @@ def unlink_substrate_from_canonical_route(
         )
     except ValueError as e:
         raise HTTPException(status_code=409, detail=str(e)) from e
+    mark_place_edited(session, loc)
     session.commit()
     enqueue_semantic_reindex_for_entity(
         session,
@@ -476,7 +477,7 @@ def link_substrate_to_canonical_route(
         if "not in this stylebook" in msg:
             raise HTTPException(status_code=400, detail=msg) from e
         raise HTTPException(status_code=409, detail=msg) from e
-    mark_place_name_solved(session, loc)
+    mark_place_edited(session, loc)
     session.commit()
     enqueue_semantic_reindex_for_entity(
         session,
@@ -628,7 +629,7 @@ def patch_location(
     if body.status is not None:
         loc.status = _map_incoming_status(body.status) or body.status
     if (loc.name, loc.location_type, loc.formatted_address, loc.status) != before:
-        mark_place_name_solved(session, loc)
+        mark_place_edited(session, loc)
     session.add(loc)
     session.commit()
     if location_patch_affects_semantic_index(body):
@@ -664,7 +665,7 @@ def patch_location_geometry(
         save_edited_place_geometry(session, loc, body.geometry_json)
     except GeometryBindError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    mark_place_name_solved(session, loc)
+    mark_place_edited(session, loc)
     loc.updated_at = datetime.now(UTC)
     session.add(loc)
     session.commit()

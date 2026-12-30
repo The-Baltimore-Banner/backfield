@@ -7,7 +7,7 @@ from typing import Any
 from backfield_auth.gate import require_org_admin
 from backfield_db import Stylebook, StylebookMembership
 from fastapi import HTTPException
-from sqlmodel import Session, select
+from sqlmodel import Session, col, select
 
 from stylebook_api.stylebook_scope import require_stylebook_by_slug_in_auth_org
 
@@ -45,6 +45,34 @@ def can_edit_stylebook(
         )
     ).first()
     return row is not None
+
+
+def require_edit_access_to_any_stylebook(
+    session: Session, *, auth: dict[str, Any], organization_id: int
+) -> None:
+    """For data that belongs to the organization and not to one Stylebook.
+
+    An administrator of the organization has it, and an editor of any of its Stylebooks.
+    """
+    user = auth.get("user")
+    if auth.get("type") == "session" and user is not None and user.id is not None:
+        try:
+            require_org_admin(session, auth, organization_id)
+            return
+        except HTTPException:
+            pass
+        membership = session.exec(
+            select(StylebookMembership.id)
+            .join(Stylebook, col(Stylebook.id) == col(StylebookMembership.stylebook_id))
+            .where(
+                Stylebook.organization_id == organization_id,
+                StylebookMembership.user_id == int(user.id),
+                StylebookMembership.role == "editor",
+            )
+        ).first()
+        if membership is not None:
+            return
+    raise HTTPException(status_code=403, detail="No permission to edit a stylebook")
 
 
 def require_stylebook_edit_access(

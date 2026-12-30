@@ -301,3 +301,21 @@ class SubstrateLocationSemanticDocument(SQLModel, table=True):
     updated_at: datetime = Field(
         sa_column=Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
     )
+
+
+class SubstrateLocationSearchRebuild(SQLModel, table=True):
+    """A story whose location search entries must be built again.
+
+    It is written in the transaction that changes the places. The index job deletes it when the
+    entries are ready, so a job that never started is not lost. A newer request for the same story
+    replaces the row and has another id, and a job deletes only the row that it saw.
+    """
+
+    __tablename__ = "substrate_location_search_rebuild"
+
+    id: int | None = Field(default=None, primary_key=True)
+    project_id: int = Field(foreign_key="backfield_project.id", ondelete="CASCADE", index=True)
+    article_id: int = Field(foreign_key="substrate_article.id", ondelete="CASCADE", unique=True)
+    created_at: datetime = Field(
+        sa_column=Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    )

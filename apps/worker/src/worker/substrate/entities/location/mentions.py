@@ -10,7 +10,6 @@ from backfield_db import (
     SubstrateLocationMention,
     SubstrateLocationMentionOccurrence,
 )
-from backfield_db.boundary_models import BackfieldBoundary
 from backfield_db.text_sanitize import strip_nul_bytes
 from backfield_entities.entities.linking.substrate_actions import (
     dispose_orphan_substrate_without_requeue,
@@ -18,19 +17,22 @@ from backfield_entities.entities.linking.substrate_actions import (
 from backfield_entities.entities.location.geometry_apply import (
     substrate_has_editorial_geometry_override,
 )
+from backfield_entities.entities.location.mention_rows import (
+    ANSWERED_NAME_KEY,
+    mention_is_from_an_editor,
+    retire_mention,
+    suppress_system_occurrences,
+)
+from backfield_entities.entities.location.place_name_answers import fallback_of_entry
 from backfield_entities.entities.location.types import (
     PLACE_MENTION_EXTENT_COEXTENSIVE,
     PLACE_MENTION_EXTENT_VALUES,
-    PLACE_MENTION_EXTENT_WITHIN_PLACE,
     PLACE_MENTION_NATURE_VALUES,
 )
-from backfield_entities.geo.place_shape import has_shape
 from sqlalchemy import false, func
-from sqlalchemy.orm import aliased
 from sqlmodel import Session, col, select
 
 from worker.substrate.common import _WS_RE, _utcnow
-from worker.substrate.entities.location.mention_sources import clear_mention_sources
 from worker.substrate.entities.location.span import _find_mention_span
 from worker.substrate.entities.location.upsert import (
     _display_name_for_place_entry,
@@ -109,118 +111,6 @@ def _extent_for_mention(
     return _normalize_extent(entry)
 
 
-# Roles that make a mention evidence of a narrower focus. A ``context`` or
-# ``person`` mention is incidental, so containing one says nothing about whether
-# the container is the story.
-_FOCUS_NATURES = frozenset({"primary", "secondary", "subject"})
-
-# A contained shape bigger than this share of its container is treated as the
-# same place drawn twice, not as a narrower focus inside it. Every stored
-# polygon is a 5-point bounding box rather than a true boundary, so two renderings
-# of one place can nest without being nested in reality. Measured on the pilot
-# 2026-12-09: the largest genuine contained/container ratio is 0.3146
-# (Anne Arundel County inside "Central Maryland, MD"), so 0.5 excludes nothing
-# real while still refusing a near-duplicate.
-_CONTAINER_MAX_CONTAINED_AREA_RATIO = 0.5
-
-
-def _contains_any(session: Session, *, outer_id: int, inner_ids: list[int]) -> bool:
-    """True when the outer place contains one of the inner places that is clearly smaller."""
-    outer_place, inner_place = aliased(SubstrateLocation), aliased(SubstrateLocation)
-    outer_boundary, inner_boundary = aliased(BackfieldBoundary), aliased(BackfieldBoundary)
-    # A linked place has its shape in the boundary store.
-    outer = func.coalesce(outer_boundary.geometry, outer_place.geometry)
-    inner = func.coalesce(inner_boundary.geometry, inner_place.geometry)
-    found = session.execute(
-        select(inner_place.id)
-        .select_from(outer_place)
-        .join(inner_place, col(inner_place.id).in_(inner_ids))
-        .join(outer_boundary, outer_boundary.id == outer_place.boundary_id, isouter=True)
-        .join(inner_boundary, inner_boundary.id == inner_place.boundary_id, isouter=True)
-        .where(
-            outer_place.id == outer_id,
-            func.ST_Contains(outer, inner),
-            ~func.ST_Equals(outer, inner),
-            func.ST_Area(inner) <= _CONTAINER_MAX_CONTAINED_AREA_RATIO * func.ST_Area(outer),
-        )
-        .limit(1)
-    ).first()
-    return found is not None
-
-
-def demote_container_mentions_for_article(
-    session: Session,
-    *,
-    article_id: int,
-) -> int:
-    """Refuse ``coextensive`` to a mention that contains the story's own focus.
-
-    A shape cannot *be* the story when the article names a smaller area that is.
-    Maryland is a superset of its counties, so "Maryland" on a county race is a
-    container, not the subject, and leaving it ``coextensive`` lets a small search
-    anywhere in the state return that article -- the behaviour containment exists
-    to end.
-
-    Writes ``within_place``; **never** ``None``. The predicate's first arm is
-    ``extent IS DISTINCT FROM 'within_place'``, so NULL and ``coextensive`` admit
-    a row alike. Clearing the field would be a no-op.
-
-    Like ``_extent_for_mention``, the derivation wins over the extractor, and for
-    the same reason: the geometry we stored admits no other reading. Returns the
-    number of mentions demoted.
-    """
-    rows = list(
-        session.exec(
-            select(SubstrateLocationMention, SubstrateLocation)
-            .join(
-                SubstrateLocation,
-                col(SubstrateLocation.id) == col(SubstrateLocationMention.location_id),
-            )
-            .where(
-                col(SubstrateLocationMention.article_id) == int(article_id),
-                col(SubstrateLocationMention.deleted) == False,  # noqa: E712
-                has_shape(SubstrateLocation),
-            )
-        ).all()
-    )
-    areas: list[tuple[SubstrateLocationMention, SubstrateLocation]] = [
-        (mention, location)
-        for mention, location in rows
-        if str(getattr(location, "geometry_type", "") or "").strip().lower()
-        != _POINT_GEOMETRY_TYPE
-    ]
-    if len(areas) < 2:
-        return 0
-
-    focus_ids = [
-        int(location.id)
-        for mention, location in areas
-        if str(mention.nature or "").strip().lower() in _FOCUS_NATURES
-        and location.id is not None
-    ]
-    if not focus_ids:
-        return 0
-
-    demoted = 0
-    for mention, location in areas:
-        if str(mention.extent or "") != PLACE_MENTION_EXTENT_COEXTENSIVE:
-            continue
-        if location.id is None:
-            continue
-        inner_ids = [lid for lid in focus_ids if lid != int(location.id)]
-        if not inner_ids:
-            continue
-        if not _contains_any(session, outer_id=int(location.id), inner_ids=inner_ids):
-            continue
-        mention.extent = PLACE_MENTION_EXTENT_WITHIN_PLACE
-        mention.updated_at = _utcnow()
-        session.add(mention)
-        demoted += 1
-    if demoted:
-        session.flush()
-    return demoted
-
-
 def _parse_nature_secondary_tags(entry: dict[str, Any]) -> list[str]:
     raw = entry.get("nature_secondary_tags")
     if raw is None:
@@ -240,12 +130,6 @@ def _parse_nature_secondary_tags(entry: dict[str, Any]) -> list[str]:
             seen.add(t)
             uniq.append(t)
     return uniq
-
-
-def mention_is_from_an_editor(mention: SubstrateLocationMention) -> bool:
-    """True when an editor added or changed the association, so that a re-run must keep it."""
-    source_kind = str(mention.source_kind or "").strip()
-    return bool(mention.edited or mention.added) or source_kind not in ("", "agate_geocode")
 
 
 def retire_stale_article_mentions_for_rerun(
@@ -272,18 +156,13 @@ def retire_stale_article_mentions_for_rerun(
     ).all()
     retired = 0
     retired_location_ids: set[int] = set()
-    now = _utcnow()
     for mention in mentions:
         lid = int(mention.location_id)
         if lid in touched_location_ids:
             continue
         if mention_is_from_an_editor(mention):
             continue
-        suppress_system_occurrences(session, mention_id=int(mention.id))  # type: ignore[arg-type]
-        clear_mention_sources(session, int(mention.id))  # type: ignore[arg-type]
-        mention.deleted = True
-        mention.updated_at = now
-        session.add(mention)
+        retire_mention(session, mention)
         retired += 1
         retired_location_ids.add(lid)
     if retired:
@@ -338,27 +217,6 @@ def dispose_orphan_substrates_after_retired_mentions(
         )
         disposed += 1
     return disposed
-
-
-def suppress_system_occurrences(
-    session: Session,
-    *,
-    mention_id: int,
-) -> None:
-    """Soft-delete the system extraction occurrences of a mention that is retired or saved again."""
-    rows = session.exec(
-        select(SubstrateLocationMentionOccurrence).where(
-            col(SubstrateLocationMentionOccurrence.location_mention_id) == mention_id,
-            col(SubstrateLocationMentionOccurrence.suppressed).is_(False),
-            col(SubstrateLocationMentionOccurrence.source_kind) == "system_extraction",
-        )
-    ).all()
-    now = _utcnow()
-    for row in rows:
-        row.suppressed = True
-        row.updated_at = now
-        session.add(row)
-    session.flush()
 
 
 def _spans_for_mention_texts(
@@ -501,6 +359,9 @@ def _upsert_mention_and_occurrence(
         )
 
     source_details = {"run_id": run_id, "graph_id": graph_id, "places_bucket": bucket}
+    answered = fallback_of_entry(entry)
+    if answered is not None:
+        source_details[ANSWERED_NAME_KEY] = answered.original_name
     for order, (mention_text, span) in enumerate(_spans_for_mention_texts(
         article_text=article_text,
         mention_texts=mention_texts,

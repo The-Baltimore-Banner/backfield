@@ -39,6 +39,7 @@ import OrganizationDetail from "@/pages/OrganizationDetail"
 import CreateOrganization from "@/pages/CreateOrganization"
 import Cleanup from "@/pages/Cleanup"
 import CleanupCheck from "@/pages/CleanupCheck"
+import PlaceNames from "@/pages/PlaceNames"
 import Recent from "@/pages/Recent"
 import StubPage from "@/pages/StubPage"
 import NotFound from "@/pages/NotFound"
@@ -284,6 +285,7 @@ function OrganizationScopedRoutes() {
               <Route path="cleanup" element={<Cleanup />} />
               <Route path="cleanup/:checkId" element={<CleanupCheck />} />
               <Route path="recent" element={<Recent />} />
+              <Route path="place-names" element={<PlaceNames />} />
               <Route path="locations/candidates" element={<LocationCandidates />} />
               <Route path="locations/canonical" element={<Locations />} />
               <Route path="locations/canonical/:id" element={<LocationDetail />} />

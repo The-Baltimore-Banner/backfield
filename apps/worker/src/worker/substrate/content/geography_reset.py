@@ -5,14 +5,15 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from backfield_db import SubstrateLocationMention
+from backfield_entities.entities.location.mention_rows import (
+    mention_is_from_an_editor,
+    retire_mention,
+)
 from sqlmodel import Session, col, select
 
 from worker.substrate.content.geography_guard import places_of_article
-from worker.substrate.entities.location.mention_sources import clear_mention_sources
 from worker.substrate.entities.location.mentions import (
     dispose_orphan_substrates_after_retired_mentions,
-    mention_is_from_an_editor,
-    suppress_system_occurrences,
 )
 
 
@@ -71,10 +72,7 @@ def replace_machine_geography_for_article(
             continue
         if not mention.deleted:
             cleared_location_ids.add(int(mention.location_id))
-            suppress_system_occurrences(session, mention_id=int(mention.id))  # type: ignore[arg-type]
-            clear_mention_sources(session, int(mention.id))  # type: ignore[arg-type]
-        mention.deleted = True
-        session.add(mention)
+            retire_mention(session, mention)
         affected_location_ids.add(int(mention.location_id))
     session.flush()
 

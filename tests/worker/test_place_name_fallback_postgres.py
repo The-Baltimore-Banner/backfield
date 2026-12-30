@@ -332,6 +332,10 @@ def newsroom(monkeypatch: pytest.MonkeyPatch) -> Iterator[_Newsroom]:
         session.commit()
     leftovers = room.sql("SELECT id FROM substrate_place_name_answer_use WHERE project_id = :p")
     room.sql("DELETE FROM backfield_workspace WHERE organization_id = :o")
+    room.sql(
+        "DELETE FROM stylebook_activity WHERE stylebook_id IN "
+        "(SELECT id FROM stylebook WHERE organization_id = :o)"
+    )
     room.sql("DELETE FROM stylebook WHERE organization_id = :o")
     room.sql("DELETE FROM backfield_organization WHERE id = :o")
     assert leftovers == []

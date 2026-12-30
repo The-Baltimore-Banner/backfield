@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from typing import Any
 
 from backfield_db import (
     SubstrateLocationSemanticDocument,
@@ -24,6 +25,12 @@ from backfield_entities.ingest.semantic_indexing.embedding_contract import (
     EmbeddingVectorOutcome,
     PendingSemanticDocument,
 )
+
+_MODELS: dict[SemanticBuilderEntityType, type[Any]] = {
+    "person": SubstratePersonSemanticDocument,
+    "location": SubstrateLocationSemanticDocument,
+    "organization": SubstrateOrganizationSemanticDocument,
+}
 
 
 def _collect_person_pending(
@@ -236,14 +243,15 @@ def apply_embedding_batch_outcomes(
     summary = EmbeddingApplySummary()
     for outcome in outcomes:
         doc = outcome.document
-        if doc.entity_type == "person":
-            row = session.get(SubstratePersonSemanticDocument, doc.document_id)
-        elif doc.entity_type == "location":
-            row = session.get(SubstrateLocationSemanticDocument, doc.document_id)
-        else:
-            row = session.get(SubstrateOrganizationSemanticDocument, doc.document_id)
-        if row is None or not row.active:
-            summary.skipped += 1
+        # Read again: the provider was called since the text was read.
+        row = session.get(_MODELS[doc.entity_type], doc.document_id, populate_existing=True)
+        # A vector of an old text must not go with the new one. The row stays pending then.
+        if row is None or not row.active or str(row.search_text) != doc.search_text:
+            summary.skipped_documents.append(doc)
+            continue
+        if outcome.vector is None and row.embedding_status == SEMANTIC_EMBEDDING_STATUS_READY:
+            # Another job embedded the same text in the meantime.
+            summary.skipped_documents.append(doc)
             continue
         if doc.entity_type == "person":
             _apply_person_outcome(

@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 
 from backfield_db import SubstrateLocationMention, SubstrateLocationMentionSource
 from backfield_db.text_sanitize import strip_nul_bytes
+from backfield_entities.entities.location.mention_rows import clear_mention_sources
 from sqlmodel import Session, col, delete, select
 
 
@@ -16,14 +17,6 @@ class MentionSource:
     location_type: str
     #: The use record of an answered name. None when the rules read the name.
     use_id: int | None = None
-
-
-def clear_mention_sources(session: Session, mention_id: int) -> None:
-    session.exec(
-        delete(SubstrateLocationMentionSource).where(
-            col(SubstrateLocationMentionSource.mention_id) == mention_id
-        )
-    )
 
 
 @dataclass
@@ -38,6 +31,11 @@ class SourcesOfRun:
 
     def add(self, location_id: int, source: MentionSource) -> None:
         self._by_location.setdefault(location_id, {})[source] = None
+
+    def move(self, old_location_id: int, new_location_id: int) -> None:
+        """The place was saved again as another row."""
+        for source in self._by_location.pop(old_location_id, {}):
+            self.add(new_location_id, source)
 
     def save(
         self,

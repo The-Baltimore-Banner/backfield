@@ -349,7 +349,7 @@ def test_a_place_linked_after_the_read_does_not_deadlock_the_canonical_prune(
     try:
         with Session(engine) as session:
             try:
-                persist_module._delete_pruned_location_canonical(
+                persist_module.delete_unused_location_canonical(
                     session,
                     stylebook_id=seeded["stylebook_id"],
                     canon=session.get(StylebookLocationCanonical, canonical),  # type: ignore[arg-type]

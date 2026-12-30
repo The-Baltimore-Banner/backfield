@@ -14,6 +14,9 @@ from backfield_entities.canonical.link_commit_gate import (
     sync_link_commit_blocked,
 )
 from backfield_entities.canonical.plan_types import CanonicalPersistPlan
+from backfield_entities.entities.location.container_extent import (
+    demote_container_mentions_for_article,
+)
 from backfield_entities.entities.location.persist import (
     apply_canonical_persist_plan,
     apply_canonical_persist_plan_review_only,
@@ -43,7 +46,6 @@ from worker.substrate.entities.location.mention_sources import (
 )
 from worker.substrate.entities.location.mentions import (
     _upsert_mention_and_occurrence,
-    demote_container_mentions_for_article,
     dispose_orphan_substrates_after_retired_mentions,
     retire_stale_article_mentions_for_rerun,
 )
@@ -216,6 +218,7 @@ class LocationPersistHandler:
         )
         sources = SourcesOfRun()
         answered: list[tuple[str, dict[str, Any]]] = []
+        names: AnsweredNames | None = None
         answered_location_ids: frozenset[int] = frozenset()
         #: The places whose mention this first part of the save has written.
         saved_mentions: set[int] = set()
@@ -428,6 +431,13 @@ class LocationPersistHandler:
             # A commit released these locks too. Take them before the rows are locked again.
             hold_place_writes_for_project(session, ctx.project_id)
             hold_boundary_shapes(session)
+            if names is not None:
+                sources.save(
+                    session,
+                    article_id=int(ctx.article_id),
+                    location_ids=names.review_undone_answers(),
+                )
+                answered_location_ids = names.answered_location_ids
             applied = relock_in_id_order(
                 session,
                 col(SubstrateLocation.id),
@@ -441,11 +451,23 @@ class LocationPersistHandler:
                     .with_for_update(key_share=True)
                 ).first()
                 if loc is None:
-                    logger.warning(
-                        "substrate_location id=%s missing after adjudication LLM; skipping apply",
-                        item.location_id,
+                    # An undo of an answer, or an editor, removed the place while this story was
+                    # waiting. The rules read its name in this story, so it is saved again.
+                    again = _upsert_location(
+                        session,
+                        project_id=ctx.project_id,
+                        bucket=item.bucket,
+                        entry=item.entry,
+                        run_id=ctx.run_id,
+                        graph_id=ctx.graph_id,
+                        update_existing=policy != "add_only",
                     )
-                    continue
+                    if again is None:
+                        continue
+                    loc = again.location
+                    sources.move(item.location_id, int(loc.id))
+                    touched_location_ids.add(int(loc.id))
+                    waiting.add(int(loc.id))
                 if not _location_identity_matches_snapshot(loc, item):
                     logger.warning(
                         "substrate_location id=%s identity changed during adjudication; "

@@ -37,7 +37,12 @@ class EmbeddingApplySummary:
 
     indexed: int = 0
     failed: int = 0
-    skipped: int = 0
+    #: Rows that are gone, are ready by now, or have another text than the provider got.
+    skipped_documents: list[PendingSemanticDocument] = field(default_factory=list)
+
+    @property
+    def skipped(self) -> int:
+        return len(self.skipped_documents)
 
     def as_dict(self) -> dict[str, int]:
         return {
