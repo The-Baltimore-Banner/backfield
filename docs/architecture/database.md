@@ -207,6 +207,19 @@ statement and lock limits are applied with `SET LOCAL` per transaction. Short ne
 writes can use `null_pool_session`; normal request and task code uses the shared engine and
 releases sessions around long graph or model execution.
 
+## One writer of places for each organization
+
+A story save, an edit, a cleanup, and a boundary load each read place rows, decide something from them, and write. Each transaction that writes a saved place, a location mention or its text, a Stylebook location with its aliases and metadata, or a location search document therefore takes one advisory lock for its organization first (`backfield_entities/geo/place_write_lock.py`). Other organizations do not wait.
+
+- Take the lock before you read the rows and before any other lock. The full order is: the organization, the boundary lock, the turn of a merge, the saved places, and then the Stylebook records.
+- Do not call a model, a geocoder, or another service while the transaction holds the lock.
+- A commit releases the lock. Take it again when the work goes on after a commit.
+- A boundary load or a maintenance command that can change places of every organization takes all the locks, in ascending id order.
+- The people and organizations of a story are saved in the same transaction as its places, so they wait too. An edit of only a person or an organization does not take the lock.
+- An edit in an API gives up after `BACKFIELD_PG_LOCK_TIMEOUT_MS`.
+
+In a test, a write by application code without the lock makes the test fail (`tests/place_write_guard.py`). A test that calls an inner function directly takes the lock itself.
+
 ## Secrets
 
 Project and organization integration secrets are encrypted before storage and decrypted only in

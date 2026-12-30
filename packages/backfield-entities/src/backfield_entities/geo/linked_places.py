@@ -37,6 +37,7 @@ from backfield_entities.geo.geometry_kind import (
 )
 from backfield_entities.geo.h3_index import apply_h3_fields
 from backfield_entities.geo.place_shape import OUTLINE_DIGITS, boundary_outlines
+from backfield_entities.geo.place_write_lock import hold_place_writes_for_all_organizations
 from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
 from sqlmodel import Session
@@ -397,6 +398,7 @@ def drop_cache_rows_without_boundary(session: Session, *, apply: bool) -> int:
     if not apply:
         count = session.execute(text(f"SELECT count(*) FROM ({_CACHE_WITHOUT_BOUNDARY}) gone"))
         return int(count.scalar_one())
+    hold_place_writes_for_all_organizations(session)
     hold_boundary_shapes(session)
     result = session.execute(
         text(
@@ -505,6 +507,7 @@ def remove_outline_copies(
         after_id: Any = None
         while True:
             if apply:
+                hold_place_writes_for_all_organizations(session)
                 hold_boundary_shapes(session)
             rows = _next_copies(
                 session,
@@ -581,6 +584,7 @@ def refresh_all_map_cells(session: Session, *, apply: bool) -> int:
     changed = 0
     for boundary_id, stored in sorted(cells.items()):
         if apply:
+            hold_place_writes_for_all_organizations(session)
             hold_boundary_shapes(session)
             changed += refresh_map_cells(session, [boundary_id])
             session.commit()
@@ -616,6 +620,7 @@ def refresh_all_types(session: Session, *, apply: bool) -> int:
         return sum(int(count.scalar_one()) for count in counts)
     changed = 0
     for table in PLACE_TABLES:
+        hold_place_writes_for_all_organizations(session)
         hold_boundary_shapes(session)
         result = session.execute(
             text(
@@ -693,6 +698,7 @@ def restore_outline_copies(session: Session, *, apply: bool, batch_size: int = 5
         after_id: Any = None
         while True:
             if apply:
+                hold_place_writes_for_all_organizations(session)
                 hold_boundary_shapes(session)
             rows = _next_copies(
                 session,
@@ -743,6 +749,7 @@ def restore_outline_copies(session: Session, *, apply: bool, batch_size: int = 5
     for table in PLACE_TABLES:
         empty = f"p.boundary_id IS NOT NULL AND NOT {_HAS_OWN_SHAPE}"
         if apply:
+            hold_place_writes_for_all_organizations(session)
             hold_boundary_shapes(session)
         boundary_ids = session.execute(
             text(f"SELECT DISTINCT p.boundary_id FROM {table} p WHERE {empty} ORDER BY 1")
@@ -780,6 +787,7 @@ def restore_outline_copies(session: Session, *, apply: bool, batch_size: int = 5
     unlink = "boundary_id IS NOT NULL AND NOT id = ANY(CAST(:incomplete AS integer[]))"
     incomplete = {"incomplete": [int(row_id) for row_id in result.incomplete.get(cache, [])]}
     if apply:
+        hold_place_writes_for_all_organizations(session)
         hold_boundary_shapes(session)
         unlinked = session.execute(
             text(

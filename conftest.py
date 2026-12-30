@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import hashlib
 import os
+from collections.abc import Iterator
 
 import pytest
+
+from tests.place_write_guard import place_writes_need_the_lock
 
 SHARD_ENV_VAR = "BACKFIELD_TEST_SHARD"
 
@@ -38,3 +41,16 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
     deselected = [item for item in items if shard_for_test(item.nodeid, count) != index]
     config.hook.pytest_deselected(items=deselected)
     items[:] = selected
+
+
+@pytest.fixture(autouse=True)
+def _place_writes_hold_the_lock() -> Iterator[None]:
+    """Every place write of application code must hold the lock of its organization."""
+    with place_writes_need_the_lock() as violations:
+        yield
+    if violations:
+        pytest.fail(
+            "Application code wrote a place without the lock of its organization. Take it first: "
+            "see backfield_entities.geo.place_write_lock.\n  " + "\n  ".join(violations[:5]),
+            pytrace=False,
+        )

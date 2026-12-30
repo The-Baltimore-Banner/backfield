@@ -52,6 +52,7 @@ from backfield_entities.geo.boundary_lock import lock_shapes
 from backfield_entities.geo.geometry_bind import assign_geojson_geometry
 from backfield_entities.geo.geometry_kind import same_geometry_shape
 from backfield_entities.geo.place_shape import place_shape, place_shapes, row_has_shape
+from backfield_entities.geo.place_write_lock import hold_place_writes_for_stylebook
 
 OPERATION = "edit"
 ACTIVITY_SOURCE = "cleanup_api"
@@ -282,6 +283,8 @@ def _apply_item(
     caller: ActionCaller,
 ) -> EditApplyResult:
     """Do one item; the driver commits an applied result and rolls back everything else."""
+    if models.singular == "location":
+        hold_place_writes_for_stylebook(session, stylebook_id)
     not_open = run_not_open_refusal(session, stylebook_id=stylebook_id, run_id=run_id)
     if not_open is not None:
         raise not_open

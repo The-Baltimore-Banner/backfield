@@ -156,6 +156,7 @@ def test_sync_semantic_documents_after_db_output_retries_stale_data(monkeypatch)
     nested.__exit__ = MagicMock(return_value=False)
     session = MagicMock()
     session.begin_nested = MagicMock(return_value=nested)
+    monkeypatch.setattr(sem_db, "hold_place_writes_for_project", lambda *_args: None)
     session.expire_all = MagicMock()
 
     monkeypatch.setattr(sem_db, "sync_semantic_documents_for_article", _fake_sync)
@@ -187,6 +188,7 @@ def test_sync_semantic_documents_after_db_output_raises_after_stale_retries(
     nested.__exit__ = MagicMock(return_value=False)
     session = MagicMock()
     session.begin_nested = MagicMock(return_value=nested)
+    monkeypatch.setattr(sem_db, "hold_place_writes_for_project", lambda *_args: None)
 
     monkeypatch.setattr(sem_db, "sync_semantic_documents_for_article", _always_stale)
 

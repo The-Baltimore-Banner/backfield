@@ -29,6 +29,7 @@ from backfield_entities.entities.location.persist import seed_aliases_for_canoni
 from backfield_entities.geo.geometry_bind import assign_geojson_geometry_exact_kind
 from backfield_entities.geo.geometry_kind import same_geometry_shape
 from backfield_entities.geo.place_shape import place_shape, row_has_shape
+from backfield_entities.geo.place_write_lock import hold_place_writes_for_stylebook
 
 
 @dataclass(frozen=True)
@@ -284,6 +285,7 @@ def merge_location_canonical_into(
     if source_id == target_id:
         raise ValueError("source and target canonical must differ")
 
+    hold_place_writes_for_stylebook(session, int(stylebook_id))
     source = session.get(StylebookLocationCanonical, source_id)
     target = session.get(StylebookLocationCanonical, target_id)
     if source is None or int(source.stylebook_id) != int(stylebook_id):

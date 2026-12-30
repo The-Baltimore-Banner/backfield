@@ -60,6 +60,7 @@ from backfield_entities.cleanup.ledger import ActionCaller, record_action
 from backfield_entities.cleanup.runs import require_run
 from backfield_entities.entities.cleanup_alias_provenance import CLEANUP_API_ALIAS_PROVENANCE
 from backfield_entities.geo.boundary_lock import lock_shapes
+from backfield_entities.geo.place_write_lock import hold_place_writes_for_stylebook
 
 OPERATION = "decision"
 ACTIVITY_SOURCE = "cleanup_api"
@@ -357,6 +358,8 @@ def _apply_decision(
     caller: ActionCaller,
     reindex: ReindexEntity | None,
 ) -> DecisionApplyResult:
+    if models.singular == "location":
+        hold_place_writes_for_stylebook(session, stylebook_id)
     not_open = run_not_open_refusal(session, stylebook_id=stylebook_id, run_id=run_id)
     if not_open is not None:
         raise not_open

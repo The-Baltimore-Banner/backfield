@@ -12,6 +12,7 @@ from backfield_entities.geo.boundary_lock import RowGoneError
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from sqlalchemy.orm.exc import ObjectDeletedError
 
 from stylebook_api.entities.location import candidates, locations, meta
 from stylebook_api.entities.organization import candidates as organization_candidates
@@ -69,6 +70,13 @@ else:
 ALLOWED = [origin for origin in ALLOWED if origin and origin.strip()]
 
 app = FastAPI(title="Stylebook API", version="0.1.0")
+
+
+@app.exception_handler(ObjectDeletedError)
+async def _row_is_gone(_request: Request, _exc: ObjectDeletedError) -> JSONResponse:
+    """Another request deleted the row while this one waited for ``geo.place_write_lock``."""
+    return JSONResponse(status_code=404, content={"detail": "This item no longer exists"})
+
 
 app.add_middleware(
     CORSMiddleware,

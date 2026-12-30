@@ -8,6 +8,7 @@ from typing import Any
 
 from agate_runtime.nodes.json_input import resolve_document_body_text
 from backfield_entities.geo.boundary_lock import hold_boundary_shapes
+from backfield_entities.geo.place_write_lock import hold_place_writes_for_project
 from backfield_entities.ingest.db_output_settings import (
     DbOutputCanonicalSettings,
     ReconciliationPolicy,
@@ -206,6 +207,8 @@ def _persist_pass(
         )
 
     if "places" in active_keys:
+        # Before any other lock and before any place is read: see geo.place_write_lock.
+        hold_place_writes_for_project(session, project_id)
         # Before any lock on a place: see backfield_entities.geo.boundary_lock.
         hold_boundary_shapes(session)
 

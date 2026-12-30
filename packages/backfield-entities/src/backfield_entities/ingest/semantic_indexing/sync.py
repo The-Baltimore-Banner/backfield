@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from sqlmodel import Session
 
+from backfield_entities.geo.place_write_lock import hold_place_writes_for_project
 from backfield_entities.ingest.semantic_indexing.builders import (
     SUPPORTED_SEMANTIC_BUILDER_ENTITY_TYPES,
     semantic_builder_supported,
@@ -57,6 +58,8 @@ def sync_semantic_documents_for_article(
 ) -> SemanticSyncResult:
     """Compare builder output to stored rows for one article scope."""
     selected = entity_types or SUPPORTED_SEMANTIC_BUILDER_ENTITY_TYPES
+    if "location" in selected:
+        hold_place_writes_for_project(session, project_id)
     summaries: list[SemanticSyncSummary] = []
     for entity_type in selected:
         if not semantic_builder_supported(entity_type):

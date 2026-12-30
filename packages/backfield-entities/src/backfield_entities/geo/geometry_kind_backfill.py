@@ -53,6 +53,7 @@ from backfield_entities.geo.geometry_kind import (
     resolve_stored_kind,
     same_geometry_shape,
 )
+from backfield_entities.geo.place_write_lock import hold_place_writes_for_all_organizations
 from sqlalchemy import Text, and_, cast, inspect, update
 from sqlmodel import Session, select
 
@@ -167,6 +168,7 @@ def _backfill_saved_table(
     count = TableBackfillCount()
     after_id: Any = None
     while True:
+        hold_place_writes_for_all_organizations(session)
         hold_boundary_shapes(session)  # before many rows are locked: see boundary_lock
         rows = _saved_candidates(session, table, scope, after_id)
         if not rows:
@@ -297,6 +299,7 @@ def _lock_primary_then_canonical(
     2. The canonical row, FOR UPDATE. The guarded UPDATE runs after this lock.
     ``between`` runs after step 1 and before step 2. Tests use it to start a writer.
     """
+    hold_place_writes_for_all_organizations(session)
     hold_boundary_shapes(session)
     take_merge_turn(session, [str(row_id)])
     still_current = True

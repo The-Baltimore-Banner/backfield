@@ -8,6 +8,7 @@ from typing import Any
 from sqlalchemy.orm.exc import StaleDataError
 from sqlmodel import Session
 
+from backfield_entities.geo.place_write_lock import hold_place_writes_for_project
 from backfield_entities.ingest.semantic_indexing.contracts import SemanticBuilderEntityType
 from backfield_entities.ingest.semantic_indexing.embedding_contract import EmbeddingRunSummary
 from backfield_entities.ingest.semantic_indexing.sync import sync_semantic_documents_for_article
@@ -52,6 +53,10 @@ def sync_semantic_documents_after_db_output(
     entity_types = semantic_entity_types_for_consolidated_domains(consolidated_domain_keys)
     if not entity_types:
         return SemanticSyncResult(summaries=())
+
+    if "location" in entity_types:
+        # Before the savepoint. A rollback to it would release the lock.
+        hold_place_writes_for_project(session, project_id)
 
     last_stale: StaleDataError | None = None
     for attempt in range(1, _SEMANTIC_SYNC_STALE_ATTEMPTS + 1):
