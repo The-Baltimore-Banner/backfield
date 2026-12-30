@@ -84,6 +84,11 @@ export function PlaceNameUndoDialog({
     }
   }, [stylebookSlug, answer.id])
 
+  function close() {
+    if (tooLate) onUndone()
+    onClose()
+  }
+
   async function confirm() {
     setWorking(true)
     setError(null)
@@ -101,11 +106,11 @@ export function PlaceNameUndoDialog({
   const shown = done ?? (tooLate ? null : preview)
   const later =
     answer.kind === "spelling"
-      ? `Later stories with “${answer.name}” go to review, if we still do not know it then. The AI is not asked about it again.`
+      ? `Later stories with “${answer.name}”${answer.within ? ` for a place in ${answer.within}` : ""} go to review, if we still do not know it then. The AI is not asked about it again.`
       : `“${answer.name}” goes to review in this story, also when the story is processed again. Other stories do not change.`
 
   return (
-    <Dialog open onOpenChange={(open) => !open && !working && onClose()}>
+    <Dialog open onOpenChange={(open) => !open && !working && close()}>
       <DialogContent className="max-h-[85vh] max-w-2xl overflow-y-auto">
         <DialogHeader>
           <DialogTitle>
@@ -135,7 +140,7 @@ export function PlaceNameUndoDialog({
           </div>
         ) : null}
         <DialogFooter>
-          <Button variant="outline" onClick={onClose} disabled={working}>
+          <Button variant="outline" onClick={close} disabled={working}>
             {done ? "Close" : "Cancel"}
           </Button>
           {done ? null : (

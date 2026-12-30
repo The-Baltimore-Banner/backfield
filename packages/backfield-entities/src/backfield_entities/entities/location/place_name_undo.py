@@ -73,6 +73,7 @@ from backfield_entities.geo.place_write_lock import hold_place_writes
 from backfield_entities.ingest.article_external_identity import (
     articles_of_keys,
     keys_of_article,
+    same_story,
 )
 from backfield_entities.ingest.semantic_indexing.rebuild import (
     articles_with_search_entries,
@@ -80,6 +81,8 @@ from backfield_entities.ingest.semantic_indexing.rebuild import (
 )
 from backfield_entities.occurrence_spans import find_proven_occurrence_span
 
+#: Text, quote, start, end, and labels of an occurrence.
+_Text = tuple[str, str | None, int | None, int | None, list[str]]
 _CHUNK = 1000
 _MACHINE_ALIAS = "substrate_ingest"
 _PROVENANCE = "place_name_answer_undone"
@@ -245,11 +248,7 @@ class _Undo:
         self.answers = [
             row
             for row in same_name
-            if row.id == answer.id
-            or (
-                keys & {row.story_key, *(row.story_keys or [])}
-                and self._is_of_no_other_story(int(row.id or 0), article_ids)
-            )
+            if row.id == answer.id or self._is_of_the_story(row, article_ids, keys)
         ]
         uses = session.exec(
             select(use)
@@ -272,14 +271,14 @@ class _Undo:
         )
 
     def _article_of_names(self, names: Sequence[str]) -> set[int]:
-        """The story of an answer that no story used: a run can stop before it saves a use.
+        """The story of an answer that no story used, or nothing.
 
-        The most lasting name decides, as in a save. A payload can have the id of one story and
-        the URL of another, so the names are not put together.
+        A run can stop before it saves a use. Then only the names of the story are known. The most
+        lasting one is tried first, as in a save.
         """
         use = SubstratePlaceNameAnswerUse
         for name in names:
-            found = articles_of_keys(self.session, [name]) or set(
+            found = articles_of_keys(self.session, [name]) | set(
                 self.session.exec(
                     select(use.article_id)
                     .join(BackfieldProject, col(BackfieldProject.id) == col(use.project_id))
@@ -290,14 +289,24 @@ class _Undo:
                     .distinct()
                 ).all()
             )
-            if found:
-                return found
+            same = {
+                article_id
+                for article_id in found
+                if (article := self._article(article_id)) is not None
+                and same_story(names, keys_of_article(self.session, article))
+            }
+            if same:
+                return same
         return set()
 
-    def _is_of_no_other_story(self, answer_id: int, article_ids: set[int]) -> bool:
-        """Two stories can share a name, such as a URL. The uses say whose answer it is."""
-        used_by = self._articles_of_answer(answer_id)
-        return not used_by or bool(used_by & article_ids)
+    def _is_of_the_story(
+        self, row: StylebookPlaceNameAnswer, article_ids: set[int], keys: set[str]
+    ) -> bool:
+        """The story of an answer is the one that used it. Without a use, its names decide."""
+        used_by = self._articles_of_answer(int(row.id or 0))
+        if used_by:
+            return bool(used_by & article_ids)
+        return same_story((row.story_key, *(row.story_keys or [])), keys)
 
     def _sources(self, use_ids: Iterable[int]) -> list[SubstrateLocationMentionSource]:
         source = SubstrateLocationMentionSource
@@ -355,7 +364,11 @@ class _Undo:
         """Retire the mention when it has no source left. Otherwise take away the old text."""
         session = self.session
         source = SubstrateLocationMentionSource
-        left = session.exec(select(source.id).where(col(source.mention_id) == mention.id)).first()
+        left = session.exec(
+            select(source.original_name)
+            .where(col(source.mention_id) == mention.id)
+            .order_by(col(source.id))
+        ).first()
         if mention.edited or mention.added:
             return  # listed later, with the other mentions of editors
         location = session.get(SubstrateLocation, mention.location_id)
@@ -377,6 +390,10 @@ class _Undo:
                 occurrence.updated_at = datetime.now(UTC)
                 session.add(occurrence)
                 self._changed_mentions.add(int(mention.id or 0))
+        session.flush()
+        if not self._occurrences(int(mention.id or 0)):
+            # A save that stopped in the middle had not written the text of the other name yet.
+            self._write_text(mention, [(left, None, None, None, [])], {})
         self.result.kept.append(
             self._mention_item(mention, name, "The story also names this place in another way.")
         )
@@ -424,7 +441,7 @@ class _Undo:
         session.flush()
         mention_id = int(mention.id or 0)
         if not same_place and not self._occurrences(mention_id):
-            self._copy_text(mention_id, old_occurrences, original_name, article_id)
+            self._copy_text(mention, old_occurrences, original_name)
         record = SubstratePlaceNameAnswerUse(
             project_id=use.project_id,
             article_id=article_id,
@@ -484,20 +501,23 @@ class _Undo:
 
     def _copy_text(
         self,
-        mention_id: int,
+        mention: SubstrateLocationMention,
         occurrences: Sequence[SubstrateLocationMentionOccurrence],
         original_name: str,
-        article_id: int,
     ) -> None:
         """Give the place for review the words of the story that had this name."""
         key = spelling_key(original_name)
-        details = {ANSWERED_NAME_KEY: original_name}
-        texts: list[tuple[str, str | None, int | None, int | None, list[str]]] = [
+        texts: list[_Text] = [
             (row.mention_text, row.quote_text, row.start_char, row.end_char, list(row.labels_json))
             for row in occurrences
             if _answered_name(row) == key
         ] or [(original_name, None, None, None, [])]
-        article = self._article(article_id)
+        self._write_text(mention, texts, {ANSWERED_NAME_KEY: original_name})
+
+    def _write_text(
+        self, mention: SubstrateLocationMention, texts: list[_Text], details: dict[str, Any]
+    ) -> None:
+        article = self._article(int(mention.article_id))
         article_text = str(article.text or "") if article is not None else ""
         for order, (mention_text, quote, old_start, old_end, labels) in enumerate(texts):
             # The story can have a new text since the old mention was saved.
@@ -510,7 +530,7 @@ class _Undo:
             start, end = span or (None, None)
             self.session.add(
                 SubstrateLocationMentionOccurrence(
-                    location_mention_id=mention_id,
+                    location_mention_id=int(mention.id or 0),
                     source_kind="system_extraction",
                     source_details_json=details,
                     mention_text=mention_text,

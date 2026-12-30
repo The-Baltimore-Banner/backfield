@@ -100,7 +100,7 @@ class AnsweredNames:
         #: The places whose mention this run has written. The names here add to it too.
         self.saved_mentions = saved_mentions
         self.location_ids: set[int] = set()
-        self._answered: list[tuple[dict[str, Any], PlaceNameFallback]] = []
+        self._answered: list[tuple[dict[str, Any], PlaceNameFallback, int]] = []
         self.result = AnsweredNamesResult()
         article = session.get(SubstrateArticle, ctx.article_id)
         self.article_keys = keys_of_article(session, article) if article is not None else ()
@@ -118,8 +118,8 @@ class AnsweredNames:
                 raise _NeedsReview(ReviewReason.undone)
             if bucket == "needs_review" or entry.get("geocoded") is False:
                 raise _NeedsReview(ReviewReason.geocoder, _geocoder_reason(entry))
-            self._save_answered(bucket, entry, fallback)
-            self._answered.append((entry, fallback))
+            location_id = self._save_answered(bucket, entry, fallback)
+            self._answered.append((entry, fallback, location_id))
         except _NeedsReview as review:
             self._save_for_review(entry, fallback.for_review(review.reason, review.detail))
 
@@ -129,11 +129,19 @@ class AnsweredNames:
         The save gave up its lock then. The undo took the mentions away and added these places,
         and this run must know them, because it retires each place that it did not name.
         """
-        before = set(self.location_ids)
-        for entry, fallback in self._answered:
+        before, still_answered = set(self.location_ids), []
+        for entry, fallback, location_id in self._answered:
             if self._is_undone(fallback):
                 self._save_for_review(entry, fallback.for_review(ReviewReason.undone))
+            else:
+                still_answered.append((entry, fallback, location_id))
+        self._answered = still_answered
         return self.location_ids - before
+
+    @property
+    def answered_location_ids(self) -> frozenset[int]:
+        """The places that have the text of an active answer in this story."""
+        return frozenset(location_id for _entry, _fallback, location_id in self._answered)
 
     def _is_undone(self, fallback: PlaceNameFallback) -> bool:
         """An editor can undo an answer while the story is geocoded."""
@@ -147,7 +155,7 @@ class AnsweredNames:
 
     def _save_answered(
         self, bucket: str, entry: dict[str, Any], fallback: PlaceNameFallback
-    ) -> None:
+    ) -> int:
         """Everything is read and checked before the first row is written."""
         session, ctx = self.session, self.ctx
         location = self._existing_place(entry, fallback)
@@ -194,6 +202,7 @@ class AnsweredNames:
             added_location=new_place,
             added_canonical=added_record,
         )
+        return int(location.id or 0)
 
     def _existing_place(
         self, entry: dict[str, Any], fallback: PlaceNameFallback

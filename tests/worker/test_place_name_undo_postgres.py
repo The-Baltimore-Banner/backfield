@@ -8,6 +8,8 @@ migrated to head.
 
 from __future__ import annotations
 
+import contextlib
+import json
 import threading
 from collections.abc import Callable
 from types import SimpleNamespace
@@ -18,6 +20,7 @@ from backfield_db import StylebookActivity, SubstrateLocationSemanticDocument
 from backfield_entities.entities.location import place_name_undo
 from backfield_entities.entities.location.place_name_undo import undo_answer
 from backfield_entities.geo.place_write_lock import hold_place_writes
+from backfield_entities.ingest.article_external_identity import same_story
 from backfield_entities.ingest.semantic_indexing.sync import sync_semantic_documents_for_article
 from fastapi.testclient import TestClient
 from sqlmodel import Session, select
@@ -703,6 +706,32 @@ def test_an_undo_while_the_save_waits_for_a_model(
     assert ("Los Angeles, Calif.", True) in desk.room.sources()
 
 
+@pytest.mark.parametrize("stops", [True, False])
+def test_a_mention_that_stays_has_its_text_after_an_undo_in_the_middle(
+    desk: _Desk, monkeypatch: pytest.MonkeyPatch, stops: bool
+) -> None:
+    """The rule name waits for a model, and only the text of the answered name is saved."""
+
+    def undo() -> None:
+        desk.undo("calif")
+        if stops:
+            raise RuntimeError("the worker died")
+
+    with contextlib.suppress(RuntimeError):
+        _run_with_a_wait(
+            desk, monkeypatch, [_RULE_LA, _CITY], undo, waits_for="Los Angeles, CA"
+        )
+
+    texts = desk.room.sql(
+        "SELECT l.name, o.mention_text FROM substrate_location_mention_occurrence o "
+        "JOIN substrate_location_mention m ON m.id = o.location_mention_id "
+        "JOIN substrate_location l ON l.id = m.location_id "
+        "WHERE l.project_id = :p AND NOT m.deleted AND NOT o.suppressed ORDER BY l.id"
+    )
+    assert [name for name, _text in texts] == ["Los Angeles, CA", "Los Angeles, Calif."]
+    assert texts[0][1] == ("Los Angeles, CA" if stops else _body(_ONE))
+
+
 def test_a_place_that_an_undo_removes_while_another_story_waits_for_it(
     desk: _Desk, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -828,10 +857,12 @@ def test_the_undo_of_an_old_answer_takes_a_newer_one_without_a_use(desk: _Desk) 
     desk.room.sql(
         "INSERT INTO stylebook_place_name_answer (organization_id, story_key, story_keys, "
         "text_hash, location_type, kind, name_key, name_text, code, first_story_key, "
-        "first_full_name, model) SELECT organization_id, 'x', json_build_array('x', story_key), "
-        "'h', location_type, kind, name_key, name_text, 'US-SC', 'x', first_full_name, model "
+        "first_full_name, model) SELECT organization_id, :key, "
+        "json_build_array(CAST(:key AS text), story_key), 'h', location_type, kind, name_key, "
+        "name_text, 'US-SC', :key, first_full_name, model "
         "FROM stylebook_place_name_answer WHERE id = :id RETURNING id",
         id=old,
+        key=f'[{desk.room.project_id}, "id", "x.test", "43"]',
     )
 
     response = desk.client.post(f"{desk.base}/answers/{old}/undo")
@@ -876,6 +907,62 @@ def test_an_undo_takes_nothing_of_a_story_that_shares_a_url(desk: _Desk) -> None
     assert response.json()["answer_ids"] == [first]
     assert _live(desk.room, _ONE) == [("Columbia", True)]
     assert _live(desk.room, _TWO) == [("Columbia, MD", False)]
+
+
+def test_an_unused_answer_of_another_story_with_the_url_is_not_taken(desk: _Desk) -> None:
+    """The names of the unused answer have the same URL and another id of the source."""
+    desk.room.run(_MARYLAND, _COLUMBIA)
+    desk.room.sql(
+        "UPDATE substrate_article SET external_source = 'x.test', external_id = '1' "
+        "WHERE project_id = :p RETURNING id"
+    )
+    first = desk.answer("columbia")
+    project = desk.room.project_id
+    url_key, other_id = f'[{project}, "url", "{_ONE}"]', f'[{project}, "id", "x.test", "2"]'
+    [unused] = desk.room.sql(
+        "INSERT INTO stylebook_place_name_answer (organization_id, story_key, story_keys, "
+        "text_hash, location_type, kind, name_key, name_text, code, first_story_key, "
+        "first_full_name, model) SELECT organization_id, :key, CAST(:keys AS json), 'h', "
+        "location_type, kind, name_key, name_text, code, :key, first_full_name, model "
+        "FROM stylebook_place_name_answer WHERE id = :id RETURNING id",
+        id=first,
+        key=other_id,
+        keys=json.dumps([other_id, url_key]),
+    )
+
+    alone = desk.preview(unused)
+    assert (alone["answer_ids"], alone["stories"]) == ([unused], 0)
+    response = desk.client.post(f"{desk.base}/answers/{first}/undo")
+    assert response.json()["answer_ids"] == [first]
+    status = "SELECT status FROM stylebook_place_name_answer WHERE id = :id"
+    assert desk.room.sql(status, id=unused) == ["active"]
+
+
+def test_an_undone_answer_counts_when_the_story_comes_back_with_another_name() -> None:
+    """The first run knew an id and a URL, and stopped. The next one knows only the URL."""
+    url, one, two = '[1, "url", "u"]', '[1, "id", "s", "1"]', '[1, "id", "s", "2"]'
+    assert same_story([one, url], [url])
+    assert same_story([one, url], [one])
+    assert not same_story([one, url], [two, url]), "two stories with one URL"
+    assert not same_story([one], [url])
+    by_text = f'[1, "id", "s", "{"a" * 64}"]'
+    assert same_story([one, url], [by_text, url]), "a text fingerprint is no id"
+
+
+def test_the_next_run_finds_the_undone_answer_by_the_url(desk: _Desk) -> None:
+    desk.room.extract(_MARYLAND, _COLUMBIA)
+    desk.room.sql(
+        "UPDATE stylebook_place_name_answer SET story_keys = json_build_array("
+        "CAST(:key AS text), story_key), story_key = :key WHERE organization_id = :o RETURNING id",
+        key=f'[{desk.room.project_id}, "id", "x.test", "7"]',
+    )
+    desk.undo("columbia")
+
+    model = _Model({"Columbia": ("US-MD", "none")})
+    desk.room.run(model, _COLUMBIA)
+
+    assert model.calls == 0
+    assert _live(desk.room) == [("Columbia", True)]
 
 
 def test_a_review_that_a_person_changed_and_did_not_solve_is_left_alone(desk: _Desk) -> None:

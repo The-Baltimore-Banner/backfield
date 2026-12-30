@@ -134,6 +134,8 @@ describe("PlaceNames", () => {
 
     expect(await screen.findByRole("alert")).toHaveTextContent("This answer was undone already.")
     expect(screen.getByRole("button", { name: "Undo" })).toBeDisabled()
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }))
+    await waitFor(() => expect(api.listPlaceNameAnswers).toHaveBeenCalledTimes(2))
   })
 
   it("shows every row of a long list when the editor asks for it", async () => {

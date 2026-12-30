@@ -437,6 +437,7 @@ class LocationPersistHandler:
                     article_id=int(ctx.article_id),
                     location_ids=names.review_undone_answers(),
                 )
+                answered_location_ids = names.answered_location_ids
             applied = relock_in_id_order(
                 session,
                 col(SubstrateLocation.id),

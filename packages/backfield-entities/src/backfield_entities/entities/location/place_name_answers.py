@@ -32,6 +32,7 @@ from sqlmodel import Session, col, select
 
 from backfield_entities.geo.boundary_lookup import CountyUnit, find_counties
 from backfield_entities.geo.place_write_lock import hold_place_writes
+from backfield_entities.ingest.article_external_identity import same_story
 
 #: The slug of the one organization whose stories may ask a model. Empty means nobody.
 FALLBACK_ORGANIZATION_ENV = "BACKFIELD_PLACE_NAME_FALLBACK_ORGANIZATION"
@@ -310,6 +311,18 @@ def has_undone_answer(session: Session, scope: AnswerScope, *, term: str = "") -
     The undone answer of a story is for the name with any text and with any type.
     """
     if any(row.status == PLACE_ANSWER_UNDONE for row in _story_rows(session, scope)):
+        return True
+    # The story can be known by another name now, when no article was saved with the first one.
+    answer = StylebookPlaceNameAnswer
+    undone = session.exec(
+        select(answer).where(
+            col(answer.organization_id) == scope.organization_id,
+            col(answer.story_key) != "",
+            col(answer.name_key) == spelling_key(scope.original_name),
+            col(answer.status) == PLACE_ANSWER_UNDONE,
+        )
+    ).all()
+    if any(same_story((row.story_key, *row.story_keys), scope.story_keys) for row in undone):
         return True
     spelling = _spelling_row(session, scope, term)
     return spelling is not None and spelling.status == PLACE_ANSWER_UNDONE

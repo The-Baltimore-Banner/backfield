@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from hashlib import sha256
@@ -21,6 +22,7 @@ from sqlmodel import Session, col, select
 # Legacy persist key for S3 ledger-backed articles. Do not write this going forward.
 S3_INGESTION_EXTERNAL_SOURCE = "backfield_s3_ingestion"
 ARTICLE_TEXT_FINGERPRINT_SOURCE = "backfield_text_fingerprint"
+_TEXT_FINGERPRINT = re.compile(r"[0-9a-f]{64}")
 
 
 def outlet_host_from_url(url: str | None) -> str | None:
@@ -359,6 +361,28 @@ def story_keys(
     if article is not None:
         keys += keys_of_article(session, article)
     return tuple(dict.fromkeys(keys))
+
+
+def same_story(left: Iterable[str], right: Iterable[str]) -> bool:
+    """True when two lists of names (``story_keys``) are of one story.
+
+    One common name is enough, but a payload can come with the URL of another story. So when both
+    lists have ids of the source, they must have one in common. A fingerprint of the text is no
+    such id, because it changes with the text.
+    """
+    left, right = set(left), set(right)
+
+    def ids(keys: set[str]) -> set[str]:
+        parts = {key: json.loads(key) for key in keys}
+        return {
+            key
+            for key, part in parts.items()
+            if part[1] != "url" and not _TEXT_FINGERPRINT.fullmatch(str(part[-1]))
+        }
+
+    if not left & right:
+        return False
+    return not ids(left) or not ids(right) or bool(ids(left) & ids(right))
 
 
 def articles_of_keys(session: Session, keys: Iterable[str]) -> set[int]:
