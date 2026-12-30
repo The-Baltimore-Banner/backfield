@@ -325,11 +325,14 @@ def _answers(
 
 def _saved_story(session: Session, row: StylebookPlaceNameAnswer) -> StoryInfo:
     """The first story of an answer, when its run stopped before it saved a use."""
-    found = articles_of_keys(session, [row.first_story_key])
-    article = session.get(SubstrateArticle, min(found)) if found else None
-    if article is None:
-        return _story_of_key(row.first_story_key)
-    return StoryInfo(article.headline or None, article.url)
+    keys = list(dict.fromkeys((row.first_story_key, *(row.story_keys or []))))
+    for key in keys:
+        found = articles_of_keys(session, [key])
+        article = session.get(SubstrateArticle, min(found)) if found else None
+        if article is not None:
+            return StoryInfo(article.headline or None, article.url)
+    known = (_story_of_key(key) for key in keys)
+    return next((story for story in known if story.url), StoryInfo(None, None))
 
 
 def _known_spellings(code: str) -> list[str]:

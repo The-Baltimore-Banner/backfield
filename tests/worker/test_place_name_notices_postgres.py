@@ -419,6 +419,30 @@ def test_the_page_shows_the_result_that_the_story_came_back_to(
     assert item["notice"]
 
 
+def test_two_ways_to_write_one_name_add_nothing_in_a_new_run(office: _Office) -> None:
+    names = ("St Springfield", "St. Springfield")
+    for _run in range(3):
+        office.room.run(
+            _Model(dict.fromkeys(names, "not_sure")), *((name, "city") for name in names)
+        )
+    assert office.room.sql(
+        "SELECT count(*) FROM substrate_place_name_answer_use WHERE project_id = :p"
+    ) == [2]
+
+
+def test_a_run_that_stopped_still_gives_the_address_of_its_story(office: _Office) -> None:
+    """The story is known by the id of its source first, and by its address second."""
+    office.room.extract(_Model(_CALIF, _CALIF_CHECK), _CITY)
+    office.room.sql(
+        "UPDATE stylebook_place_name_answer SET first_story_key = :key, "
+        "story_keys = json_build_array(CAST(:key AS text), first_story_key) "
+        "WHERE organization_id = :o RETURNING id",
+        key='[1, "id", "news", "77"]',
+    )
+    office.send(timedelta(minutes=11))
+    assert "Story: https://x.test/1\n" in office.messages["email"][0]
+
+
 def test_a_notice_has_the_time_of_its_save(office: _Office) -> None:
     """Not the start of the transaction, which can be before the daily time."""
     with Session(office.room.engine) as session:

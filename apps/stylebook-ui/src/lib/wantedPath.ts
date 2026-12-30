@@ -3,10 +3,12 @@ export interface SignInState {
   wanted?: string
 }
 
+const SIGN_IN_PAGES = /^(?:\/org\/[^/?]+)?\/(?:login|account\/password)(?:[/?]|$)/
+
 /** Only a path of this site. Anything else gives the start page. */
 export function wantedPath(state: unknown): string {
   const wanted = (state as SignInState | null)?.wanted
-  if (typeof wanted !== "string" || !/^\/(?![/\\])/.test(wanted) || /^\/login(?![^/?])/.test(wanted)) {
+  if (typeof wanted !== "string" || !/^\/(?![/\\])/.test(wanted) || SIGN_IN_PAGES.test(wanted)) {
     return "/"
   }
   return wanted

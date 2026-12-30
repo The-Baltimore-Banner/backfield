@@ -19,6 +19,7 @@ describe("the page that a person wanted before the sign-in", () => {
     { wanted: "/\\evil.test/" },
     { wanted: "/login" },
     { wanted: "/login?x=1" },
+    { wanted: "/org/acme/account/password" },
   ])("is the start page for %j", (state) => {
     expect(wantedPath(state)).toBe("/")
   })

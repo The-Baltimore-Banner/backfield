@@ -411,7 +411,7 @@ def save_answer(
     row = StylebookPlaceNameAnswer(
         organization_id=scope.organization_id,
         story_key="" if term else scope.story_keys[0],
-        story_keys=[] if term else list(scope.story_keys),
+        story_keys=list(scope.story_keys),
         text_hash="" if term else scope.text_hash,
         location_type="" if term else scope.location_type,
         kind=scope.kind,

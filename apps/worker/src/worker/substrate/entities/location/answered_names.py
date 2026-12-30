@@ -461,7 +461,11 @@ class AnsweredNames:
         if found.review_reason is None:
             return False
         newer = select(use.id).where(
-            col(use.mention_id) == found.mention_id, col(use.id) > int(found.id or 0)
+            col(use.mention_id) == found.mention_id,
+            # Two ways to write one name ("St Mary" and "St. Mary") share a mention.
+            col(use.original_name) == found.original_name,
+            col(use.location_type) == found.location_type,
+            col(use.id) > int(found.id or 0),
         )
         return self.session.exec(newer.limit(1)).first() is not None
 

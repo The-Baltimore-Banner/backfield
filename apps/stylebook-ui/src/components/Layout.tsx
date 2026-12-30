@@ -38,6 +38,7 @@ import {
   playgroundHref,
 } from "@/lib/platformUrls"
 import { hasWorkspaceAccess } from "@/lib/workspace-access"
+import { useSignOut } from "@/lib/useSignOut"
 import { StylebookEditProvider } from "@/lib/stylebookEditContext"
 import { StylebookScopeProvider } from "@/lib/stylebookScopeContext"
 import {
@@ -89,7 +90,6 @@ interface LayoutProps {
 export default function Layout({ children, headerContent }: LayoutProps) {
   const {
     username,
-    logout,
     isOrgAdmin,
     organizationName,
     organizationId,
@@ -391,10 +391,7 @@ export default function Layout({ children, headerContent }: LayoutProps) {
     [navigate, projects, stylebooks, workspaceRows, location.pathname],
   )
 
-  const handleLogout = async () => {
-    await logout()
-    navigate("/login", { replace: true })
-  }
+  const handleLogout = useSignOut()
 
   const sectionTitleClass =
     "flex items-center gap-2 px-2 py-2 text-xs font-medium text-muted-foreground"

@@ -86,7 +86,8 @@ class StylebookPlaceNameAnswer(SQLModel, table=True):
     id: int | None = Field(default=None, primary_key=True)
     organization_id: int = Field(foreign_key="backfield_organization.id", ondelete="CASCADE")
     story_key: str = Field(default="", sa_column=_text_key())
-    #: Every name that the story was known by when the answer was saved. ``story_key`` is the first.
+    #: Every name that the first story was known by when the answer was saved. For an answer for
+    #: one story, ``story_key`` is the first of them.
     story_keys: list[str] = Field(
         default_factory=list, sa_column=Column(JSON, nullable=False, server_default="[]")
     )

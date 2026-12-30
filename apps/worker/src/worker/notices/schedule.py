@@ -39,6 +39,7 @@ def start_sender() -> None:
                 queue=os.environ.get("CELERY_QUEUE", "agate"),
                 expires=EXPIRES_S,
                 retry=False,
+                ignore_result=True,  # or Celery also waits for the Redis of the results
                 connection=connection,
             )
     except Exception:
