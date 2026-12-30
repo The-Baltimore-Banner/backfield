@@ -499,11 +499,8 @@ def test_two_senders_send_one_message(office: _Office) -> None:
     with ThreadPoolExecutor(1) as pool:
         first = pool.submit(office.send)
         assert inside.wait(20)
-        # No transaction is open while the service answers, so the notices can be read and written.
-        assert office.room.sql(
-            "SELECT count(*) FROM pg_stat_activity WHERE state = 'idle in transaction' "
-            "AND datname = current_database() AND pid <> pg_backend_pid()"
-        ) == [0]
+        # No transaction is open while the service answers, so no connection is in use.
+        assert office.room.engine.pool.checkedout() == 0
         other = _Office(office.room)
         assert other.send()["email"] == 0
         go_on.set()
