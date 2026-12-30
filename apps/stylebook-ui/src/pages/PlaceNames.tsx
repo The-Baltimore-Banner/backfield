@@ -191,7 +191,6 @@ function UseCard({
   stylebookSlug: string
   onSent: () => void
 }) {
-  const disagreed = use.story_meaning && use.spelling_meaning
   return (
     <div className="flex items-start justify-between gap-4 p-4">
       <div>
@@ -200,10 +199,10 @@ function UseCard({
           {use.state ? ` – ${STATE_TEXT[use.state]}` : null}
         </p>
         {use.reason ? <p className="mt-1 text-sm">{use.reason}</p> : null}
-        {disagreed ? (
+        {use.story_meaning ? (
           <p className="mt-1 text-sm">
-            In the story it read {use.story_meaning}. For the spelling alone it read{" "}
-            {use.spelling_meaning}. We used neither.
+            In the story it read {use.story_meaning}. For the spelling alone it{" "}
+            {use.spelling_meaning ? `read ${use.spelling_meaning}` : "was not sure"}. We used neither.
           </p>
         ) : use.answer_meaning ? (
           <p className="mt-1 text-sm">
@@ -259,7 +258,7 @@ export default function PlaceNames() {
   const [undoing, setUndoing] = useState<PlaceNameAnswer | null>(null)
   const [version, setVersion] = useState(0)
   const reload = useCallback(() => setVersion((value) => value + 1), [])
-  /** The sender needs a moment, so the state of a message is read twice. */
+  /** The sender can need some minutes, so the state of a message is read again for a while. */
   const [sentAt, setSentAt] = useState(0)
   const reloadAfterSending = useCallback(() => {
     reload()
@@ -267,8 +266,11 @@ export default function PlaceNames() {
   }, [reload])
   useEffect(() => {
     if (!sentAt) return
-    const timer = setTimeout(reload, 15_000)
-    return () => clearTimeout(timer)
+    const timer = setInterval(() => {
+      if (Date.now() - sentAt > 10 * 60_000) clearInterval(timer)
+      else reload()
+    }, 15_000)
+    return () => clearInterval(timer)
   }, [sentAt, reload])
   const listed = loaded?.key === wanted ? loaded : null
   const failed = error?.key === wanted ? error : null

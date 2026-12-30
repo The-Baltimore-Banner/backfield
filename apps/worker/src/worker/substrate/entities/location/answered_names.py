@@ -439,14 +439,7 @@ class AnsweredNames:
                 .where(*(getattr(use, name).is_not_distinct_from(v) for name, v in same.items()))
                 .order_by(col(use.id))
             ).first()
-            if found is not None:
-                if found.review_reason is not None:
-                    add_review_notice(
-                        self.session,
-                        found,
-                        name_key=spelling_key(found.original_name),
-                        is_new=False,
-                    )
+            if found is not None and not self._has_newer_review(found):
                 return int(found.id or 0)
         row = use(
             **same,
@@ -461,6 +454,16 @@ class AnsweredNames:
         if row.review_reason is not None:
             add_review_notice(self.session, row, name_key=spelling_key(row.original_name))
         return int(row.id or 0)
+
+    def _has_newer_review(self, found: SubstratePlaceNameAnswerUse) -> bool:
+        """The story came back to the result of an older run. The last record is the present one."""
+        use = SubstratePlaceNameAnswerUse
+        if found.review_reason is None:
+            return False
+        newer = select(use.id).where(
+            col(use.mention_id) == found.mention_id, col(use.id) > int(found.id or 0)
+        )
+        return self.session.exec(newer.limit(1)).first() is not None
 
 
 def _geocoder_reason(entry: dict[str, Any]) -> str | None:

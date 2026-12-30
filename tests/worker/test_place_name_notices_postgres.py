@@ -15,10 +15,11 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
-from backfield_db import SubstrateLocationSearchRebuild
+from backfield_db import StylebookPlaceNameAnswer, SubstrateLocationSearchRebuild
 from backfield_entities.entities.location import notice_settings as conf
 from backfield_entities.entities.location import place_name_notices as store
 from backfield_entities.entities.location.place_name_notices import RETRY_AFTER, SENDER_TURN
+from sqlalchemy import text as sql_text
 from sqlmodel import Session
 from stylebook_api.routers import stylebook_place_names
 from worker.jobs import notices as notices_job
@@ -406,6 +407,43 @@ def test_a_notice_goes_back_with_a_story_that_goes_back(office: _Office) -> None
     assert "Sentence: “One Springfield.”" in office.messages["email"][0]
 
 
+def test_the_page_shows_the_result_that_the_story_came_back_to(
+    office: _Office,
+    desk: _Desk,  # noqa: F811
+) -> None:
+    for answer in ("not_sure", RuntimeError("no answer"), "not_sure"):
+        office.room.run(_Model({"Springfield": answer}), ("Springfield", "city"))
+    assert office.kinds() == ["review", "review"]
+    [item] = desk.client.get(f"{desk.base}/unresolved").json()["items"]
+    assert item["reason"] == "The AI was not sure which place the story means."
+    assert item["notice"]
+
+
+def test_a_notice_has_the_time_of_its_save(office: _Office) -> None:
+    """Not the start of the transaction, which can be before the daily time."""
+    with Session(office.room.engine) as session:
+        session.connection().execute(sql_text("SELECT pg_sleep(0.3)"))
+        row = StylebookPlaceNameAnswer(
+            organization_id=office.room.organization_id,
+            kind="state_or_country",
+            name_key="x",
+            name_text="X.",
+            code="US-CA",
+            first_story_key="[]",
+            first_full_name="Y, X.",
+            model="m",
+        )
+        session.add(row)
+        session.flush()
+        store.add_answer_notice(session, row)
+        session.commit()
+    assert office.room.sql(
+        "SELECT n.created_at - a.created_at > interval '0.2 seconds' FROM "
+        "stylebook_place_name_notice n JOIN stylebook_place_name_answer a ON a.id = n.answer_id "
+        "WHERE n.organization_id = :o"
+    ) == [True]
+
+
 def test_a_review_says_that_its_answer_was_undone(
     office: _Office,
     desk: _Desk,  # noqa: F811
@@ -634,6 +672,18 @@ def test_one_bad_notice_does_not_stop_the_others(office: _Office) -> None:
 
     assert ["Calif." in text for text in office.messages["slack"]] == [True]
     assert [state for _k, name, state in office.states() if name == "slack"] == ["sent", "waiting"]
+
+
+def test_a_refused_notice_stays_alone_after_another_error(office: _Office) -> None:
+    _learn(office.room)
+    results = iter([SendResult(False, "HTTP 400", refused=True), _DOWN])
+    office.answers["slack"] = lambda _text: next(results)
+    office.send()
+    office.send(RETRY_AFTER[0])
+    _learn_texas(office.room)
+    office.answers.clear()
+    assert office.send(RETRY_AFTER[1])["slack"] == 2
+    assert len(office.messages["slack"]) == 2, "not in one message"
 
 
 def test_a_broken_service_does_not_stop_the_other_one(

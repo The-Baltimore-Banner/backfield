@@ -158,10 +158,11 @@ def _story_answer_text(answer: AnswerInfo) -> str:
 
 def _review_text(use: UseInfo) -> str:
     text = f"{_name(use.name)} needs a person. {use.reason or ''}".strip()
-    if use.story_meaning and use.spelling_meaning:
+    if use.story_meaning:
+        alone = f"read {use.spelling_meaning}" if use.spelling_meaning else "was not sure"
         text += (
-            f" In the story it read {use.story_meaning}. For the spelling alone it read "
-            f"{use.spelling_meaning}. We used neither."
+            f" In the story it read {use.story_meaning}. For the spelling alone it {alone}. "
+            "We used neither."
         )
     elif use.answer_meaning:
         text += f" The AI had read it as {use.answer_meaning}."
