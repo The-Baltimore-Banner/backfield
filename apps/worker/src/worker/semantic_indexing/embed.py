@@ -84,32 +84,29 @@ def embed_pending_semantic_documents(
         batches=len(batches),
     )
 
-    seen = {(d.entity_type, d.document_id, d.search_text) for d in pending}
     still_changing = False
     for round_number in range(1, _MAX_ROUNDS + 1):
-        skipped = summary.skipped
-        _embed_batches(
+        skipped = _embed_batches(
             session, batches, summary, project_id=project_id, article_id=article_id
         )
-        if summary.skipped == skipped or not may_commit:
+        if not skipped or not may_commit:
             break
-        # The text of a document changed, or the document is gone.
-        changed = [
+        # The text of a document changed while the provider worked, or the document is gone.
+        waiting = [
             document
             for document in collect_pending_semantic_documents(
                 session, project_id=project_id, article_id=article_id, entity_types=entity_types
             )
-            if (document.entity_type, document.document_id, document.search_text) not in seen
+            if (document.entity_type, document.document_id) in skipped
         ]
-        if not changed:
+        if not waiting:
             break
         if round_number == _MAX_ROUNDS:
             still_changing = True
             break
-        seen |= {(d.entity_type, d.document_id, d.search_text) for d in changed}
         # The next round calls the provider again, so it must not hold the place write lock.
         session.commit()
-        batches = plan_embedding_batches(changed)
+        batches = plan_embedding_batches(waiting)
         summary.batches += len(batches)
 
     if summary.failed and summary.indexed:
@@ -133,8 +130,10 @@ def _embed_batches(
     *,
     project_id: int,
     article_id: int,
-) -> None:
+) -> set[tuple[str, int]]:
     """Ask the provider for every batch, and then save the answers in one short step.
+
+    Returns the documents whose answer was not saved.
 
     The writes hold the place write lock, and no other story can be saved while it is held.
     """
@@ -193,6 +192,7 @@ def _embed_batches(
 
     if any(d.entity_type == "location" for batch in batches for d in batch.documents):
         hold_place_writes_for_project(session, project_id)
+    skipped: set[tuple[str, int]] = set()
     for batch_answer in answered:
         apply_summary = apply_embedding_batch_outcomes(
             session,
@@ -205,6 +205,8 @@ def _embed_batches(
         if batch_answer.error or apply_summary.failed:
             summary.status = "partial" if summary.indexed else "failed"
             summary.error = batch_answer.error or _DOCUMENTS_FAILED
+        skipped |= {(d.entity_type, d.document_id) for d in apply_summary.skipped_documents}
+    return skipped
 
 
 def embed_pending_semantic_documents_for_db_output(

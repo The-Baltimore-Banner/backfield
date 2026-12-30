@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from hashlib import sha256
 from typing import Any
@@ -15,6 +15,7 @@ from backfield_db import (
     SubstrateArticle,
     SubstratePlaceNameAnswerUse,
 )
+from sqlalchemy import and_
 from sqlmodel import Session, col, select
 
 # Legacy persist key for S3 ledger-backed articles. Do not write this going forward.
@@ -358,6 +359,28 @@ def story_keys(
     if article is not None:
         keys += keys_of_article(session, article)
     return tuple(dict.fromkeys(keys))
+
+
+def articles_of_keys(session: Session, keys: Iterable[str]) -> set[int]:
+    """The saved articles that have one of these names now. See ``story_keys``."""
+    article = SubstrateArticle
+    found: set[int] = set()
+    for key in keys:
+        match json.loads(key):
+            case [int(project_id), "url", str(url)]:
+                same = col(article.url) == url
+            case [int(project_id), "id", str(source), str(external_id)]:
+                same = and_(
+                    col(article.external_source) == source,
+                    col(article.external_id) == external_id,
+                )
+            case _:
+                continue
+        rows = session.exec(
+            select(article.id).where(col(article.project_id) == project_id, same)
+        ).all()
+        found.update(int(row) for row in rows if row is not None)
+    return found
 
 
 def keys_of_article(session: Session, article: SubstrateArticle) -> tuple[str, ...]:

@@ -70,7 +70,10 @@ from backfield_entities.entities.location.place_name_answers import (
 from backfield_entities.entities.location.place_name_reviews import review_place
 from backfield_entities.geo.boundary_lock import hold_boundary_shapes
 from backfield_entities.geo.place_write_lock import hold_place_writes
-from backfield_entities.ingest.article_external_identity import keys_of_article
+from backfield_entities.ingest.article_external_identity import (
+    articles_of_keys,
+    keys_of_article,
+)
 from backfield_entities.ingest.semantic_indexing.rebuild import (
     articles_with_search_entries,
     request_rebuild,
@@ -202,7 +205,9 @@ class _Undo:
         self._list_mentions_of_editors()
         session.flush()
         for article_id in sorted(self._changed_articles):
-            decide_container_mentions_again(session, article_id=article_id)
+            self._changed_mentions |= decide_container_mentions_again(
+                session, article_id=article_id
+            )
         self._remove_places()
         self._remove_records()
         self._renew_search_entries(had_entries)
@@ -219,18 +224,19 @@ class _Undo:
         projects = select(BackfieldProject.id).where(
             col(BackfieldProject.organization_id) == self.organization_id
         )
-        article_ids = set(
+        keys = {answer.story_key, *(answer.story_keys or [])}
+        # A run can save its answer and stop before it saves a use, so the names count too.
+        article_ids = articles_of_keys(session, keys) | set(
             session.exec(
                 select(use.article_id).where(
                     col(use.project_id).in_(projects),
                     or_(
                         col(use.answer_id) == answer.id,
-                        col(use.story_key) == answer.story_key,
+                        col(use.story_key).in_(keys),
                     ),
                 )
             ).all()
         )
-        keys = {answer.story_key}
         for article_id in article_ids:
             article = self._article(article_id)
             if article is not None:
@@ -452,21 +458,23 @@ class _Undo:
     ) -> None:
         """Give the place for review the words of the story that had this name."""
         key = spelling_key(original_name)
-        own = [row for row in occurrences if _answered_name(row) == key]
         details = {ANSWERED_NAME_KEY: original_name}
-        texts = [
+        texts: list[tuple[str, str | None, int | None, int | None, list[str]]] = [
             (row.mention_text, row.quote_text, row.start_char, row.end_char, list(row.labels_json))
-            for row in own
-        ]
-        if not texts:
-            article = self._article(article_id)
+            for row in occurrences
+            if _answered_name(row) == key
+        ] or [(original_name, None, None, None, [])]
+        article = self._article(article_id)
+        article_text = str(article.text or "") if article is not None else ""
+        for order, (mention_text, quote, old_start, old_end, labels) in enumerate(texts):
+            # The story can have a new text since the old mention was saved.
+            old_span = None if old_start is None or old_end is None else (old_start, old_end)
             span = find_proven_occurrence_span(
-                article_text=str(article.text or "") if article is not None else "",
-                evidence_texts=(original_name,),
+                article_text=article_text,
+                evidence_texts=(mention_text,),
+                proposed_span=old_span,
             )
             start, end = span or (None, None)
-            texts = [(original_name, None, start, end, [])]
-        for order, (mention_text, quote, start, end, labels) in enumerate(texts):
             self.session.add(
                 SubstrateLocationMentionOccurrence(
                     location_mention_id=mention_id,

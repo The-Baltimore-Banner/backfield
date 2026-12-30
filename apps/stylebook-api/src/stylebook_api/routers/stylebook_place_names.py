@@ -49,6 +49,11 @@ class AnswerListOut(BaseModel):
     learning: bool
 
 
+class AnswerOut(BaseModel):
+    item: AnswerInfo
+    learning: bool
+
+
 class UseListOut(BaseModel):
     items: list[UseInfo]
     total: int
@@ -107,18 +112,18 @@ def list_place_name_answers(
     return AnswerListOut(items=page.items, total=page.total, learning=learning)
 
 
-@router.get("/{stylebook_slug}/place-names/answers/{answer_id}", response_model=AnswerInfo)
+@router.get("/{stylebook_slug}/place-names/answers/{answer_id}", response_model=AnswerOut)
 def get_place_name_answer(
     stylebook_slug: str,
     answer_id: int,
     session: Session = Depends(get_session),
     auth: dict[str, Any] = Depends(get_auth),
-) -> AnswerInfo:
+) -> AnswerOut:
     organization_id = _organization(session, auth, stylebook_slug)
     found = get_answer(session, organization_id=organization_id, answer_id=answer_id)
     if found is None:
         raise HTTPException(status_code=404, detail="This answer does not exist.")
-    return found
+    return AnswerOut(item=found, learning=fallback_is_on(session, organization_id))
 
 
 @router.get("/{stylebook_slug}/place-names/unresolved", response_model=UseListOut)

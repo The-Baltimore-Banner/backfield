@@ -25,22 +25,26 @@ function itemText(item: UndoItem): string {
 }
 
 function ItemList({ title, items }: { title: string; items: UndoItem[] }) {
+  const [all, setAll] = useState(false)
   if (items.length === 0) return null
+  const shown = all ? items : items.slice(0, SHOWN)
   return (
     <section>
       <h3 className="text-sm font-semibold">
         {title} ({items.length})
       </h3>
       <ul className="mt-1 list-disc space-y-1 pl-5 text-sm">
-        {items.slice(0, SHOWN).map((item, index) => (
+        {shown.map((item, index) => (
           <li key={`${item.kind}-${item.id}-${index}`}>
             {itemText(item)}
             {item.why ? <span className="text-muted-foreground"> – {item.why}</span> : null}
           </li>
         ))}
       </ul>
-      {items.length > SHOWN ? (
-        <p className="mt-1 text-sm text-muted-foreground">and {items.length - SHOWN} more</p>
+      {items.length > shown.length ? (
+        <Button variant="link" className="px-0" onClick={() => setAll(true)}>
+          Show {items.length - shown.length} more
+        </Button>
       ) : null}
     </section>
   )
@@ -93,8 +97,8 @@ export function PlaceNameUndoDialog({
   const shown = done ?? preview
   const later =
     answer.kind === "spelling"
-      ? `Later stories with “${answer.name}” go to review. The AI is not asked about it again.`
-      : `“${answer.name}” goes to review in this story. Other stories do not change.`
+      ? `Later stories with “${answer.name}” go to review, if we still do not know it then. The AI is not asked about it again.`
+      : `“${answer.name}” goes to review in this story, also when the story is processed again. Other stories do not change.`
 
   return (
     <Dialog open onOpenChange={(open) => !open && !working && onClose()}>

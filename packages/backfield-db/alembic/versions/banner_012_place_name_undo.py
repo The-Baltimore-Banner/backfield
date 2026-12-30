@@ -2,7 +2,8 @@
 
 ``stylebook_place_name_undo`` has one row for each undo, and ``undo_id`` of an answer names it.
 ``substrate_location_search_rebuild`` lists the stories whose location search entries must be
-built again. ``substrate_location.edited_by_person`` marks a place that a person changed. Existing
+built again. ``story_keys`` of an answer has every name of its story, so that an undo finds the
+story also when no use was saved. ``substrate_location.edited_by_person`` marks a place that a person changed. Existing
 places get ``false``, because nothing says who changed them.
 
 The downgrade drops the records of the undos. The undone answers stay undone.
@@ -59,6 +60,9 @@ def upgrade() -> None:
         f"fk_{_ANSWER}_undo_id", _ANSWER, _UNDO, ["undo_id"], ["id"], ondelete="SET NULL"
     )
     op.create_index(f"ix_{_ANSWER}_undo_id", _ANSWER, ["undo_id"])
+    op.add_column(
+        _ANSWER, sa.Column("story_keys", sa.JSON(), nullable=False, server_default="[]")
+    )
 
     op.create_table(
         _REBUILD,
@@ -81,6 +85,7 @@ def upgrade() -> None:
 def downgrade() -> None:
     op.drop_column("substrate_location", "edited_by_person")
     op.drop_table(_REBUILD)
+    op.drop_column(_ANSWER, "story_keys")
     op.drop_index(f"ix_{_ANSWER}_undo_id", _ANSWER)
     op.drop_constraint(f"fk_{_ANSWER}_undo_id", _ANSWER, type_="foreignkey")
     op.drop_column(_ANSWER, "undo_id")

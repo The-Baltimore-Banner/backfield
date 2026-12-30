@@ -22,7 +22,7 @@ from worker.semantic_indexing.embed import embed_pending_semantic_documents
 def run_waiting_rebuilds(session: Session, project_id: int) -> int:
     """Build the entries of the stories that an undo changed. Returns how many are ready.
 
-    A request stays when its entries could not be embedded, and the next job tries it again.
+    A request stays when its entries could not all be embedded, and the next job tries it again.
     """
     ready = last_id = 0
     while (request := next_waiting_rebuild(session, project_id, after_id=last_id)) is not None:
@@ -35,7 +35,7 @@ def run_waiting_rebuilds(session: Session, project_id: int) -> int:
                 entity_type="location",
             ),
         )
-        if result["embedding"]["status"] in ("failed", "partial"):
+        if result["embedding"]["status"] in ("failed", "partial", "not_configured"):
             continue
         finish_rebuild(session, request)
         session.commit()

@@ -85,7 +85,10 @@ export function listUnresolvedPlaceNames(
   return stylebookJsonFetch(`${base(stylebookSlug)}/unresolved?limit=${limit}&offset=${offset}`)
 }
 
-export function getPlaceNameAnswer(stylebookSlug: string, id: number): Promise<PlaceNameAnswer> {
+export function getPlaceNameAnswer(
+  stylebookSlug: string,
+  id: number,
+): Promise<{ item: PlaceNameAnswer; learning: boolean }> {
   return stylebookJsonFetch(`${base(stylebookSlug)}/answers/${id}`)
 }
 

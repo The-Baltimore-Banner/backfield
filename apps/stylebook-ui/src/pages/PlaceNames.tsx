@@ -15,6 +15,7 @@ import {
   type PlaceNameStory,
   type PlaceNameUse,
 } from "@/lib/stylebook-api/placeNames"
+import { StylebookApiError } from "@/lib/stylebook-api/client"
 import { stylebookCatalogBasePath } from "@/lib/stylebookPaths"
 
 const PER_PAGE = 25
@@ -26,7 +27,8 @@ const VIEWS = [
 ] as const
 type View = (typeof VIEWS)[number]["id"]
 
-type Listed =
+type Listed = { key: string } & Found
+type Found =
   | { view: "spellings" | "stories"; items: PlaceNameAnswer[]; total: number; learning: boolean }
   | { view: "unresolved"; items: PlaceNameUse[]; total: number }
 
@@ -40,7 +42,7 @@ function knownSpellings(answer: PlaceNameAnswer): string {
   return `but our list only has ${known}.`
 }
 
-function answerText(answer: PlaceNameAnswer): string {
+function answerText(answer: PlaceNameAnswer, learning: boolean): string {
   if (answer.kind === "story") {
     return (
       `“${answer.name}” does not say clearly which ${answer.part} it means. ` +
@@ -51,7 +53,7 @@ function answerText(answer: PlaceNameAnswer): string {
     `“${answer.name}” was not recognized as a ${answer.part}. ` +
     `A story said “${answer.full_name}”, ${knownSpellings(answer)} ` +
     `The AI read it as ${answer.meaning}.` +
-    (answer.undone ? "" : ` We now read “${answer.name}” this way in every story.`)
+    (answer.undone || !learning ? "" : ` We now read “${answer.name}” this way in every story.`)
   )
 }
 
@@ -62,6 +64,7 @@ function undoneText(answer: PlaceNameAnswer): string {
 }
 
 function Story({ story, sentence }: { story: PlaceNameStory; sentence: string }) {
+  const words = sentence.trim()
   const title = story.title ?? story.url ?? "The title is not available"
   return (
     <p className="mt-2 text-sm text-muted-foreground">
@@ -74,16 +77,24 @@ function Story({ story, sentence }: { story: PlaceNameStory; sentence: string })
         title
       )}
       <br />
-      {sentence ? `Sentence: “${sentence}”` : "The sentence is not available."}
+      {words ? `Sentence: “${words}”` : "The sentence is not available."}
     </p>
   )
 }
 
-function AnswerCard({ answer, onUndo }: { answer: PlaceNameAnswer; onUndo: () => void }) {
+function AnswerCard({
+  answer,
+  learning,
+  onUndo,
+}: {
+  answer: PlaceNameAnswer
+  learning: boolean
+  onUndo: () => void
+}) {
   return (
     <div className="flex items-start justify-between gap-4 p-4">
       <div>
-        <p className="text-sm">{answerText(answer)}</p>
+        <p className="text-sm">{answerText(answer, learning)}</p>
         {answer.undone ? <p className="mt-1 text-sm font-medium">{undoneText(answer)}</p> : null}
         <Story story={answer.story} sentence={answer.sentence} />
         <p className="mt-1 text-xs text-muted-foreground">
@@ -163,10 +174,15 @@ export default function PlaceNames() {
   const page = Math.max(1, idParam(params.get("page")) ?? 1)
   const single = answerId !== null || placeId !== null
 
-  const [listed, setListed] = useState<Listed | null>(null)
-  const [error, setError] = useState<string | null>(null)
+  /** What the URL asks for. A slow answer for another URL is not shown. */
+  const wanted = JSON.stringify([stylebookSlug, answerId, placeId, view, page])
+
+  const [loaded, setListed] = useState<Listed | null>(null)
+  const [error, setError] = useState<{ key: string; text: string; denied: boolean } | null>(null)
   const [undoing, setUndoing] = useState<PlaceNameAnswer | null>(null)
   const [version, setVersion] = useState(0)
+  const listed = loaded?.key === wanted ? loaded : null
+  const failed = error?.key === wanted ? error : null
 
   const show = useCallback(
     (next: { view: View; page?: number }) => {
@@ -186,11 +202,11 @@ export default function PlaceNames() {
   useEffect(() => {
     if (!stylebookSlug) return
     let current = true
-    const load = async (): Promise<Listed> => {
+    const load = async (): Promise<Found> => {
       if (answerId !== null) {
-        const item = await getPlaceNameAnswer(stylebookSlug, answerId)
+        const { item, learning } = await getPlaceNameAnswer(stylebookSlug, answerId)
         const found = item.kind === "spelling" ? "spellings" : "stories"
-        return { view: found, items: [item], total: 1, learning: true }
+        return { view: found, items: [item], total: 1, learning }
       }
       if (placeId !== null) {
         const item = await getPlaceNameUse(stylebookSlug, placeId)
@@ -206,28 +222,32 @@ export default function PlaceNames() {
     }
     setError(null)
     load()
-      .then((found) => current && setListed(found))
+      .then((found) => current && setListed({ ...found, key: wanted }))
       .catch((e: unknown) => {
         if (!current) return
         setListed(null)
-        setError(e instanceof Error ? e.message : String(e))
+        setError({
+          key: wanted,
+          text: e instanceof Error ? e.message : String(e),
+          denied: e instanceof StylebookApiError && e.status === 403,
+        })
       })
     return () => {
       current = false
     }
-  }, [stylebookSlug, answerId, placeId, view, page, version])
+  }, [stylebookSlug, answerId, placeId, view, page, version, wanted])
 
   const active = single ? listed?.view : view
   const totalPages = Math.max(1, Math.ceil((listed?.total ?? 0) / PER_PAGE))
 
   let body: ReactNode
-  if (error) {
+  if (failed) {
     body = (
       <p role="alert" className="p-6 text-sm text-destructive">
-        {error}
+        {failed.text}
       </p>
     )
-  } else if (!listed || (!single && listed.view !== view)) {
+  } else if (!listed) {
     body = <p className="p-6 text-sm text-muted-foreground">Loading…</p>
   } else if (listed.items.length === 0) {
     body = <p className="p-6 text-sm text-muted-foreground">There is nothing here yet.</p>
@@ -242,10 +262,18 @@ export default function PlaceNames() {
             ))
           : listed.items.map((answer) => (
               <li key={answer.id}>
-                <AnswerCard answer={answer} onUndo={() => setUndoing(answer)} />
+                <AnswerCard answer={answer} learning={listed.learning} onUndo={() => setUndoing(answer)} />
               </li>
             ))}
       </ul>
+    )
+  }
+
+  if (failed?.denied) {
+    return (
+      <p role="alert" className="text-sm">
+        Only people who can edit this Stylebook can see this page.
+      </p>
     )
   }
 

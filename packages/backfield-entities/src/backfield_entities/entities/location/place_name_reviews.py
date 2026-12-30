@@ -7,6 +7,7 @@ by name finds it. A person solves it with an edit, a link, or a drawn shape.
 from __future__ import annotations
 
 from hashlib import sha256
+from itertools import count
 from typing import Any
 
 from backfield_db import (
@@ -48,26 +49,20 @@ def review_place(
     Returns True with a new one. The caller adds its mention.
     """
     name = strip_nul_bytes(original_name)
-    fingerprint = sha256(
-        "|".join(
-            (
-                PLACE_NAME_REVIEW_SOURCE,
-                str(project_id),
-                str(article_id),
-                spelling_key(original_name),
-                location_type,
-            )
-        ).encode()
-    ).hexdigest()
-    found = session.exec(
-        select(SubstrateLocation)
-        .where(
-            col(SubstrateLocation.project_id) == project_id,
-            col(SubstrateLocation.identity_fingerprint) == fingerprint,
+    for number in count():
+        fingerprint = _review_fingerprint(
+            project_id, article_id, spelling_key(original_name), location_type, number
         )
-        .execution_options(populate_existing=True)
-    ).first()
-    if found is not None:
+        found = session.exec(
+            select(SubstrateLocation)
+            .where(
+                col(SubstrateLocation.project_id) == project_id,
+                col(SubstrateLocation.identity_fingerprint) == fingerprint,
+            )
+            .execution_options(populate_existing=True)
+        ).first()
+        if found is None:
+            break
         mention = session.exec(
             select(SubstrateLocationMention)
             .where(
@@ -81,8 +76,7 @@ def review_place(
             # The place belongs to this story alone, so it can say the latest reason.
             _set_review_reason(session, found, reason)
             return found, False
-        # A person changed the mention, and this name needs a review again.
-        mark_place_name_solved(session, found)
+        # A person changed this one and did not solve it. It stays, and the name gets another.
     location = SubstrateLocation(
         project_id=project_id,
         name=name,
@@ -97,6 +91,15 @@ def review_place(
     _set_review_reason(session, location, reason)
     session.flush()
     return location, True
+
+
+def _review_fingerprint(
+    project_id: int, article_id: int, name_key: str, location_type: str, number: int
+) -> str:
+    parts = [PLACE_NAME_REVIEW_SOURCE, str(project_id), str(article_id), name_key, location_type]
+    if number:
+        parts.append(str(number))
+    return sha256("|".join(parts).encode()).hexdigest()
 
 
 def _set_review_reason(

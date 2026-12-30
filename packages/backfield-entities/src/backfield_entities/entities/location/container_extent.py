@@ -134,11 +134,11 @@ def demote_container_mentions_for_article(
     return demoted
 
 
-def decide_container_mentions_again(session: Session, *, article_id: int) -> None:
+def decide_container_mentions_again(session: Session, *, article_id: int) -> set[int]:
     """Decide the extents of an article again, after one of its places was taken away.
 
     A demoted mention gets back ``coextensive``, and it keeps it when no place that is left makes
-    it a container.
+    it a container. Returns the ids of the mentions that have another extent now.
     """
     mentions = session.exec(
         select(SubstrateLocationMention).where(
@@ -148,7 +148,7 @@ def decide_container_mentions_again(session: Session, *, article_id: int) -> Non
     ).all()
     demoted = [m for m in mentions if (m.source_details_json or {}).get(_DEMOTED_KEY)]
     if not demoted:
-        return
+        return set()
     for mention in demoted:
         mention.extent = PLACE_MENTION_EXTENT_COEXTENSIVE
         details = dict(mention.source_details_json or {})
@@ -157,3 +157,8 @@ def decide_container_mentions_again(session: Session, *, article_id: int) -> Non
         session.add(mention)
     session.flush()
     demote_container_mentions_for_article(session, article_id=article_id)
+    return {
+        int(mention.id or 0)
+        for mention in demoted
+        if mention.extent != PLACE_MENTION_EXTENT_WITHIN_PLACE
+    }

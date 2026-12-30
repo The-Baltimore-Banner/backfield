@@ -1,8 +1,9 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react"
-import { MemoryRouter, Route, Routes } from "react-router-dom"
+import { Link, MemoryRouter, Route, Routes } from "react-router-dom"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import * as api from "@/lib/stylebook-api/placeNames"
 import type { PlaceNameAnswer, PlaceNameUse, UndoResult } from "@/lib/stylebook-api/placeNames"
+import { StylebookApiError } from "@/lib/stylebook-api/client"
 import { StylebookEditProvider } from "@/lib/stylebookEditContext"
 import PlaceNames from "./PlaceNames"
 
@@ -135,6 +136,45 @@ describe("PlaceNames", () => {
     expect(screen.getByRole("button", { name: "Undo" })).toBeDisabled()
   })
 
+  it("shows every row of a long list when the editor asks for it", async () => {
+    const removed = Array.from({ length: 52 }, (_, n) => ({
+      ...item,
+      kind: "place" as const,
+      id: String(n),
+      name: `Place ${n}`,
+    }))
+    vi.mocked(api.previewPlaceNameUndo).mockResolvedValue({ ...result, removed })
+    open()
+    fireEvent.click(await screen.findByRole("button", { name: "Undo “Calif.”" }))
+    fireEvent.click(await screen.findByRole("button", { name: "Show 2 more" }))
+    expect(screen.getByText("Saved place “Place 51”")).toBeInTheDocument()
+  })
+
+  it("shows nothing but a message to a person who cannot edit", async () => {
+    vi.mocked(api.listPlaceNameAnswers).mockRejectedValue(new StylebookApiError(403, "No"))
+    open("", false)
+    expect(await screen.findByRole("alert")).toHaveTextContent(/Only people who can edit/)
+    expect(screen.queryByRole("heading", { name: "Place names" })).toBeNull()
+  })
+
+  it("does not show the old answer while a new link loads", async () => {
+    vi.mocked(api.getPlaceNameAnswer).mockImplementation((_slug, id) =>
+      id === 7 ? Promise.resolve({ item: calif, learning: true }) : new Promise(() => undefined),
+    )
+    render(
+      <MemoryRouter initialEntries={["/stylebook/main/place-names?answer=7"]}>
+        <Link to="/stylebook/main/place-names?answer=8">next</Link>
+        <Routes>
+          <Route path="/stylebook/:stylebookSlug/place-names" element={<PlaceNames />} />
+        </Routes>
+      </MemoryRouter>,
+    )
+    expect(await screen.findByText(/was not recognized/)).toBeInTheDocument()
+    fireEvent.click(screen.getByRole("link", { name: "next" }))
+    expect(await screen.findByText("Loading…")).toBeInTheDocument()
+    expect(screen.queryByRole("button", { name: /Undo/ })).toBeNull()
+  })
+
   it("keeps an undone spelling in the list without a button", async () => {
     vi.mocked(api.listPlaceNameAnswers).mockResolvedValue({
       items: [{ ...calif, undone: true, undone_by: "Ada", undone_at: "2027-01-03T12:00:00Z" }],
@@ -161,7 +201,7 @@ describe("PlaceNames", () => {
   })
 
   it("opens one answer and one place from a link", async () => {
-    vi.mocked(api.getPlaceNameAnswer).mockResolvedValue(calif)
+    vi.mocked(api.getPlaceNameAnswer).mockResolvedValue({ item: calif, learning: true })
     open("?answer=7")
     expect(await screen.findByText(/was not recognized as a state/)).toBeInTheDocument()
     expect(api.getPlaceNameAnswer).toHaveBeenCalledWith("main", 7)

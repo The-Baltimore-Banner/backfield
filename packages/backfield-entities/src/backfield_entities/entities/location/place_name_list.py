@@ -185,12 +185,15 @@ def _answers(
 ) -> list[AnswerInfo]:
     ids = [int(row.id or 0) for row in rows]
     use, article = SubstratePlaceNameAnswerUse, SubstrateArticle
+    row_of = StylebookPlaceNameAnswer
     used = (
         select(
             use.answer_id,
             func.count(func.distinct(use.article_id)),
-            func.min(use.id),
+            # The story with the saved sentence. The first use can be of another one.
+            func.min(use.id).filter(col(use.story_key) == col(row_of.first_story_key)),
         )
+        .join(row_of, col(row_of.id) == col(use.answer_id))
         .where(
             col(use.answer_id).in_(ids),
             # The record of an undo names the answer too, and it is no use of it.
@@ -204,7 +207,9 @@ def _answers(
     counts: dict[int, int] = {}
     first_use: dict[int, int] = {}
     for answer_id, stories, first in session.exec(used).all():
-        counts[int(answer_id)], first_use[int(answer_id)] = int(stories), int(first)
+        counts[int(answer_id)] = int(stories)
+        if first is not None:
+            first_use[int(answer_id)] = int(first)
     stories = {
         int(use_id): StoryInfo(headline or None, url)
         for use_id, headline, url in session.exec(

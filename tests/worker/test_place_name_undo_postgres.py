@@ -35,6 +35,7 @@ from tests.worker.test_place_name_fallback_postgres import (
     _CITY,
     _DATABASE_URL,
     _LA,
+    _body,
     _Model,
     _Newsroom,
     _Prepared,
@@ -235,7 +236,7 @@ def test_the_page_lists_a_spelling_with_its_story_and_its_uses(desk: _Desk) -> N
     assert item["sentence"] == "The story of https://x.test/1."
     assert item["created_at"] and not item["undone"]
     one = desk.client.get(f"{desk.base}/answers/{item['id']}").json()
-    assert one == item
+    assert one == {"item": item, "learning": True}
 
     desk.undo("calif")
 
@@ -802,6 +803,98 @@ def test_undos_and_saves_at_the_same_time(desk: _Desk) -> None:
     assert left == [0], "no live mention comes from the undone answer"
 
 
+def test_an_answer_of_a_run_that_stopped_finds_the_story_by_every_name(desk: _Desk) -> None:
+    """The run knew the story by another id, saved its answer, and stopped before the save."""
+    desk.room.run(_MARYLAND, _COLUMBIA, body="The old text.")
+    desk.room.sql(
+        "INSERT INTO stylebook_place_name_answer (organization_id, story_key, story_keys, "
+        "text_hash, location_type, kind, name_key, name_text, code, first_story_key, "
+        "first_full_name, model) SELECT organization_id, :key, "
+        "json_build_array(CAST(:key AS text), story_key), 'h', location_type, kind, name_key, "
+        "name_text, 'US-SC', :key, first_full_name, model FROM stylebook_place_name_answer "
+        "WHERE organization_id = :o RETURNING id",
+        key=f'[{desk.room.project_id}, "id", "x.test", "43"]',
+    )
+
+    result = desk.undo("columbia")
+
+    assert len(result["answer_ids"]) == 2
+    assert _live(desk.room) == [("Columbia", True)]
+
+
+def test_an_answer_without_any_use_finds_the_story_of_its_url(desk: _Desk) -> None:
+    """A later run of the story used a learned spelling for the name, under another key."""
+    desk.room.extract(_Model({"Los Angeles, Calif.": ("US-CA", "none")}), _CITY, body="Old.")
+    desk.room.run(_learn(), _CITY, url=_TWO)
+    desk.room.run(_Model({}), _CITY, body="New.")
+    desk.room.sql(
+        "UPDATE substrate_place_name_answer_use SET story_key = 'other' "
+        "WHERE project_id = :p RETURNING id"
+    )
+
+    result = desk.undo("los angeles, calif")
+
+    assert result["stories"] == 1
+    assert _live(desk.room) == [("Los Angeles, Calif.", True)]
+
+
+def test_a_review_that_a_person_changed_and_did_not_solve_is_left_alone(desk: _Desk) -> None:
+    places = desk.room.extract(_learn(), _CITY)
+    far = desk.room.entry(places[0], point=[-76.6, 39.3], admin={"country": "US", "state": "MD"})
+    desk.room.save(far)
+    desk.room.sql(
+        "UPDATE substrate_location_mention SET edited = true WHERE article_id IN "
+        "(SELECT id FROM substrate_article WHERE project_id = :p) RETURNING id"
+    )
+    state = (
+        "SELECT l.id, l.status, l.source_kind, l.identity_fingerprint, m.needs_review "
+        "FROM substrate_location l JOIN substrate_location_mention m ON m.location_id = l.id "
+        "WHERE l.project_id = :p ORDER BY l.id"
+    )
+    [edited] = desk.room.sql(state)
+
+    desk.undo("calif")
+    assert desk.room.sql(state)[0] == edited
+    assert _live(desk.room) == [("Los Angeles, Calif.", True)] * 2
+
+    desk.room.run(_Model({}), _CITY)
+    assert len(_live(desk.room)) == 2, "the next run uses the second one again"
+
+
+def test_the_text_of_the_review_is_found_in_the_present_story(desk: _Desk) -> None:
+    desk.room.run(_learn(), _CITY, body="In Los Angeles, Calif., today.")
+    desk.room.sql(
+        "UPDATE substrate_location_mention_occurrence o SET mention_text = 'Los Angeles, Calif.', "
+        "start_char = 3, end_char = 22 FROM substrate_location_mention m, substrate_article a "
+        "WHERE m.id = o.location_mention_id AND a.id = m.article_id AND a.project_id = :p "
+        "RETURNING o.id"
+    )
+    desk.room.sql(
+        "UPDATE substrate_article SET text = 'A new start. In Los Angeles, Calif., today.' "
+        "WHERE project_id = :p RETURNING id"
+    )
+
+    desk.undo("calif")
+
+    [(start, end)] = desk.room.sql(
+        "SELECT o.start_char, o.end_char FROM substrate_location_mention_occurrence o "
+        "JOIN substrate_location_mention m ON m.id = o.location_mention_id "
+        "JOIN substrate_article a ON a.id = m.article_id "
+        "WHERE a.project_id = :p AND NOT o.suppressed"
+    )
+    assert (start, end) == (16, 35)
+
+
+def test_the_sentence_is_shown_with_its_own_story(desk: _Desk) -> None:
+    desk.room.extract(_learn(), _CITY)  # this run stops before the save
+    desk.room.run(_Model({}), _CITY, url=_TWO)
+
+    [item] = desk.client.get(f"{desk.base}/answers").json()["items"]
+
+    assert (item["story"]["url"], item["sentence"]) == (_ONE, _body(_ONE))
+    assert item["story_count"] == 1
+
+
 # --- search -----------------------------------------------------------------------------------
 
 
@@ -895,6 +988,77 @@ def test_a_job_builds_every_story_that_waits_also_after_one_that_fails(
     provider.fail_next = True
     assert _rebuild(desk.room) == 3
     assert desk.room.sql(waiting) == [min(article_ids)]
+    assert _rebuild(desk.room) == 1
+
+
+def _job(room: _Newsroom, article_id: int) -> Any:
+    with Session(room.engine) as session:
+        summary = embed.embed_pending_semantic_documents(
+            session,
+            project_id=room.project_id,
+            article_id=article_id,
+            entity_types=("location",),
+            may_commit=True,
+        )
+        session.commit()
+    return summary
+
+
+def test_a_late_failure_does_not_replace_a_vector(
+    desk: _Desk, provider: SimpleNamespace
+) -> None:
+    desk.room.run(_learn(), _CITY)
+    article_id = _index(desk.room)
+
+    def other_job() -> None:
+        provider.fail_next = False
+        _job(desk.room, article_id)
+        provider.fail_next = True
+
+    provider.before_answer = other_job
+    _job(desk.room, article_id)
+
+    assert desk.room.sql(
+        "SELECT embedding_status FROM substrate_location_semantic_document WHERE project_id = :p"
+    ) == ["ready"]
+
+
+def test_a_text_that_changes_there_and_back_is_embedded(
+    desk: _Desk, provider: SimpleNamespace
+) -> None:
+    desk.room.run(_learn(), _CITY)
+    article_id = _index(desk.room)
+    document = "substrate_location_semantic_document"
+    [first] = desk.room.sql(f"SELECT search_text FROM {document} WHERE project_id = :p")
+
+    def set_text(value: str) -> None:
+        desk.room.sql(
+            f"UPDATE {document} SET search_text = :value WHERE project_id = :p RETURNING id",
+            value=value,
+        )
+
+    def there() -> None:
+        set_text("B")
+        provider.before_answer = lambda: set_text(first)
+
+    provider.before_answer = there
+    assert _job(desk.room, article_id).status == "succeeded"
+    assert provider.texts == [[first], ["B"], [first]]
+
+
+def test_a_request_waits_until_there_is_a_model(
+    desk: _Desk, provider: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    desk.room.run(_learn(), _CITY)
+    _index(desk.room)
+    desk.undo("calif")
+
+    def missing(*_args: Any) -> str:
+        raise embed.EmbeddingConfigurationError("no model")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(embed, "resolve_semantic_embedding_model_config_id", missing)
+        assert _rebuild(desk.room) == 0
     assert _rebuild(desk.room) == 1
 
 
