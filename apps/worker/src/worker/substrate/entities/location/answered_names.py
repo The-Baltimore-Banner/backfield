@@ -39,7 +39,9 @@ from backfield_entities.entities.location.place_name_answers import (
     fallback_of_entry,
     has_undone_answer,
     same_unit,
+    spelling_key,
 )
+from backfield_entities.entities.location.place_name_notices import add_review_notice
 from backfield_entities.entities.location.place_name_reviews import (
     PLACE_NAME_REVIEW_SOURCE,
     review_place,
@@ -449,6 +451,8 @@ class AnsweredNames:
         )
         self.session.add(row)
         self.session.flush()
+        if row.review_reason is not None:
+            add_review_notice(self.session, row, name_key=spelling_key(row.original_name))
         return int(row.id or 0)
 
 

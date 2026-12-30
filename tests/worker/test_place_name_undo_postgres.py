@@ -239,7 +239,7 @@ def test_the_page_lists_a_spelling_with_its_story_and_its_uses(desk: _Desk) -> N
     assert item["sentence"] == "The story of https://x.test/1."
     assert item["created_at"] and not item["undone"]
     one = desk.client.get(f"{desk.base}/answers/{item['id']}").json()
-    assert one == {"item": item, "learning": True}
+    assert one == {"item": item, "learning": True, "off_reason": None}
 
     desk.undo("calif")
 

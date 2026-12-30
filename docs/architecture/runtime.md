@@ -57,8 +57,9 @@ Celery chord—the same completion path as S3 (`finalize_s3_parent_run`). S3Inpu
 
 In `apps/worker`, `celery_app.py` configures Celery and `jobs/` holds the tasks: `runs.py`
 (graph and processed-item execution, claims, staleness), `s3.py` (S3 batch setup, output
-sync, and parent-run finalization), `webhooks.py` (delivery dispatch), and `stylebook.py`
-(bundles, semantic reindexing, and review runs). `tasks.py` is the `celery -A worker.tasks`
+sync, and parent-run finalization), `webhooks.py` (delivery dispatch), `notices.py` (email and
+Slack notices about [place names](place-name-fallback.md#notices), started by the worker itself),
+and `stylebook.py` (bundles, semantic reindexing, and review runs). `tasks.py` is the `celery -A worker.tasks`
 entry point that registers them; task names stay `worker.tasks.*`. Chunked intake lives in
 `s3_batch_setup_intake.py` and the sliding-window dispatch (Redis pending list, chord queueing)
 in `s3_batch_dispatch.py`.

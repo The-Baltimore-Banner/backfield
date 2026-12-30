@@ -46,6 +46,7 @@ import NotFound from "@/pages/NotFound"
 
 function ProtectedLayout() {
   const { isAuthenticated, loading } = useAuth()
+  const { pathname, search } = useLocation()
 
   if (loading) {
     return (
@@ -59,7 +60,8 @@ function ProtectedLayout() {
   }
 
   if (!isAuthenticated) {
-    return <Navigate to="/login" replace />
+    // A link in a message must still open its page after the sign-in.
+    return <Navigate to="/login" replace state={{ wanted: `${pathname}${search}` }} />
   }
 
   return (

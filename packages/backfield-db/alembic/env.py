@@ -30,6 +30,9 @@ from backfield_db.custom_record_models import SubstrateCustomRecord  # noqa: F40
 from backfield_db.image_embedding_models import SubstrateImageEmbedding  # noqa: F401
 from backfield_db.place_answer_models import (  # noqa: F401
     StylebookPlaceNameAnswer,
+    StylebookPlaceNameNotice,
+    StylebookPlaceNameNoticeDelivery,
+    StylebookPlaceNameNoticeSender,
     StylebookPlaceNameUndo,
     SubstrateLocationMentionSource,
     SubstratePlaceNameAnswerUse,

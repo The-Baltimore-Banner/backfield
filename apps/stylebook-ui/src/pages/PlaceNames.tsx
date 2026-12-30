@@ -11,7 +11,10 @@ import {
   getPlaceNameUse,
   listPlaceNameAnswers,
   listUnresolvedPlaceNames,
+  sendPlaceNameNoticeAgain,
+  type NoticeStatus,
   type PlaceNameAnswer,
+  type PlaceNameNotice,
   type PlaceNameStory,
   type PlaceNameUse,
 } from "@/lib/stylebook-api/placeNames"
@@ -29,7 +32,7 @@ type View = (typeof VIEWS)[number]["id"]
 
 type Listed = { key: string } & Found
 type Found =
-  | { view: "spellings" | "stories"; items: PlaceNameAnswer[]; total: number; learning: boolean }
+  | { view: "spellings" | "stories"; items: PlaceNameAnswer[]; total: number; learning: boolean; offReason: string | null }
   | { view: "unresolved"; items: PlaceNameUse[]; total: number }
 
 const day = (value: string) => new Date(value).toLocaleDateString()
@@ -46,7 +49,7 @@ function answerText(answer: PlaceNameAnswer, learning: boolean): string {
   if (answer.kind === "story") {
     return (
       `“${answer.name}” does not say clearly which ${answer.part} it means. ` +
-      `The AI read it as a place in ${answer.meaning}, for this story only.`
+      `The AI read it as ${answer.read_as}, for this story only.`
     )
   }
   const where = answer.within ? `, for places in ${answer.within}` : ""
@@ -83,12 +86,55 @@ function Story({ story, sentence }: { story: PlaceNameStory; sentence: string })
   )
 }
 
+const NOTICE_TEXT: Record<NoticeStatus, string> = {
+  waiting: "waits",
+  sent: "sent",
+  failed: "not sent",
+}
+
+/** The messages to the editors about this entry, and a button when one of them did not go out. */
+function Notice({ notice, stylebookSlug }: { notice: PlaceNameNotice; stylebookSlug: string }) {
+  const [asked, setAsked] = useState<"no" | "asking" | "yes" | "failed">("no")
+  const failed = notice.email === "failed" || notice.slack === "failed"
+
+  async function sendAgain() {
+    setAsked("asking")
+    try {
+      await sendPlaceNameNoticeAgain(stylebookSlug, notice.id)
+      setAsked("yes")
+    } catch {
+      setAsked("failed")
+    }
+  }
+
+  return (
+    <p className="mt-1 text-xs text-muted-foreground">
+      Email: {NOTICE_TEXT[notice.email]}. Slack: {NOTICE_TEXT[notice.slack]}.
+      {failed && asked !== "yes" ? (
+        <Button
+          variant="link"
+          size="sm"
+          className="h-auto px-2 py-0 text-xs"
+          disabled={asked === "asking"}
+          onClick={() => void sendAgain()}
+        >
+          Send again
+        </Button>
+      ) : null}
+      {asked === "yes" ? " We try again now." : null}
+      {asked === "failed" ? <span role="alert"> That did not work. Try again later.</span> : null}
+    </p>
+  )
+}
+
 function AnswerCard({
   answer,
   learning,
+  stylebookSlug,
   onUndo,
 }: {
   answer: PlaceNameAnswer
+  stylebookSlug: string
   learning: boolean
   onUndo: () => void
 }) {
@@ -104,6 +150,7 @@ function AnswerCard({
             ? ` – used in ${answer.story_count === 1 ? "1 story" : `${answer.story_count} stories`}`
             : null}
         </p>
+        {answer.notice ? <Notice notice={answer.notice} stylebookSlug={stylebookSlug} /> : null}
       </div>
       {answer.undone ? null : (
         <Button variant="outline" onClick={onUndo} aria-label={`Undo “${answer.name}”`}>
@@ -120,7 +167,7 @@ const STATE_TEXT: Record<"waiting" | "solved" | "gone", string> = {
   gone: "Not in the story any more",
 }
 
-function UseCard({ use }: { use: PlaceNameUse }) {
+function UseCard({ use, stylebookSlug }: { use: PlaceNameUse; stylebookSlug: string }) {
   const disagreed = use.story_meaning && use.spelling_meaning
   return (
     <div className="flex items-start justify-between gap-4 p-4">
@@ -142,6 +189,7 @@ function UseCard({ use }: { use: PlaceNameUse }) {
         <p className="mt-1 text-xs text-muted-foreground">
           {day(use.created_at)} – {use.project_name}
         </p>
+        {use.notice ? <Notice notice={use.notice} stylebookSlug={stylebookSlug} /> : null}
       </div>
       {use.state === "waiting" && use.stylebook_slug ? (
         <Button variant="outline" asChild>
@@ -205,9 +253,9 @@ export default function PlaceNames() {
     let current = true
     const load = async (): Promise<Found> => {
       if (answerId !== null) {
-        const { item, learning } = await getPlaceNameAnswer(stylebookSlug, answerId)
+        const { item, learning, off_reason } = await getPlaceNameAnswer(stylebookSlug, answerId)
         const found = item.kind === "spelling" ? "spellings" : "stories"
-        return { view: found, items: [item], total: 1, learning }
+        return { view: found, items: [item], total: 1, learning, offReason: off_reason }
       }
       if (placeId !== null) {
         const item = await getPlaceNameUse(stylebookSlug, placeId)
@@ -219,7 +267,13 @@ export default function PlaceNames() {
         return { view, ...found }
       }
       const kind = view === "spellings" ? "spelling" : "story"
-      return { view, ...(await listPlaceNameAnswers(stylebookSlug, kind, PER_PAGE, offset)) }
+      const { off_reason, ...found } = await listPlaceNameAnswers(
+        stylebookSlug,
+        kind,
+        PER_PAGE,
+        offset,
+      )
+      return { view, ...found, offReason: off_reason }
     }
     setError(null)
     load()
@@ -258,12 +312,17 @@ export default function PlaceNames() {
         {listed.view === "unresolved"
           ? listed.items.map((use) => (
               <li key={use.id}>
-                <UseCard use={use} />
+                <UseCard use={use} stylebookSlug={stylebookSlug} />
               </li>
             ))
           : listed.items.map((answer) => (
               <li key={answer.id}>
-                <AnswerCard answer={answer} learning={listed.learning} onUndo={() => setUndoing(answer)} />
+                <AnswerCard
+                  answer={answer}
+                  learning={listed.learning}
+                  stylebookSlug={stylebookSlug}
+                  onUndo={() => setUndoing(answer)}
+                />
               </li>
             ))}
       </ul>
@@ -307,7 +366,8 @@ export default function PlaceNames() {
 
       {listed && listed.view !== "unresolved" && !listed.learning ? (
         <p className="text-sm text-muted-foreground">
-          The AI is turned off, so it gives no new answers and its saved answers are not used.
+          {listed.offReason ?? "The AI is turned off."} It gives no new answers, and its saved
+          answers are not used.
         </p>
       ) : null}
 

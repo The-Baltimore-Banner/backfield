@@ -221,3 +221,111 @@ class SubstrateLocationMentionSource(SQLModel, table=True):
     original_name: str = Field(sa_column=Column(Text, nullable=False))
     location_type: str = Field(default="", sa_column=_text_key())
     created_at: datetime = Field(sa_column=_created_at())
+
+
+NOTICE_SPELLING = "spelling"
+NOTICE_STORY = "story"
+NOTICE_REVIEW = "review"
+NOTICE_EMAIL = "email"
+NOTICE_SLACK = "slack"
+NOTICE_DESTINATIONS = (NOTICE_EMAIL, NOTICE_SLACK)
+NOTICE_WAITING = "waiting"
+NOTICE_SENT = "sent"
+NOTICE_FAILED = "failed"
+
+
+class StylebookPlaceNameNotice(SQLModel, table=True):
+    """Something that the editors must hear about: a new answer, or a place that needs a person.
+
+    It is saved in the transaction of the answer or of the use record. The text is written when it
+    is sent, so it says what is true then.
+    """
+
+    __tablename__ = "stylebook_place_name_notice"
+    __table_args__ = (
+        CheckConstraint(
+            "(kind IN ('spelling', 'story') AND answer_id IS NOT NULL AND use_id IS NULL) "
+            "OR (kind = 'review' AND use_id IS NOT NULL AND answer_id IS NULL)",
+            name="ck_stylebook_place_name_notice_kind",
+        ),
+    )
+
+    id: int | None = Field(default=None, primary_key=True)
+    organization_id: int = Field(
+        foreign_key="backfield_organization.id", ondelete="CASCADE", index=True
+    )
+    kind: str = Field(sa_column=Column(Text, nullable=False))
+    answer_id: int | None = Field(
+        default=None,
+        foreign_key="stylebook_place_name_answer.id",
+        ondelete="CASCADE",
+        unique=True,
+    )
+    use_id: int | None = Field(
+        default=None,
+        foreign_key="substrate_place_name_answer_use.id",
+        ondelete="CASCADE",
+        unique=True,
+    )
+    created_at: datetime = Field(sa_column=_created_at())
+
+
+class StylebookPlaceNameNoticeDelivery(SQLModel, table=True):
+    """One notice at one destination: email or Slack. ``sent`` is final."""
+
+    __tablename__ = "stylebook_place_name_notice_delivery"
+    __table_args__ = (
+        CheckConstraint(
+            "destination IN ('email', 'slack')",
+            name="ck_stylebook_place_name_notice_delivery_destination",
+        ),
+        CheckConstraint(
+            "status IN ('waiting', 'sent', 'failed')",
+            name="ck_stylebook_place_name_notice_delivery_status",
+        ),
+        Index(
+            "ix_stylebook_place_name_notice_delivery_open",
+            "destination",
+            "next_try_at",
+            postgresql_where=text("status <> 'sent'"),
+        ),
+    )
+
+    notice_id: int = Field(
+        sa_column=Column(
+            Integer,
+            ForeignKey("stylebook_place_name_notice.id", ondelete="CASCADE"),
+            primary_key=True,
+        )
+    )
+    destination: str = Field(sa_column=Column(Text, primary_key=True))
+    status: str = Field(
+        default=NOTICE_WAITING,
+        sa_column=Column(Text, nullable=False, server_default=NOTICE_WAITING),
+    )
+    attempts: int = Field(
+        default=0, sa_column=Column(Integer, nullable=False, server_default=text("0"))
+    )
+    next_try_at: datetime = Field(sa_column=_created_at())
+    #: A short code, such as ``HTTP 404``. Never text of the service, and never an address.
+    error: str | None = Field(default=None, sa_column=Column(Text, nullable=True))
+    sent_at: datetime | None = Field(
+        default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
+    )
+
+
+class StylebookPlaceNameNoticeSender(SQLModel, table=True):
+    """Who sends to a destination now. A sender that stopped loses its turn at ``until``."""
+
+    __tablename__ = "stylebook_place_name_notice_sender"
+
+    organization_id: int = Field(
+        sa_column=Column(
+            Integer,
+            ForeignKey("backfield_organization.id", ondelete="CASCADE"),
+            primary_key=True,
+        )
+    )
+    destination: str = Field(sa_column=Column(Text, primary_key=True))
+    token: str = Field(sa_column=Column(Text, nullable=False))
+    until: datetime = Field(sa_column=Column(DateTime(timezone=True), nullable=False))

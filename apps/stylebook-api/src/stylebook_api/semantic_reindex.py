@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 
+from backfield_entities.entities.location.place_name_notices import SEND_NOTICES_TASK
 from backfield_entities.ingest.semantic_indexing.contracts import SemanticBuilderEntityType
 from backfield_entities.ingest.semantic_indexing.reindex import semantic_reindex_scopes_for_entity
 from backfield_entities.ingest.semantic_indexing.reindex_contract import SEMANTIC_REINDEX_TASK_NAME
@@ -35,6 +36,11 @@ def enqueue_semantic_reindex(
         args=[int(project_id), int(article_id), entity_type],
         queue=_celery_queue(),
     )
+
+
+def enqueue_notice_sender() -> None:
+    """Queue the sender of the notices about new place names."""
+    celery_app.send_task(SEND_NOTICES_TASK, queue=_celery_queue())
 
 
 def enqueue_semantic_reindex_for_entity(

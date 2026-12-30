@@ -11,7 +11,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
 
 from backfield_db import BackfieldProject, SubstrateLocationSearchRebuild
-from backfield_entities.entities.location.place_name_answers import fallback_is_on
+from backfield_entities.entities.location.place_name_answers import why_fallback_is_off
 from backfield_entities.entities.location.place_name_list import (
     AnswerInfo,
     UseInfo,
@@ -20,6 +20,7 @@ from backfield_entities.entities.location.place_name_list import (
     list_answers,
     list_unresolved,
 )
+from backfield_entities.entities.location.place_name_notices import send_again
 from backfield_entities.entities.location.place_name_undo import (
     AnswerAlreadyUndoneError,
     AnswerNotFoundError,
@@ -31,7 +32,7 @@ from pydantic import BaseModel
 from sqlmodel import Session, col, select
 
 from stylebook_api.deps import get_auth, get_session
-from stylebook_api.semantic_reindex import enqueue_semantic_reindex
+from stylebook_api.semantic_reindex import enqueue_notice_sender, enqueue_semantic_reindex
 from stylebook_api.stylebook_permissions import require_edit_access_to_any_stylebook
 from stylebook_api.stylebook_scope import require_stylebook_by_slug_in_auth_org
 
@@ -47,11 +48,13 @@ class AnswerListOut(BaseModel):
     total: int
     #: False while no story of the organization asks the model about a name.
     learning: bool
+    off_reason: str | None = None
 
 
 class AnswerOut(BaseModel):
     item: AnswerInfo
     learning: bool
+    off_reason: str | None = None
 
 
 class UseListOut(BaseModel):
@@ -111,9 +114,9 @@ def list_place_name_answers(
     page = list_answers(
         session, organization_id=organization_id, kind=kind, limit=limit, offset=offset
     )
-    learning = fallback_is_on(session, organization_id)
+    off = why_fallback_is_off(session, organization_id)
     _start_waiting_rebuilds(session, organization_id, older_than=_REBUILD_IS_LATE)
-    return AnswerListOut(items=page.items, total=page.total, learning=learning)
+    return AnswerListOut(items=page.items, total=page.total, learning=off is None, off_reason=off)
 
 
 @router.get("/{stylebook_slug}/place-names/answers/{answer_id}", response_model=AnswerOut)
@@ -127,7 +130,8 @@ def get_place_name_answer(
     found = get_answer(session, organization_id=organization_id, answer_id=answer_id)
     if found is None:
         raise HTTPException(status_code=404, detail="This answer does not exist.")
-    return AnswerOut(item=found, learning=fallback_is_on(session, organization_id))
+    off = why_fallback_is_off(session, organization_id)
+    return AnswerOut(item=found, learning=off is None, off_reason=off)
 
 
 @router.get("/{stylebook_slug}/place-names/unresolved", response_model=UseListOut)
@@ -205,3 +209,24 @@ def undo_place_name(
     session.commit()
     _start_waiting_rebuilds(session, organization_id)
     return result
+
+
+@router.post("/{stylebook_slug}/place-names/notices/{notice_id}/send-again", status_code=202)
+def send_place_name_notice_again(
+    stylebook_slug: str,
+    notice_id: int,
+    session: Session = Depends(get_session),
+    auth: dict[str, Any] = Depends(get_auth),
+) -> dict[str, str]:
+    """Try a failed message again now. What was sent already is not sent a second time."""
+    organization_id = _organization(session, auth, stylebook_slug)
+    if not send_again(
+        session, organization_id=organization_id, notice_id=notice_id, now=datetime.now(UTC)
+    ):
+        raise HTTPException(status_code=404, detail="This message does not exist.")
+    session.commit()
+    try:
+        enqueue_notice_sender()
+    except Exception:
+        logger.warning("The sender was not started; its next start sends the message")
+    return {"message": "ok"}

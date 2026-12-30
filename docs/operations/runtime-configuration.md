@@ -384,9 +384,41 @@ Place names that the rules cannot read (see
 [place name fallback](../architecture/place-name-fallback.md)):
 
 - `BACKFIELD_PLACE_NAME_FALLBACK_ORGANIZATION`: the slug of the one organization whose stories may
-  ask a model. Default: empty, so nobody asks. Set it on the worker. Use it only for tests and
-  development until editors can see and undo the answers. While it is off, an undone answer still
+  ask a model. Default: empty, so nobody asks. It has an effect only when
+  `BACKFIELD_NOTICE_ORGANIZATION` has the same slug and both destinations below are valid. The
+  Stylebook page of the place names says why it is off. While it is off, an undone answer still
   sends its place to review.
+- `BACKFIELD_NOTICE_ORGANIZATION`: the slug of the organization that the notices are for. Default:
+  empty, so nothing is sent.
+- `BACKFIELD_NOTICE_SNS_TOPIC_ARN`: the Amazon SNS topic for the emails. The worker uses its normal
+  AWS credentials and needs `sns:Publish` on this topic. The region comes from the ARN.
+- `BACKFIELD_NOTICE_SLACK_WEBHOOK_URL`: a Slack incoming webhook. **It is a secret.** Only an
+  address `https://hooks.slack.com/...` is accepted.
+- `BACKFIELD_NOTICE_LINK_BASE_URL`: the start of the links to the Stylebook. Default:
+  `http://localhost:5175`.
+- `BACKFIELD_NOTICE_LINK_HELP`: one line of help at the end of each message. Default: empty.
+- `BACKFIELD_NOTICE_PAUSED`: `1` pauses the sender. The notices are kept. Default: `0`.
+- `BACKFIELD_NOTICE_DAILY_AT_UTC`: when the daily message is sent, such as `13:00`. Default:
+  `13:00`.
+
+Set these on the worker and on the Stylebook API, because the page shows why the fallback is off.
+The default Compose file gives the root `.env` to both.
+
+To send a test message to both destinations, also while the fallback is off or the sender is paused,
+run this command in the worker container:
+
+```bash
+python -m worker.send_test_notice
+```
+
+With the default Compose file, from the root of the repository:
+
+```bash
+docker compose -f infra/docker-compose.yml --env-file .env exec -T worker python -m worker.send_test_notice
+```
+
+It prints `PASS` or `FAIL` for each destination, and it ends with an error code when one of them
+failed. `PASS` means that the service accepted the message. Make sure that both messages arrived.
 
 Pelias:
 

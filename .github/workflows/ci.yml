@@ -172,6 +172,7 @@ jobs:
             tests/worker/test_place_write_lock_postgres.py \
             tests/worker/test_place_name_fallback_postgres.py \
             tests/worker/test_place_name_undo_postgres.py \
+            tests/worker/test_place_name_notices_postgres.py \
             tests/entities/test_reembed_postgres.py \
             -q
       - name: Seed smoke user (fresh DB)
