@@ -224,36 +224,33 @@ class _Undo:
         projects = select(BackfieldProject.id).where(
             col(BackfieldProject.organization_id) == self.organization_id
         )
-        keys = {answer.story_key, *(answer.story_keys or [])}
-        # A run can save its answer and stop before it saves a use, so the names count too.
-        article_ids = articles_of_keys(session, keys) | set(
-            session.exec(
-                select(use.article_id).where(
-                    col(use.project_id).in_(projects),
-                    or_(
-                        col(use.answer_id) == answer.id,
-                        col(use.story_key).in_(keys),
-                    ),
-                )
-            ).all()
-        )
+        names = tuple(dict.fromkeys((answer.story_key, *(answer.story_keys or []))))
+        article_ids = self._articles_of_answer(int(answer.id or 0)) or self._article_of_names(names)
+        keys = set(names)
         for article_id in article_ids:
             article = self._article(article_id)
             if article is not None:
                 keys.update(keys_of_article(session, article))
         saved = StylebookPlaceNameAnswer
-        self.answers = list(
-            session.exec(
-                select(saved)
-                .where(
-                    col(saved.organization_id) == self.organization_id,
-                    col(saved.story_key).in_(keys),
-                    col(saved.name_key) == answer.name_key,
-                    col(saved.status) != PLACE_ANSWER_UNDONE,
-                )
-                .order_by(col(saved.id))
-            ).all()
-        )
+        same_name = session.exec(
+            select(saved)
+            .where(
+                col(saved.organization_id) == self.organization_id,
+                col(saved.story_key) != "",
+                col(saved.name_key) == answer.name_key,
+                col(saved.status) != PLACE_ANSWER_UNDONE,
+            )
+            .order_by(col(saved.id))
+        ).all()
+        self.answers = [
+            row
+            for row in same_name
+            if row.id == answer.id
+            or (
+                keys & {row.story_key, *(row.story_keys or [])}
+                and self._is_of_no_other_story(int(row.id or 0), article_ids)
+            )
+        ]
         uses = session.exec(
             select(use)
             .where(col(use.article_id).in_(article_ids), col(use.project_id).in_(projects))
@@ -265,6 +262,42 @@ class _Undo:
             for row in uses
             if row.answer_id is not None and spelling_key(row.original_name) == answer.name_key
         ]
+
+    def _articles_of_answer(self, answer_id: int) -> set[int]:
+        use = SubstratePlaceNameAnswerUse
+        return set(
+            self.session.exec(
+                select(use.article_id).where(col(use.answer_id) == answer_id).distinct()
+            ).all()
+        )
+
+    def _article_of_names(self, names: Sequence[str]) -> set[int]:
+        """The story of an answer that no story used: a run can stop before it saves a use.
+
+        The most lasting name decides, as in a save. A payload can have the id of one story and
+        the URL of another, so the names are not put together.
+        """
+        use = SubstratePlaceNameAnswerUse
+        for name in names:
+            found = articles_of_keys(self.session, [name]) or set(
+                self.session.exec(
+                    select(use.article_id)
+                    .join(BackfieldProject, col(BackfieldProject.id) == col(use.project_id))
+                    .where(
+                        col(BackfieldProject.organization_id) == self.organization_id,
+                        col(use.story_key) == name,
+                    )
+                    .distinct()
+                ).all()
+            )
+            if found:
+                return found
+        return set()
+
+    def _is_of_no_other_story(self, answer_id: int, article_ids: set[int]) -> bool:
+        """Two stories can share a name, such as a URL. The uses say whose answer it is."""
+        used_by = self._articles_of_answer(answer_id)
+        return not used_by or bool(used_by & article_ids)
 
     def _sources(self, use_ids: Iterable[int]) -> list[SubstrateLocationMentionSource]:
         source = SubstrateLocationMentionSource

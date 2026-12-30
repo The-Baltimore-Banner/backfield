@@ -85,19 +85,25 @@ def embed_pending_semantic_documents(
     )
 
     still_changing = False
+    done: set[tuple[str, int]] = set()
     for round_number in range(1, _MAX_ROUNDS + 1):
         skipped = _embed_batches(
             session, batches, summary, project_id=project_id, article_id=article_id
         )
         if not skipped or not may_commit:
             break
-        # The text of a document changed while the provider worked, or the document is gone.
+        # The text of a document changed while the provider worked, or an undo deleted the document
+        # and another job wrote a new one. Everything that waits now is taken, but not the ones
+        # that failed in this job.
+        done |= {
+            (d.entity_type, d.document_id) for batch in batches for d in batch.documents
+        } - skipped
         waiting = [
             document
             for document in collect_pending_semantic_documents(
                 session, project_id=project_id, article_id=article_id, entity_types=entity_types
             )
-            if (document.entity_type, document.document_id) in skipped
+            if (document.entity_type, document.document_id) not in done
         ]
         if not waiting:
             break

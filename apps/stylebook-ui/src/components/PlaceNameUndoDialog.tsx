@@ -8,6 +8,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog"
+import { StylebookApiError } from "@/lib/stylebook-api/client"
 import {
   previewPlaceNameUndo,
   undoPlaceName,
@@ -69,13 +70,15 @@ export function PlaceNameUndoDialog({
   const [preview, setPreview] = useState<UndoResult | null>(null)
   const [done, setDone] = useState<UndoResult | null>(null)
   const [working, setWorking] = useState(false)
-  const [error, setError] = useState<string | null>(null)
+  const [error, setError] = useState<unknown>(null)
+  /** Somebody else undid it. There is nothing left to confirm. */
+  const tooLate = error instanceof StylebookApiError && error.status === 409
 
   useEffect(() => {
     let current = true
     previewPlaceNameUndo(stylebookSlug, answer.id)
       .then((result) => current && setPreview(result))
-      .catch((e: unknown) => current && setError(e instanceof Error ? e.message : String(e)))
+      .catch((e: unknown) => current && setError(e))
     return () => {
       current = false
     }
@@ -88,13 +91,14 @@ export function PlaceNameUndoDialog({
       setDone(await undoPlaceName(stylebookSlug, answer.id))
       onUndone()
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e))
+      setError(e)
+      if (e instanceof StylebookApiError && e.status === 409) onUndone()
     } finally {
       setWorking(false)
     }
   }
 
-  const shown = done ?? preview
+  const shown = done ?? (tooLate ? null : preview)
   const later =
     answer.kind === "spelling"
       ? `Later stories with “${answer.name}” go to review, if we still do not know it then. The AI is not asked about it again.`
@@ -117,7 +121,7 @@ export function PlaceNameUndoDialog({
         </DialogHeader>
         {error ? (
           <p role="alert" className="text-sm text-destructive">
-            {error}
+            {error instanceof Error ? error.message : String(error)}
           </p>
         ) : null}
         {!shown && !error ? (
@@ -135,7 +139,7 @@ export function PlaceNameUndoDialog({
             {done ? "Close" : "Cancel"}
           </Button>
           {done ? null : (
-            <Button variant="destructive" onClick={() => void confirm()} disabled={!preview || working}>
+            <Button variant="destructive" onClick={() => void confirm()} disabled={!preview || working || tooLate}>
               {working ? "Undoing…" : "Undo"}
             </Button>
           )}

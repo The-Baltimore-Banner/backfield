@@ -49,11 +49,12 @@ function answerText(answer: PlaceNameAnswer, learning: boolean): string {
       `The AI read it as a place in ${answer.meaning}, for this story only.`
     )
   }
+  const where = answer.within ? `, for places in ${answer.within}` : ""
   return (
     `“${answer.name}” was not recognized as a ${answer.part}. ` +
     `A story said “${answer.full_name}”, ${knownSpellings(answer)} ` +
     `The AI read it as ${answer.meaning}.` +
-    (answer.undone || !learning ? "" : ` We now read “${answer.name}” this way in every story.`)
+    (answer.undone || !learning ? "" : ` We now read “${answer.name}” this way in every story${where}.`)
   )
 }
 

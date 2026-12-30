@@ -33,6 +33,7 @@ from backfield_entities.entities.location.place_name_answers import (
     county_list,
     unit_in,
 )
+from backfield_entities.ingest.article_external_identity import articles_of_keys
 
 AnswerKind = Literal["spelling", "story"]
 UnresolvedState = Literal["waiting", "solved", "gone"]
@@ -165,10 +166,11 @@ def list_answers(
     row = StylebookPlaceNameAnswer
     of_kind = col(row.story_key) == "" if kind == "spelling" else col(row.story_key) != ""
     where = (col(row.organization_id) == organization_id, of_kind)
-    total = int(session.exec(select(func.count()).select_from(row).where(*where)).one())
     rows = session.exec(
         select(row).where(*where).order_by(col(row.id).desc()).limit(limit).offset(offset)
     ).all()
+    # After the rows, so that an answer that is saved in between is counted.
+    total = int(session.exec(select(func.count()).select_from(row).where(*where)).one())
     return AnswerPage(_answers(session, organization_id, rows), total)
 
 
@@ -230,6 +232,7 @@ def _answers(
     result = []
     for row in rows:
         answer_id = int(row.id or 0)
+        story = stories.get(first_use.get(answer_id, 0)) or _saved_story(session, row)
         undo = undos.get(int(row.undo_id or 0))
         is_county = row.kind == PLACE_ANSWER_KIND_COUNTY
         result.append(
@@ -242,7 +245,7 @@ def _answers(
                 meaning=names.of(row.code, row.county_state),
                 known_spellings=[] if is_county else _known_spellings(row.code),
                 within=names.optional(row.county_state),
-                story=stories.get(first_use.get(answer_id, 0), _story_of_key(row.first_story_key)),
+                story=story,
                 sentence=row.first_sentence,
                 story_count=counts.get(answer_id, 0),
                 created_at=row.created_at,
@@ -252,6 +255,15 @@ def _answers(
             )
         )
     return result
+
+
+def _saved_story(session: Session, row: StylebookPlaceNameAnswer) -> StoryInfo:
+    """The first story of an answer, when its run stopped before it saved a use."""
+    found = articles_of_keys(session, [row.first_story_key])
+    article = session.get(SubstrateArticle, min(found)) if found else None
+    if article is None:
+        return _story_of_key(row.first_story_key)
+    return StoryInfo(article.headline or None, article.url)
 
 
 def _known_spellings(code: str) -> list[str]:
@@ -286,7 +298,6 @@ def list_unresolved(
         )
         .group_by(func.coalesce(use.mention_id, -col(use.id)))
     )
-    total = int(session.exec(select(func.count()).select_from(last.subquery())).one())
     ids = session.exec(
         select(use.id)
         .where(col(use.id).in_(last))
@@ -294,6 +305,7 @@ def list_unresolved(
         .limit(limit)
         .offset(offset)
     ).all()
+    total = int(session.exec(select(func.count()).select_from(last.subquery())).one())
     return UsePage(_uses(session, organization_id, ids), total)
 
 
@@ -340,7 +352,7 @@ def _uses(session: Session, organization_id: int, ids: Iterable[int | None]) -> 
                 sentence=row.sentence,
                 created_at=row.created_at,
                 reason=reason,
-                state=_state(row, live) if row.review_reason else None,
+                state=_state(live) if row.review_reason else None,
                 answer_id=row.answer_id,
                 answer_meaning=names.of(used.code, county_state) if used is not None else None,
                 story_meaning=names.optional(row.story_code) if disagreed else None,
@@ -353,13 +365,9 @@ def _uses(session: Session, organization_id: int, ids: Iterable[int | None]) -> 
     return result
 
 
-def _state(
-    use: SubstratePlaceNameAnswerUse, mention: SubstrateLocationMention | None
-) -> UnresolvedState:
+def _state(mention: SubstrateLocationMention | None) -> UnresolvedState:
     if mention is None or mention.deleted:
         return "gone"
-    if use.kept_mention_id is not None or mention.edited or mention.added:
-        return "solved"
     return "waiting" if mention.needs_review else "solved"
 
 

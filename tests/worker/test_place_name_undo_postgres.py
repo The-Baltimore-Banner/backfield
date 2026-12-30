@@ -822,6 +822,23 @@ def test_an_answer_of_a_run_that_stopped_finds_the_story_by_every_name(desk: _De
     assert _live(desk.room) == [("Columbia", True)]
 
 
+def test_the_undo_of_an_old_answer_takes_a_newer_one_without_a_use(desk: _Desk) -> None:
+    desk.room.run(_MARYLAND, _COLUMBIA, body="The old text.")
+    old = desk.answer("columbia")
+    desk.room.sql(
+        "INSERT INTO stylebook_place_name_answer (organization_id, story_key, story_keys, "
+        "text_hash, location_type, kind, name_key, name_text, code, first_story_key, "
+        "first_full_name, model) SELECT organization_id, 'x', json_build_array('x', story_key), "
+        "'h', location_type, kind, name_key, name_text, 'US-SC', 'x', first_full_name, model "
+        "FROM stylebook_place_name_answer WHERE id = :id RETURNING id",
+        id=old,
+    )
+
+    response = desk.client.post(f"{desk.base}/answers/{old}/undo")
+
+    assert len(response.json()["answer_ids"]) == 2
+
+
 def test_an_answer_without_any_use_finds_the_story_of_its_url(desk: _Desk) -> None:
     """A later run of the story used a learned spelling for the name, under another key."""
     desk.room.extract(_Model({"Los Angeles, Calif.": ("US-CA", "none")}), _CITY, body="Old.")
@@ -836,6 +853,29 @@ def test_an_answer_without_any_use_finds_the_story_of_its_url(desk: _Desk) -> No
 
     assert result["stories"] == 1
     assert _live(desk.room) == [("Los Angeles, Calif.", True)]
+
+
+def test_an_undo_takes_nothing_of_a_story_that_shares_a_url(desk: _Desk) -> None:
+    """A payload can come with the id of one story and the URL of another."""
+    desk.room.run(_MARYLAND, _COLUMBIA, url=_ONE)
+    desk.room.run(_MARYLAND, _COLUMBIA, url=_TWO)
+    first, second = desk.room.sql(
+        "SELECT id FROM stylebook_place_name_answer WHERE organization_id = :o ORDER BY id"
+    )
+    keys = "SELECT story_key FROM stylebook_place_name_answer WHERE id = :id"
+    [other] = desk.room.sql(keys, id=second)
+    desk.room.sql(
+        "UPDATE stylebook_place_name_answer SET story_keys = json_build_array(story_key, "
+        "CAST(:other AS text)) WHERE id = :id RETURNING id",
+        id=first,
+        other=other,
+    )
+
+    response = desk.client.post(f"{desk.base}/answers/{first}/undo")
+
+    assert response.json()["answer_ids"] == [first]
+    assert _live(desk.room, _ONE) == [("Columbia", True)]
+    assert _live(desk.room, _TWO) == [("Columbia, MD", False)]
 
 
 def test_a_review_that_a_person_changed_and_did_not_solve_is_left_alone(desk: _Desk) -> None:
@@ -859,6 +899,13 @@ def test_a_review_that_a_person_changed_and_did_not_solve_is_left_alone(desk: _D
 
     desk.room.run(_Model({}), _CITY)
     assert len(_live(desk.room)) == 2, "the next run uses the second one again"
+
+    response = desk.client.patch(
+        f"/v1/locations/{edited[0]}?project_slug={desk.room.slug}", json={"name": "L.A."}
+    )
+    assert response.status_code == 200
+    desk.room.run(_Model({}), _CITY)
+    assert _live(desk.room) == [("L.A.", False), ("Los Angeles, Calif.", True)]
 
 
 def test_the_text_of_the_review_is_found_in_the_present_story(desk: _Desk) -> None:
@@ -1046,6 +1093,26 @@ def test_a_text_that_changes_there_and_back_is_embedded(
     assert provider.texts == [[first], ["B"], [first]]
 
 
+def test_a_job_takes_the_new_entry_of_a_story_whose_entries_were_deleted(
+    desk: _Desk, provider: SimpleNamespace
+) -> None:
+    desk.room.run(_learn(), _RULE_LA, _CITY)
+    article_id = _index(desk.room)
+
+    def undo_and_write_again() -> None:
+        desk.undo("calif")
+        _index(desk.room)
+
+    provider.before_answer = undo_and_write_again
+    assert _job(desk.room, article_id).status == "succeeded"
+    assert set(
+        desk.room.sql(
+            "SELECT embedding_status FROM substrate_location_semantic_document "
+            "WHERE project_id = :p"
+        )
+    ) == {"ready"}
+
+
 def test_a_request_waits_until_there_is_a_model(
     desk: _Desk, provider: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1186,6 +1253,18 @@ def test_only_an_editor_or_an_administrator_can_see_and_undo(desk: _Desk) -> Non
     )
     _member(desk, user_id=user_id)
     assert [desk.client.request(*path).status_code for path in paths] == [200] * len(paths)
+    [second] = desk.room.sql(
+        "INSERT INTO stylebook (organization_id, name, slug) VALUES (:o, 'Second', 'second') "
+        "RETURNING id"
+    )
+    desk.room.sql(
+        "UPDATE stylebook_membership SET stylebook_id = :book WHERE user_id = :user RETURNING id",
+        book=second,
+        user=user_id,
+    )
+    assert desk.client.get(f"{desk.base}/answers").status_code == 200, (
+        "a link works for an editor of another Stylebook of the organization"
+    )
     desk.room.sql("DELETE FROM stylebook_membership WHERE user_id = :user", user=user_id)
     desk.room.sql("DELETE FROM backfield_user WHERE id = :user", user=user_id)
 

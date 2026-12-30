@@ -32,7 +32,7 @@ from sqlmodel import Session, col, select
 
 from stylebook_api.deps import get_auth, get_session
 from stylebook_api.semantic_reindex import enqueue_semantic_reindex
-from stylebook_api.stylebook_permissions import require_stylebook_edit_access
+from stylebook_api.stylebook_permissions import require_edit_access_to_any_stylebook
 from stylebook_api.stylebook_scope import require_stylebook_by_slug_in_auth_org
 
 logger = logging.getLogger(__name__)
@@ -60,12 +60,16 @@ class UseListOut(BaseModel):
 
 
 def _organization(session: Session, auth: dict[str, Any], stylebook_slug: str) -> int:
-    """The organization of the caller, who must be allowed to edit the Stylebook."""
-    require_stylebook_edit_access(session, auth=auth, stylebook_slug=stylebook_slug)
+    """The organization of the caller, who must be allowed to edit one of its Stylebooks.
+
+    A link works for each of them, whatever Stylebook it names.
+    """
     book = require_stylebook_by_slug_in_auth_org(
         session, auth=auth, stylebook_slug=stylebook_slug
     )
-    return int(book.organization_id)
+    organization_id = int(book.organization_id)
+    require_edit_access_to_any_stylebook(session, auth=auth, organization_id=organization_id)
+    return organization_id
 
 
 def _start_waiting_rebuilds(
@@ -158,9 +162,7 @@ def _undo(
     session: Session, auth: dict[str, Any], stylebook_slug: str, answer_id: int
 ) -> tuple[int, UndoResult]:
     organization_id = _organization(session, auth, stylebook_slug)
-    user = auth.get("user")
-    if auth.get("type") != "session" or user is None or user.id is None:
-        raise HTTPException(status_code=403, detail="Sign in to undo an answer.")
+    user = auth["user"]  # a signed-in person: ``_organization`` lets nobody else through
     try:
         result = undo_answer(
             session,

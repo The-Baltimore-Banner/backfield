@@ -127,7 +127,7 @@ describe("PlaceNames", () => {
 
   it("does not offer the undo when the preview fails", async () => {
     vi.mocked(api.previewPlaceNameUndo).mockRejectedValue(
-      new Error("This answer was undone already."),
+      new StylebookApiError(409, "This answer was undone already."),
     )
     open()
     fireEvent.click(await screen.findByRole("button", { name: "Undo “Calif.”" }))
@@ -173,6 +173,21 @@ describe("PlaceNames", () => {
     fireEvent.click(screen.getByRole("link", { name: "next" }))
     expect(await screen.findByText("Loading…")).toBeInTheDocument()
     expect(screen.queryByRole("button", { name: /Undo/ })).toBeNull()
+  })
+
+  it("offers no second undo when somebody else was first", async () => {
+    vi.mocked(api.undoPlaceName).mockRejectedValue(
+      new StylebookApiError(409, "This answer was undone already."),
+    )
+    open()
+    fireEvent.click(await screen.findByRole("button", { name: "Undo “Calif.”" }))
+    const dialog = await screen.findByRole("dialog")
+    await within(dialog).findByText("Will be removed (1)")
+    fireEvent.click(within(dialog).getByRole("button", { name: "Undo" }))
+    expect(await within(dialog).findByRole("alert")).toHaveTextContent("undone already")
+    expect(within(dialog).getByRole("button", { name: "Undo" })).toBeDisabled()
+    expect(within(dialog).queryByText("Will be removed (1)")).toBeNull()
+    await waitFor(() => expect(api.listPlaceNameAnswers).toHaveBeenCalledTimes(2))
   })
 
   it("keeps an undone spelling in the list without a button", async () => {
