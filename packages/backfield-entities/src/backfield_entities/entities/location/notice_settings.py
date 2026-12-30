@@ -72,8 +72,14 @@ def _daily_at(value: str) -> time:
 
 
 def _link_base(value: str) -> str:
-    parts = urlsplit(value)
-    if parts.scheme not in ("http", "https") or not parts.netloc or re.search(r"[\s<>|]", value):
+    """A web address with an optional path. The path of a page is added at its end."""
+    try:
+        parts = urlsplit(value)
+    except ValueError:
+        return DEFAULT_LINK_BASE
+    if parts.scheme not in ("http", "https") or not parts.netloc:
+        return DEFAULT_LINK_BASE
+    if len(value) > 300 or re.search(r"[\s<>|?#]", value):
         return DEFAULT_LINK_BASE
     return value.rstrip("/")
 

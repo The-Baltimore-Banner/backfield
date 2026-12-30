@@ -119,7 +119,7 @@ Backfield tells the editors about each new answer and about each place that need
 | A place for review | With the use record of a story save | At the next daily time |
 
 - The use of a saved answer makes no notice. Neither does the undo: the person who undid the answer asked for the review.
-- A new run of a story with the same result makes no second notice. The notice then shows the place that the story has now, if nobody got it yet.
+- A new run of a story with the same result makes no second notice, also when its text changed. The notice, its status, and its button then go with the place that the story has now. The link in a message that was sent still works.
 - A story sentence that is too long is shortened. No notice and no link to the page is left out.
 
 ### The sender
@@ -135,7 +135,7 @@ For each destination, the sender:
 
 `sent` means that SNS or Slack accepted the message. When a sender stops between steps 3 and 4, the message can arrive twice. No message is lost.
 
-When a destination does not accept a message, this counts as one try for all notices that are due there. The next tries are after 5 minutes, 15 minutes, 1 hour, and 3 hours. Then the status is `failed`. The page shows it with a button to send it again, and the sender tries it once a day. The other destination is not affected. When a service refuses the content of a message, its notices are sent one by one, so that one of them cannot stop the others.
+When a destination does not accept a message, this counts as one try for the notices in it, and the sender stops for this destination. The next tries are after 5 minutes, 15 minutes, 1 hour, and 3 hours. Then the status is `failed`. The page shows it with a button to send it again, and the sender tries it once a day. The other destination is not affected. When a service refuses the content of a message, its notices are sent one by one, so that one of them cannot stop the others.
 
 Once a day, the task also starts the index jobs for the stories that still wait in `substrate_location_search_rebuild`.
 

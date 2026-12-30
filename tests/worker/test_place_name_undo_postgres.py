@@ -288,7 +288,7 @@ def test_an_unresolved_place_stays_in_the_list_with_its_present_state(desk: _Des
     assert waiting["reason"] == "The AI was not sure which place the story means."
     assert waiting["project_slug"] == desk.room.slug
     assert waiting["stylebook_slug"] == desk.book
-    assert desk.client.get(f"{desk.base}/uses/{waiting['id']}").json() == waiting
+    assert desk.client.get(f"{desk.base}/uses/{waiting['id']}").json()["item"] == waiting
 
 
 def test_two_readings_that_do_not_agree_are_both_shown(desk: _Desk) -> None:

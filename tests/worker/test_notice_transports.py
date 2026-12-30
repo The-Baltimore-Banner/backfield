@@ -144,6 +144,21 @@ def test_the_webhook_is_in_no_log_and_no_result(
     assert "notARealWebhook" not in shown
 
 
+def test_an_answer_without_its_body_is_an_answer(configured: Any) -> None:
+    class Cut(http.client.HTTPConnection):
+        def request(self, *_a: Any, **_k: Any) -> None:
+            pass
+
+        def getresponse(self) -> Any:
+            def read(*_a: Any) -> bytes:
+                raise TimeoutError
+
+            return SimpleNamespace(status=200, getheader=lambda _name: None, read=read)
+
+    result = send_to_slack(conf.notice_settings(), "x", connect=lambda: Cut("127.0.0.1"))
+    assert result == SendResult(True)
+
+
 def test_the_real_connection_goes_to_slack_only() -> None:
     connection = transports._connect()
     assert isinstance(connection, http.client.HTTPSConnection)
@@ -233,9 +248,16 @@ def test_the_other_settings(configured: pytest.MonkeyPatch) -> None:
     assert conf.notice_settings().daily_at == time(7, 30)
     assert conf.notice_settings().link_base == "https://news.test"
     configured.setenv(conf.DAILY_AT_ENV, "soon")
-    configured.setenv(conf.LINK_BASE_ENV, "javascript:alert(1)")
     assert conf.notice_settings().daily_at == time(13, 0)
-    assert conf.notice_settings().link_base == "http://localhost:5175"
+    for base in (
+        "javascript:alert(1)",
+        "http://[::1:5175",
+        "https://news.test/?view=home",
+        "https://news.test/#top",
+        "https://news.test/" + "a" * 400,
+    ):
+        configured.setenv(conf.LINK_BASE_ENV, base)
+        assert conf.notice_settings().link_base == "http://localhost:5175", base
 
 
 def _command(*results: SendResult) -> tuple[int, list[str]]:

@@ -31,9 +31,10 @@ const VIEWS = [
 type View = (typeof VIEWS)[number]["id"]
 
 type Listed = { key: string } & Found
-type Found =
-  | { view: "spellings" | "stories"; items: PlaceNameAnswer[]; total: number; learning: boolean; offReason: string | null }
-  | { view: "unresolved"; items: PlaceNameUse[]; total: number }
+type Found = { total: number; learning: boolean; offReason: string | null } & (
+  | { view: "spellings" | "stories"; items: PlaceNameAnswer[] }
+  | { view: "unresolved"; items: PlaceNameUse[] }
+)
 
 const day = (value: string) => new Date(value).toLocaleDateString()
 
@@ -93,36 +94,46 @@ const NOTICE_TEXT: Record<NoticeStatus, string> = {
 }
 
 /** The messages to the editors about this entry, and a button when one of them did not go out. */
-function Notice({ notice, stylebookSlug }: { notice: PlaceNameNotice; stylebookSlug: string }) {
-  const [asked, setAsked] = useState<"no" | "asking" | "yes" | "failed">("no")
-  const failed = notice.email === "failed" || notice.slack === "failed"
+function Notice({
+  notice,
+  stylebookSlug,
+  onSent,
+}: {
+  notice: PlaceNameNotice
+  stylebookSlug: string
+  onSent: () => void
+}) {
+  const [asking, setAsking] = useState(false)
+  const [error, setError] = useState("")
 
   async function sendAgain() {
-    setAsked("asking")
+    setAsking(true)
+    setError("")
     try {
       await sendPlaceNameNoticeAgain(stylebookSlug, notice.id)
-      setAsked("yes")
-    } catch {
-      setAsked("failed")
+      onSent()
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e))
+    } finally {
+      setAsking(false)
     }
   }
 
   return (
     <p className="mt-1 text-xs text-muted-foreground">
       Email: {NOTICE_TEXT[notice.email]}. Slack: {NOTICE_TEXT[notice.slack]}.
-      {failed && asked !== "yes" ? (
+      {notice.email === "failed" || notice.slack === "failed" ? (
         <Button
           variant="link"
           size="sm"
           className="h-auto px-2 py-0 text-xs"
-          disabled={asked === "asking"}
+          disabled={asking}
           onClick={() => void sendAgain()}
         >
           Send again
         </Button>
       ) : null}
-      {asked === "yes" ? " We try again now." : null}
-      {asked === "failed" ? <span role="alert"> That did not work. Try again later.</span> : null}
+      {error ? <span role="alert"> {error}</span> : null}
     </p>
   )
 }
@@ -132,11 +143,13 @@ function AnswerCard({
   learning,
   stylebookSlug,
   onUndo,
+  onSent,
 }: {
   answer: PlaceNameAnswer
   stylebookSlug: string
   learning: boolean
   onUndo: () => void
+  onSent: () => void
 }) {
   return (
     <div className="flex items-start justify-between gap-4 p-4">
@@ -150,7 +163,9 @@ function AnswerCard({
             ? ` – used in ${answer.story_count === 1 ? "1 story" : `${answer.story_count} stories`}`
             : null}
         </p>
-        {answer.notice ? <Notice notice={answer.notice} stylebookSlug={stylebookSlug} /> : null}
+        {answer.notice ? (
+          <Notice notice={answer.notice} stylebookSlug={stylebookSlug} onSent={onSent} />
+        ) : null}
       </div>
       {answer.undone ? null : (
         <Button variant="outline" onClick={onUndo} aria-label={`Undo “${answer.name}”`}>
@@ -167,7 +182,15 @@ const STATE_TEXT: Record<"waiting" | "solved" | "gone", string> = {
   gone: "Not in the story any more",
 }
 
-function UseCard({ use, stylebookSlug }: { use: PlaceNameUse; stylebookSlug: string }) {
+function UseCard({
+  use,
+  stylebookSlug,
+  onSent,
+}: {
+  use: PlaceNameUse
+  stylebookSlug: string
+  onSent: () => void
+}) {
   const disagreed = use.story_meaning && use.spelling_meaning
   return (
     <div className="flex items-start justify-between gap-4 p-4">
@@ -189,7 +212,9 @@ function UseCard({ use, stylebookSlug }: { use: PlaceNameUse; stylebookSlug: str
         <p className="mt-1 text-xs text-muted-foreground">
           {day(use.created_at)} – {use.project_name}
         </p>
-        {use.notice ? <Notice notice={use.notice} stylebookSlug={stylebookSlug} /> : null}
+        {use.notice ? (
+          <Notice notice={use.notice} stylebookSlug={stylebookSlug} onSent={onSent} />
+        ) : null}
       </div>
       {use.state === "waiting" && use.stylebook_slug ? (
         <Button variant="outline" asChild>
@@ -230,6 +255,7 @@ export default function PlaceNames() {
   const [error, setError] = useState<{ key: string; text: string; denied: boolean } | null>(null)
   const [undoing, setUndoing] = useState<PlaceNameAnswer | null>(null)
   const [version, setVersion] = useState(0)
+  const reload = useCallback(() => setVersion((value) => value + 1), [])
   const listed = loaded?.key === wanted ? loaded : null
   const failed = error?.key === wanted ? error : null
 
@@ -258,13 +284,17 @@ export default function PlaceNames() {
         return { view: found, items: [item], total: 1, learning, offReason: off_reason }
       }
       if (placeId !== null) {
-        const item = await getPlaceNameUse(stylebookSlug, placeId)
-        return { view: "unresolved", items: [item], total: 1 }
+        const { item, learning, off_reason } = await getPlaceNameUse(stylebookSlug, placeId)
+        return { view: "unresolved", items: [item], total: 1, learning, offReason: off_reason }
       }
       const offset = (page - 1) * PER_PAGE
       if (view === "unresolved") {
-        const found = await listUnresolvedPlaceNames(stylebookSlug, PER_PAGE, offset)
-        return { view, ...found }
+        const { off_reason, ...found } = await listUnresolvedPlaceNames(
+          stylebookSlug,
+          PER_PAGE,
+          offset,
+        )
+        return { view, ...found, offReason: off_reason }
       }
       const kind = view === "spellings" ? "spelling" : "story"
       const { off_reason, ...found } = await listPlaceNameAnswers(
@@ -312,7 +342,7 @@ export default function PlaceNames() {
         {listed.view === "unresolved"
           ? listed.items.map((use) => (
               <li key={use.id}>
-                <UseCard use={use} stylebookSlug={stylebookSlug} />
+                <UseCard use={use} stylebookSlug={stylebookSlug} onSent={reload} />
               </li>
             ))
           : listed.items.map((answer) => (
@@ -322,6 +352,7 @@ export default function PlaceNames() {
                   learning={listed.learning}
                   stylebookSlug={stylebookSlug}
                   onUndo={() => setUndoing(answer)}
+                  onSent={reload}
                 />
               </li>
             ))}
@@ -364,7 +395,7 @@ export default function PlaceNames() {
         ))}
       </div>
 
-      {listed && listed.view !== "unresolved" && !listed.learning ? (
+      {listed && !listed.learning ? (
         <p className="text-sm text-muted-foreground">
           {listed.offReason ?? "The AI is turned off."} It gives no new answers, and its saved
           answers are not used.
@@ -406,7 +437,7 @@ export default function PlaceNames() {
           answer={undoing}
           stylebookSlug={stylebookSlug}
           onClose={() => setUndoing(null)}
-          onUndone={() => setVersion((value) => value + 1)}
+          onUndone={reload}
         />
       ) : null}
     </div>

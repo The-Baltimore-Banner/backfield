@@ -12,8 +12,13 @@ export function wantedPath(state: unknown): string {
   return wanted
 }
 
-/** The same page in the organization that the person chose. */
+/**
+ * The same page in the organization that the person chose. A page of another organization has ids
+ * that this one does not know, so the person gets the start page.
+ */
 export function wantedPathInOrganization(state: unknown, organizationSlug: string): string {
-  const page = wantedPath(state).replace(/^\/org\/[^/?]+(?=\/|\?|$)/, "")
-  return `/org/${encodeURIComponent(organizationSlug)}${page.startsWith("/") ? page : `/${page}`}`
+  const base = `/org/${encodeURIComponent(organizationSlug)}`
+  const page = wantedPath(state)
+  if (!page.startsWith("/org/")) return `${base}${page}`
+  return page.startsWith(`${base}/`) ? page : `${base}/`
 }

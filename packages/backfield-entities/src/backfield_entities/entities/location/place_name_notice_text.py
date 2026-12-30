@@ -48,6 +48,8 @@ class Style:
 
 
 def _slack_text(value: str) -> str:
+    # Three backticks would start a block in which the links of the message do not work.
+    value = value.replace("`", "'")
     escaped = value.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
     # Slack calls people for "<!channel>", which cannot occur now. This stops the bare word too.
     return re.sub(r"@(?=channel|here|everyone)", "@\u200b", escaped, flags=re.IGNORECASE)
@@ -118,7 +120,7 @@ def _entry(
         story_url=url,
         sentence=f"Sentence: “{words}”"
         if words
-        else f"The sentence is not available. The full name is {_name(full_name)}.",
+        else f"The sentence is not available. The full name is “{_short(full_name, _SENTENCE)}”.",
         action=action,
         link=link,
     )

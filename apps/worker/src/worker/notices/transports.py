@@ -54,10 +54,10 @@ def send_to_slack(
             connection.request(
                 "POST", settings.slack_path, body, {"Content-Type": "application/json"}
             )
+            # The status is enough. The body can hold the address, and it can fail to arrive.
             response = connection.getresponse()
             status = response.status
             wait = _seconds(response.getheader("Retry-After"))
-            response.read(1000)
         except (OSError, http.client.HTTPException) as exc:
             return SendResult(False, type(exc).__name__)
         finally:

@@ -46,6 +46,17 @@ def test_a_story_cannot_call_people_or_hide_a_link_in_slack() -> None:
         assert word not in text
 
 
+def test_a_story_cannot_start_a_block_of_code() -> None:
+    assert "`" not in _one(_make(text="“```”", title="`", sentence="``` a"))
+
+
+def test_a_missing_sentence_shows_the_whole_name() -> None:
+    link = _LINK.format(1)
+    name = "Somewhere " * 20 + "End"
+    entry = _entry(1, "x", StoryInfo("A trip", None), " ", name, "Undo it here:", link)
+    assert f"The sentence is not available. The full name is “{name}”." in _one(entry)
+
+
 def test_an_email_is_plain_text() -> None:
     text = _one(_make(sentence="A & B <now>"), EMAIL_STYLE)
     assert "A & B <now>" in text and f"Undo it here: {_LINK.format(1)}\n" in text

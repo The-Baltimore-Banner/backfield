@@ -11,8 +11,7 @@ from __future__ import annotations
 import logging
 import time
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 from backfield_db import BackfieldOrganization
 from backfield_db.place_answer_models import NOTICE_EMAIL, NOTICE_SLACK
@@ -37,17 +36,12 @@ SENDERS: Mapping[str, Send] = {NOTICE_EMAIL: send_email, NOTICE_SLACK: send_to_s
 STYLES = {NOTICE_EMAIL: EMAIL_STYLE, NOTICE_SLACK: SLACK_STYLE}
 #: Slack takes about one message in a second for each webhook.
 PAUSE_BETWEEN_MESSAGES_S = 1.0
+#: A sender that needed longer to prepare a message does not send it: its turn can end meanwhile.
+SEND_WITHIN = timedelta(minutes=2)
 
 
 def _now() -> datetime:
     return datetime.now(UTC)
-
-
-@dataclass(frozen=True)
-class _Batch:
-    message: Message
-    #: Everything that is due now, also what does not fit in this message.
-    due: tuple[int, ...]
 
 
 def send_due_notices(
@@ -110,19 +104,22 @@ def _send_to(
     accepted = 0
     try:
         while True:
-            with Session(engine) as session:
-                if not store.keep_turn(session, token, now=now()):
-                    return accepted  # it took too long, and another sender goes on
-                batch = _prepare(session, settings, organization_id, destination, now())
-                session.commit()
-            if batch is None:
-                return accepted
             if accepted:
                 sleep(PAUSE_BETWEEN_MESSAGES_S)
-            result = send(settings, batch.message.text)
-            _save(engine, settings, destination, batch, result, now())
+            started = now()
+            with Session(engine) as session:
+                if not store.keep_turn(session, token, now=started):
+                    return accepted  # it took too long, and another sender goes on
+                message = _prepare(session, settings, organization_id, destination, started)
+                session.commit()
+            if message is None:
+                return accepted
+            if now() - started > SEND_WITHIN:
+                continue
+            result = send(settings, message.text)
+            _save(engine, settings, destination, message, result, now())
             if result.accepted:
-                accepted += len(batch.message.notice_ids)
+                accepted += len(message.notice_ids)
             elif not result.refused:
                 return accepted  # the destination does not work now
     finally:
@@ -156,7 +153,7 @@ def _prepare(
     organization_id: int,
     destination: str,
     now: datetime,
-) -> _Batch | None:
+) -> Message | None:
     """The next message, with the words that are true now. An answer can be undone meanwhile."""
     due = store.due_notices(
         session,
@@ -175,27 +172,25 @@ def _prepare(
         organization_id=organization_id,
         settings=settings,
     )
-    message = compose(entries, style=STYLES[destination], link_help=settings.link_help)[0]
-    return _Batch(message, tuple(int(notice.id or 0) for notice, _delivery in due))
+    return compose(entries, style=STYLES[destination], link_help=settings.link_help)[0]
 
 
 def _save(
     engine: Engine,
     settings: NoticeSettings,
     destination: str,
-    batch: _Batch,
+    message: Message,
     result: SendResult,
     now: datetime,
 ) -> None:
-    ids = batch.message.notice_ids
+    ids = message.notice_ids
     with Session(engine) as session:
         if result.accepted:
             store.mark_sent(session, ids, destination, now=now)
         else:
             store.mark_not_sent(
                 session,
-                # When the destination does not work, this was a try for everything that is due.
-                ids if result.refused else batch.due,
+                ids,
                 destination,
                 error=store.REFUSED if result.refused else str(result.error),
                 now=now,

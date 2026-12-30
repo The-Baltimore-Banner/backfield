@@ -100,7 +100,7 @@ export function listUnresolvedPlaceNames(
   stylebookSlug: string,
   limit: number,
   offset: number,
-): Promise<Paged<PlaceNameUse>> {
+): Promise<Paged<PlaceNameUse> & Learning> {
   return stylebookJsonFetch(`${base(stylebookSlug)}/unresolved?limit=${limit}&offset=${offset}`)
 }
 
@@ -111,7 +111,10 @@ export function getPlaceNameAnswer(
   return stylebookJsonFetch(`${base(stylebookSlug)}/answers/${id}`)
 }
 
-export function getPlaceNameUse(stylebookSlug: string, id: number): Promise<PlaceNameUse> {
+export function getPlaceNameUse(
+  stylebookSlug: string,
+  id: number,
+): Promise<{ item: PlaceNameUse } & Learning> {
   return stylebookJsonFetch(`${base(stylebookSlug)}/uses/${id}`)
 }
 

@@ -10,7 +10,8 @@ import logging
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
 
-from backfield_db import BackfieldProject, SubstrateLocationSearchRebuild
+from backfield_db import BackfieldOrganization, BackfieldProject, SubstrateLocationSearchRebuild
+from backfield_entities.entities.location.notice_settings import notice_settings
 from backfield_entities.entities.location.place_name_answers import why_fallback_is_off
 from backfield_entities.entities.location.place_name_list import (
     AnswerInfo,
@@ -60,6 +61,14 @@ class AnswerOut(BaseModel):
 class UseListOut(BaseModel):
     items: list[UseInfo]
     total: int
+    learning: bool
+    off_reason: str | None = None
+
+
+class UseOut(BaseModel):
+    item: UseInfo
+    learning: bool
+    off_reason: str | None = None
 
 
 def _organization(session: Session, auth: dict[str, Any], stylebook_slug: str) -> int:
@@ -144,22 +153,24 @@ def list_unresolved_place_names(
 ) -> UseListOut:
     organization_id = _organization(session, auth, stylebook_slug)
     page = list_unresolved(session, organization_id=organization_id, limit=limit, offset=offset)
-    return UseListOut(items=page.items, total=page.total)
+    off = why_fallback_is_off(session, organization_id)
+    return UseListOut(items=page.items, total=page.total, learning=off is None, off_reason=off)
 
 
-@router.get("/{stylebook_slug}/place-names/uses/{use_id}", response_model=UseInfo)
+@router.get("/{stylebook_slug}/place-names/uses/{use_id}", response_model=UseOut)
 def get_place_name_use(
     stylebook_slug: str,
     use_id: int,
     session: Session = Depends(get_session),
     auth: dict[str, Any] = Depends(get_auth),
-) -> UseInfo:
+) -> UseOut:
     """What one story did with one name. Its id never changes, so a message can link to it."""
     organization_id = _organization(session, auth, stylebook_slug)
     found = get_use(session, organization_id=organization_id, use_id=use_id)
     if found is None:
         raise HTTPException(status_code=404, detail="This place does not exist.")
-    return found
+    off = why_fallback_is_off(session, organization_id)
+    return UseOut(item=found, learning=off is None, off_reason=off)
 
 
 def _undo(
@@ -224,6 +235,12 @@ def send_place_name_notice_again(
         session, organization_id=organization_id, notice_id=notice_id, now=datetime.now(UTC)
     ):
         raise HTTPException(status_code=404, detail="This message does not exist.")
+    organization = session.get(BackfieldOrganization, organization_id)
+    if organization is None or organization.slug != notice_settings().organization:
+        session.rollback()
+        raise HTTPException(
+            status_code=409, detail="Messages are not set up for this organization."
+        )
     session.commit()
     try:
         enqueue_notice_sender()

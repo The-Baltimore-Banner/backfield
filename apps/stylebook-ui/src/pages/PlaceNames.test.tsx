@@ -84,7 +84,12 @@ beforeEach(() => {
     learning: true,
     off_reason: null,
   })
-  vi.mocked(api.listUnresolvedPlaceNames).mockResolvedValue({ items: [waiting], total: 1 })
+  vi.mocked(api.listUnresolvedPlaceNames).mockResolvedValue({
+    items: [waiting],
+    total: 1,
+    learning: true,
+    off_reason: null,
+  })
   vi.mocked(api.previewPlaceNameUndo).mockResolvedValue(result)
   vi.mocked(api.undoPlaceName).mockResolvedValue({ ...result, stories: 3 })
 })
@@ -166,7 +171,9 @@ describe("PlaceNames", () => {
 
   it("does not show the old answer while a new link loads", async () => {
     vi.mocked(api.getPlaceNameAnswer).mockImplementation((_slug, id) =>
-      id === 7 ? Promise.resolve({ item: calif, learning: true,
+      id === 7 ? Promise.resolve({
+      item: calif,
+      learning: true,
     off_reason: null }) : new Promise(() => undefined),
     )
     render(
@@ -225,8 +232,11 @@ describe("PlaceNames", () => {
   })
 
   it("opens one answer and one place from a link", async () => {
-    vi.mocked(api.getPlaceNameAnswer).mockResolvedValue({ item: calif, learning: true,
-    off_reason: null })
+    vi.mocked(api.getPlaceNameAnswer).mockResolvedValue({
+      item: calif,
+      learning: true,
+      off_reason: null,
+    })
     open("?answer=7")
     expect(await screen.findByText(/was not recognized as a state/)).toBeInTheDocument()
     expect(api.getPlaceNameAnswer).toHaveBeenCalledWith("main", 7)
@@ -236,10 +246,14 @@ describe("PlaceNames", () => {
     cleanup()
 
     vi.mocked(api.getPlaceNameUse).mockResolvedValue({
-      ...waiting,
-      state: "solved",
-      story_meaning: "California",
-      spelling_meaning: "Maryland",
+      item: {
+        ...waiting,
+        state: "solved",
+        story_meaning: "California",
+        spelling_meaning: "Maryland",
+      },
+      learning: true,
+      off_reason: null,
     })
     open("?place=9")
     expect(await screen.findByText(/We used neither/)).toBeInTheDocument()
@@ -255,31 +269,41 @@ describe("PlaceNames", () => {
     expect(await screen.findByRole("link", { name: "Place names" })).toBeInTheDocument()
   })
 
-  it("shows a message that was not sent, and sends it again", async () => {
+  it("shows a message that was not sent, sends it again, and then shows its new state", async () => {
     vi.mocked(api.sendPlaceNameNoticeAgain).mockResolvedValue({})
     open()
-
     expect(await screen.findByText(/Email: sent\. Slack: not sent\./)).toBeInTheDocument()
+
+    vi.mocked(api.listPlaceNameAnswers).mockResolvedValue({
+      items: [{ ...calif, notice: { id: 70, email: "sent", slack: "waiting" } }],
+      total: 1,
+      learning: true,
+      off_reason: null,
+    })
     fireEvent.click(screen.getByRole("button", { name: "Send again" }))
 
-    expect(await screen.findByText(/We try again now/)).toBeInTheDocument()
+    expect(await screen.findByText(/Email: sent\. Slack: waits\./)).toBeInTheDocument()
     expect(api.sendPlaceNameNoticeAgain).toHaveBeenCalledWith("main", 70)
     expect(screen.queryByRole("button", { name: "Send again" })).toBeNull()
   })
 
-  it("has no button while a message waits, and says when a new try did not start", async () => {
-    open("?place=9")
-    vi.mocked(api.getPlaceNameUse).mockResolvedValue(waiting)
-    cleanup()
-    open("?place=9")
-    expect(await screen.findByText(/Email: waits\. Slack: waits\./)).toBeInTheDocument()
-    expect(screen.queryByRole("button", { name: "Send again" })).toBeNull()
-    cleanup()
-
-    vi.mocked(api.sendPlaceNameNoticeAgain).mockRejectedValue(new Error("no"))
+  it("says when a new try did not start", async () => {
+    vi.mocked(api.sendPlaceNameNoticeAgain).mockRejectedValue(new Error("Not set up."))
     open()
     fireEvent.click(await screen.findByRole("button", { name: "Send again" }))
-    expect(await screen.findByRole("alert")).toHaveTextContent("That did not work")
+    expect(await screen.findByRole("alert")).toHaveTextContent("Not set up.")
     expect(screen.getByRole("button", { name: "Send again" })).toBeEnabled()
+  })
+
+  it("says why the AI is off also for one place for review", async () => {
+    vi.mocked(api.getPlaceNameUse).mockResolvedValue({
+      item: waiting,
+      learning: false,
+      off_reason: "The AI is off, because the email address is missing.",
+    })
+    open("?place=9")
+    expect(await screen.findByText(/because the email address is missing/)).toBeInTheDocument()
+    expect(screen.getByText(/Email: waits\. Slack: waits\./)).toBeInTheDocument()
+    expect(screen.queryByRole("button", { name: "Send again" })).toBeNull()
   })
 })

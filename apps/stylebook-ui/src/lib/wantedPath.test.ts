@@ -25,8 +25,9 @@ describe("the page that a person wanted before the sign-in", () => {
 
   it("moves to the organization that the person chose", () => {
     expect(wantedPathInOrganization({ wanted: page }, "acme")).toBe(`/org/acme${page}`)
-    expect(wantedPathInOrganization({ wanted: `/org/old${page}` }, "acme")).toBe(`/org/acme${page}`)
-    expect(wantedPathInOrganization({ wanted: "/org/old" }, "acme")).toBe("/org/acme/")
+    expect(wantedPathInOrganization({ wanted: `/org/acme${page}` }, "acme")).toBe(`/org/acme${page}`)
+    expect(wantedPathInOrganization({ wanted: `/org/old${page}` }, "acme")).toBe("/org/acme/")
+    expect(wantedPathInOrganization({ wanted: `/org/acme2${page}` }, "acme")).toBe("/org/acme/")
     expect(wantedPathInOrganization(null, "a b")).toBe("/org/a%20b/")
   })
 })

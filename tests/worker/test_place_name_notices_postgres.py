@@ -10,6 +10,7 @@ import os
 import threading
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -385,6 +386,27 @@ def test_a_new_run_makes_no_second_notice(office: _Office) -> None:
     assert office.kinds() == ["review"]
 
 
+def test_a_new_text_of_the_story_makes_no_second_review(office: _Office) -> None:
+    """The story with the new text gets a new answer with the same meaning."""
+    model = _Model({"Columbia": ("US-MD", None)})
+    for body in ("One.", "Two."):
+        [place] = office.room.extract(model, _COLUMBIA, body=body)
+        entry = office.room.entry(place, point=[-81, 34], admin={"country": "US", "state": "SC"})
+        office.room.save(entry, body=body)
+    assert office.kinds() == ["story", "review", "story"]
+
+
+def test_the_status_goes_with_the_newest_use(
+    office: _Office,
+    desk: _Desk,  # noqa: F811
+) -> None:
+    _unsure(office.room)
+    office.send(_TOMORROW)
+    office.room.run(_Model({"Springfield": "not_sure"}), ("Springfield", "city"), policy="replace")
+    newest, _old = desk.client.get(f"{desk.base}/unresolved").json()["items"]
+    assert (newest["state"], newest["notice"]["email"]) == ("waiting", "sent")
+
+
 def test_another_result_is_another_notice(office: _Office) -> None:
     name = "Los Angeles, Calif."
     for spelling in ("US-CO", "US-MD"):
@@ -589,21 +611,52 @@ def test_a_broken_service_does_not_stop_the_other_one(
     assert "not-a-secret" not in caplog.text
 
 
-def test_a_down_service_is_one_try_for_everything_that_waits(office: _Office) -> None:
-    for number, (name, code) in enumerate({"Tex.": "US-TX", "Penna.": "US-PA"}.items()):
-        full = f"Somewhere, {name}"
-        office.room.run(
-            _Model({full: (code, name)}, {name: code}), (full, "city"), url=_url(number)
-        )
+def test_only_the_notices_of_a_message_count_a_try(
+    office: _Office, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The others were in no request, so they must not become failed ones."""
+    _learn(office.room)
+    _learn_texas(office.room)
+    small = replace(sender.STYLES["slack"], limit=600)
+    monkeypatch.setitem(sender.STYLES, "slack", small)
     calls: list[str] = []
     office.answers["slack"] = lambda text: calls.append(text) or _DOWN
+
     office.send()
-    assert len(calls) == 1
+
+    assert len(calls) == 1, "the service does not work, so there is no second message now"
     assert office.room.sql(
-        "SELECT DISTINCT attempts FROM stylebook_place_name_notice_delivery d JOIN "
+        "SELECT attempts FROM stylebook_place_name_notice_delivery d JOIN "
         "stylebook_place_name_notice n ON n.id = d.notice_id WHERE organization_id = :o "
-        "AND destination = 'slack'"
-    ) == [1]
+        "AND destination = 'slack' ORDER BY n.id"
+    ) == [1, 0]
+
+
+def test_a_sender_that_slept_too_long_prepares_the_message_again(
+    office: _Office, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Another sender can have sent it meanwhile."""
+    room = office.room
+    _learn(room)
+    prepare, prepared = sender._prepare, []
+    monkeypatch.setattr(sender, "_prepare", lambda *args: prepared.append(1) or prepare(*args))
+    office.now = datetime.now(UTC)
+
+    def clock() -> datetime:
+        if prepared == [1]:  # the first message is prepared and is not sent yet
+            prepared.append(2)
+            office.now += SENDER_TURN
+            office.send()
+        return office.now
+
+    sender.send_due_notices(
+        room.engine,
+        conf.notice_settings(),
+        senders={name: office._service(name) for name in office.messages},
+        now=clock,
+        sleep=lambda _seconds: None,
+    )
+    assert office.counts() == (1, 1)
 
 
 # --- the button and the task ------------------------------------------------------------------
@@ -612,6 +665,7 @@ def test_a_down_service_is_one_try_for_everything_that_waits(office: _Office) ->
 def test_only_an_editor_of_the_organization_can_send_again(
     office: _Office,
     desk: _Desk,  # noqa: F811
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from stylebook_api.deps import get_auth
     from stylebook_api.main import app
@@ -626,6 +680,8 @@ def test_only_an_editor_of_the_organization_can_send_again(
         assert not store.send_again(
             session, organization_id=0, notice_id=notice, now=office.now
         ), "the notice of another organization"
+    monkeypatch.setenv(conf.ORGANIZATION_ENV, "another-newsroom")
+    assert desk.client.post(path).status_code == 409, "the sender leaves this organization out"
     app.dependency_overrides[get_auth] = lambda: {
         "type": "api_key",
         "organization_id": office.room.organization_id,

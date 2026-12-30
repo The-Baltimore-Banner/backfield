@@ -7,7 +7,7 @@ down goes on where it stopped. ``docs/architecture/place-name-fallback.md`` has 
 
 from __future__ import annotations
 
-from collections.abc import Collection, Iterable
+from collections.abc import Collection, Iterable, Mapping
 from datetime import UTC, datetime, time, timedelta
 from uuid import uuid4
 
@@ -83,7 +83,7 @@ def add_review_notice(
     from backfield_entities.entities.location.place_name_answers import spelling_key
 
     row = SubstratePlaceNameAnswerUse
-    earlier = [
+    others = [
         other
         for other in session.exec(
             select(row)
@@ -97,8 +97,10 @@ def add_review_notice(
             )
             .order_by(col(row.id))
         ).all()
-        if spelling_key(other.original_name) == name_key and _same_result(other, use)
+        if spelling_key(other.original_name) == name_key
     ]
+    readings = _readings(session, [use.answer_id, *(other.answer_id for other in others)])
+    earlier = [other for other in others if _same_result(other, use, readings)]
     if earlier:
         _follow_newest_use(session, [int(other.id or 0) for other in earlier], int(use.id or 0))
         return
@@ -113,30 +115,45 @@ def add_review_notice(
     )
 
 
-def _same_result(left: SubstratePlaceNameAnswerUse, right: SubstratePlaceNameAnswerUse) -> bool:
-    """An empty part is no difference: a run that used a saved result asked nothing."""
+def _same_result(
+    left: SubstratePlaceNameAnswerUse,
+    right: SubstratePlaceNameAnswerUse,
+    readings: Mapping[int, tuple[str, str]],
+) -> bool:
+    """An empty part is no difference: a run that used a saved result asked nothing.
+
+    Two answers with the same meaning are the same too: a story with a new text gets a new one.
+    """
     return all(
         a is None or b is None or a == b
         for a, b in (
-            (left.answer_id, right.answer_id),
+            (readings.get(left.answer_id or 0), readings.get(right.answer_id or 0)),
             (left.story_code, right.story_code),
             (left.spelling_code, right.spelling_code),
         )
     )
 
 
+def _readings(session: Session, answer_ids: Iterable[int | None]) -> dict[int, tuple[str, str]]:
+    row = StylebookPlaceNameAnswer
+    return {
+        int(answer_id or 0): (code, county_state)
+        for answer_id, code, county_state in session.exec(
+            select(row.id, row.code, row.county_state).where(
+                col(row.id).in_({i for i in answer_ids if i is not None})
+            )
+        ).all()
+    }
+
+
 def _follow_newest_use(session: Session, old_use_ids: list[int], use_id: int) -> None:
-    """A notice that nobody got yet shows the place that the story has now."""
-    notice, delivery = StylebookPlaceNameNotice, StylebookPlaceNameNoticeDelivery
+    """The notice goes with the place that the story has now, and so do its status and its button.
+
+    The link in a message that was sent still works, because a use record is never deleted.
+    """
+    notice = StylebookPlaceNameNotice
     found = session.exec(
-        select(notice)
-        .where(
-            col(notice.use_id).in_(old_use_ids),
-            ~exists().where(
-                col(delivery.notice_id) == col(notice.id), col(delivery.status) == NOTICE_SENT
-            ),
-        )
-        .order_by(col(notice.id).desc())
+        select(notice).where(col(notice.use_id).in_(old_use_ids)).order_by(col(notice.id).desc())
     ).first()
     if found is not None:
         found.use_id = use_id
