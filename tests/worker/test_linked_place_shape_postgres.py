@@ -1712,20 +1712,20 @@ def test_the_counts_of_a_run_and_of_the_guard_see_one_moment(shared: _Shared) ->
             )
         )
         session.commit()
-        counted: list[str] = []
+        reads: list[str] = []
 
         def note(_c: Any, _cursor: Any, statement: str, *_rest: Any) -> None:
-            if "count(" in statement:
-                counted.append(statement)
+            if "substrate_location_mention" in statement:
+                reads.append(statement)
 
         connection = session.connection()
         event.listen(connection, "before_cursor_execute", note)
         coverage = collect_run_geometry_coverage(session, shared.run_id)
-        assert len(counted) == 1
+        assert len(reads) == 1
         assert (coverage["mentions"], coverage["with_geometry"]) == (1, 1)
         with pytest.raises(DestructiveGeographyReplaceBlocked):
             assert_geography_retained(session, article_id=article_id, before=3)
-        assert len(counted) == 2
+        assert len(reads) == 2
 
 
 def _apply_to_place(session: Session, record_id: str, place_id: int, project_id: int) -> None:

@@ -57,6 +57,8 @@ class HandlerPersistResult:
     summary: DomainReconciliationSummary
     retired_mentions: int
     disposed_substrates: int
+    #: The saved places that the new result names. Only the handler of places sets it.
+    named_location_ids: frozenset[int] = frozenset()
 
 
 class PersistDomainHandler(Protocol):

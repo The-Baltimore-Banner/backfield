@@ -830,7 +830,7 @@ def test_smart_merge_preserves_editor_touched_stale_places() -> None:
         assert result.reconciliation_summary.removed == 0
 
 
-def test_replace_clears_editor_touched_places_and_allows_future_readd() -> None:
+def test_replace_clears_machine_places_and_allows_future_readd() -> None:
     engine = create_engine("sqlite://", echo=False)
     SQLModel.metadata.create_all(engine)
 
@@ -855,9 +855,6 @@ def test_replace_clears_editor_touched_places_and_allows_future_readd() -> None:
             },
             db_output_params={"reconciliation_policy": "smart_merge"},
         )
-        mention = session.exec(select(SubstrateLocationMention)).one()
-        mention.edited = True
-        session.add(mention)
         session.commit()
 
         result = persist_from_consolidated(
@@ -2946,6 +2943,7 @@ def test_replace_article_geography_disposes_orphan_linked_substrate_without_requ
         mention = SubstrateLocationMention(
             article_id=aid,
             location_id=lid,
+            source_kind="agate_geocode",
             deleted=False,
         )
         session.add(mention)
@@ -2999,8 +2997,12 @@ def test_replace_article_geography_keeps_substrate_when_other_stories_mention() 
         session.commit()
         session.refresh(loc)
         lid = int(loc.id)
-        session.add(SubstrateLocationMention(article_id=aid_a, location_id=lid, deleted=False))
-        session.add(SubstrateLocationMention(article_id=aid_b, location_id=lid, deleted=False))
+        for article_id in (aid_a, aid_b):
+            session.add(
+                SubstrateLocationMention(
+                    article_id=article_id, location_id=lid, source_kind="agate_geocode"
+                )
+            )
         session.commit()
 
         stats = replace_machine_geography_for_article(

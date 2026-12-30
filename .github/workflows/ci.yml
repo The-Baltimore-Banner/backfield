@@ -168,6 +168,7 @@ jobs:
             tests/worker/test_drawn_shape_postgres.py \
             tests/worker/test_street_line_postgres.py \
             tests/worker/test_replace_is_all_or_nothing_postgres.py \
+            tests/worker/test_rerun_keeps_editor_work_postgres.py \
             tests/entities/test_reembed_postgres.py \
             -q
       - name: Seed smoke user (fresh DB)

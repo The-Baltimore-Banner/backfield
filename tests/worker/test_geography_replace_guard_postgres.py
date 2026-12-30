@@ -271,7 +271,7 @@ def test_a_deliberate_clear_of_every_place_is_allowed() -> None:
     """An editor emptying an article's geography is a decision, not an outage.
 
     This is the case the first version of the guard got wrong: it blocked
-    ``test_replace_clears_editor_touched_places_and_allows_future_readd``,
+    ``test_replace_clears_machine_places_and_allows_future_readd``,
     which exists precisely to allow a replace that writes no places.
 
     The distinction the guard makes is "places present, geometry missing"
