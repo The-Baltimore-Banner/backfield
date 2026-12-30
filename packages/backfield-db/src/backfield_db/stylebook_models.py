@@ -656,6 +656,10 @@ class StylebookLocationCanonical(SQLModel, table=True):
     district_kind: str | None = Field(default=None, sa_column=Column(Text, nullable=True))
     district_number: str | None = Field(default=None, sa_column=Column(Text, nullable=True))
     district_key: str | None = Field(default=None, sa_column=Column(Text, nullable=True))
+    # Added because of a saved place name answer. Nothing clears it: see place_answer_models.
+    added_by_place_answer: bool = Field(
+        default=False, sa_column=Column(Boolean, nullable=False, server_default=text("false"))
+    )
     created_at: datetime = Field(
         sa_column=Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
     )

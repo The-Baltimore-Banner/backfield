@@ -43,6 +43,8 @@ from backfield_db.semantic_indexing import (
 from sqlalchemy import and_, func, not_, or_, update
 from sqlmodel import Session, col, select
 
+from backfield_entities.geo.place_write_lock import hold_place_writes_for_project
+
 REEMBED_BATCH_SIZE_ENV = "BACKFIELD_REEMBED_BATCH_SIZE"
 REEMBED_MAX_TEXTS_PER_MINUTE_ENV = "BACKFIELD_REEMBED_MAX_TEXTS_PER_MINUTE"
 DEFAULT_REEMBED_BATCH_SIZE = 16
@@ -723,6 +725,8 @@ def run_reembed(
             if tokens is not None:
                 table_report.input_tokens = (table_report.input_tokens or 0) + tokens
             with session_factory() as session:
+                if spec.model is SubstrateLocationSemanticDocument:
+                    hold_place_writes_for_project(session, project_id)
                 _apply_results(session, spec, results, target, table_report, report.failures)
                 session.commit()
             if on_progress is not None:

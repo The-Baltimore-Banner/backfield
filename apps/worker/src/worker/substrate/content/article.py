@@ -2,18 +2,16 @@
 
 from __future__ import annotations
 
-import json
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime
 from typing import Any
 
-from backfield_db import AgateProcessedItem, SubstrateArticle, SubstrateImage
+from backfield_db import SubstrateArticle, SubstrateImage
 from backfield_db.text_sanitize import strip_nul_bytes
 from backfield_entities.ingest.article_external_identity import (
-    ARTICLE_TEXT_FINGERPRINT_SOURCE,
-    S3_INGESTION_EXTERNAL_SOURCE,
-    resolve_article_outlet_external_source,
+    find_existing_article,
+    resolve_article_identity,
     try_rewrite_article_external_identity,
 )
 from sqlalchemy.exc import IntegrityError
@@ -32,86 +30,6 @@ class ArticleUpsertResult:
     created: bool
     #: True when a merge changed headline, author, dates, timestamps, text, or url.
     content_changed: bool
-
-
-def _text_fingerprint(*, project_id: int, text_str: str) -> str:
-    return _sha256_hex(json.dumps({"project_id": project_id, "text": text_str}, sort_keys=True))
-
-
-def _find_existing_article(
-    session: Session,
-    *,
-    project_id: int,
-    url_str: str | None,
-    external_source: str | None,
-    external_id: str | None,
-    text_fingerprint: str,
-    legacy_external_source: str | None = None,
-) -> SubstrateArticle | None:
-    if external_source and external_id:
-        article = session.exec(
-            select(SubstrateArticle).where(
-                col(SubstrateArticle.project_id) == project_id,
-                col(SubstrateArticle.external_source) == external_source,
-                col(SubstrateArticle.external_id) == external_id,
-            )
-        ).first()
-        if article is not None:
-            return article
-
-    if (
-        legacy_external_source
-        and external_id
-        and legacy_external_source != external_source
-    ):
-        article = session.exec(
-            select(SubstrateArticle).where(
-                col(SubstrateArticle.project_id) == project_id,
-                col(SubstrateArticle.external_source) == legacy_external_source,
-                col(SubstrateArticle.external_id) == external_id,
-            )
-        ).first()
-        if article is not None:
-            return article
-
-    if url_str:
-        article = session.exec(
-            select(SubstrateArticle).where(
-                col(SubstrateArticle.project_id) == project_id,
-                col(SubstrateArticle.url) == url_str,
-            )
-        ).first()
-        if article is not None:
-            return article
-
-    return session.exec(
-        select(SubstrateArticle).where(
-            col(SubstrateArticle.project_id) == project_id,
-            col(SubstrateArticle.external_source) == ARTICLE_TEXT_FINGERPRINT_SOURCE,
-            col(SubstrateArticle.external_id) == text_fingerprint,
-        )
-    ).first()
-
-
-def _fetch_substrate_article_after_unique_violation(
-    session: Session,
-    *,
-    project_id: int,
-    url_str: str | None,
-    external_source: str | None,
-    external_id: str | None,
-    text_fingerprint: str,
-    legacy_external_source: str | None = None,
-) -> SubstrateArticle | None:
-    return _find_existing_article(
-        session,
-        project_id=project_id,
-        url_str=url_str,
-        external_source=external_source,
-        external_id=external_id,
-        text_fingerprint=text_fingerprint,
-        legacy_external_source=legacy_external_source,
-    )
 
 
 def _timestamp_instant(value: datetime | None) -> datetime | None:
@@ -190,11 +108,6 @@ def _upsert_article(
     run_id: str,
     processed_item_id: int | None = None,
 ) -> ArticleUpsertResult:
-    url = consolidated.get("url")
-    url_str = str(url).strip() if isinstance(url, str) else None
-    if url_str == "":
-        url_str = None
-
     text = consolidated.get("text")
     if not isinstance(text, str) or not text.strip():
         text = consolidated.get("article_text")
@@ -211,57 +124,15 @@ def _upsert_article(
     published = _parse_timestamp(consolidated.get("published"))
     updated = _parse_timestamp(consolidated.get("updated"))
 
-    publication = consolidated.get("publication")
-    publication_str = str(publication).strip() if isinstance(publication, str) else None
-    if publication_str == "":
-        publication_str = None
-
-    entry_id = consolidated.get("entry_id")
-    external_id = None
-    if entry_id is not None and str(entry_id).strip():
-        external_id = str(entry_id).strip()
-
-    ledger_id = ""
-    if processed_item_id is not None:
-        processed_item = session.get(AgateProcessedItem, processed_item_id)
-        ledger_id = (
-            str(processed_item.ingestion_ledger_id).strip()
-            if processed_item is not None and processed_item.ingestion_ledger_id
-            else ""
-        )
-        if ledger_id:
-            external_id = ledger_id
-
-    if ledger_id:
-        outlet_source = resolve_article_outlet_external_source(
-            publication=publication_str,
-            url=url_str,
-        )
-        lookup_source = outlet_source
-        lookup_id = ledger_id
-        legacy_source = S3_INGESTION_EXTERNAL_SOURCE
-        resolved_external_source = outlet_source
-        resolved_external_id = ledger_id
-    else:
-        lookup_source = publication_str
-        lookup_id = external_id
-        legacy_source = None
-        resolved_external_source = publication_str or ARTICLE_TEXT_FINGERPRINT_SOURCE
-        resolved_external_id = external_id or _text_fingerprint(
-            project_id=project_id, text_str=text_str
-        )
-
-    text_fingerprint = _text_fingerprint(project_id=project_id, text_str=text_str)
-
-    article = _find_existing_article(
+    identity = resolve_article_identity(
         session,
         project_id=project_id,
-        url_str=url_str,
-        external_source=lookup_source,
-        external_id=lookup_id,
-        text_fingerprint=text_fingerprint,
-        legacy_external_source=legacy_source,
+        payload=consolidated,
+        text=text_str,
+        processed_item_id=processed_item_id,
     )
+    url_str = identity.url
+    article = find_existing_article(session, project_id=project_id, identity=identity)
 
     headline = consolidated.get("headline")
     if isinstance(headline, str) and headline.strip():
@@ -283,15 +154,15 @@ def _upsert_article(
         "run_id": run_id,
         "processed_item_id": processed_item_id,
     }
-    if ledger_id:
-        merge_kwargs["external_source"] = resolved_external_source
-        merge_kwargs["external_id"] = resolved_external_id
+    if identity.from_ledger:
+        merge_kwargs["external_source"] = identity.new_source
+        merge_kwargs["external_id"] = identity.new_id
 
     if article is None:
         new_article = SubstrateArticle(
             project_id=project_id,
-            external_source=resolved_external_source,
-            external_id=resolved_external_id,
+            external_source=identity.new_source,
+            external_id=identity.new_id,
             url=url_str,
             headline=headline_str,
             author=author_str,
@@ -308,25 +179,15 @@ def _upsert_article(
                 session.add(new_article)
                 session.flush()
         except IntegrityError as exc:
-            article = _fetch_substrate_article_after_unique_violation(
+            article = find_existing_article(
+                session, project_id=project_id, identity=identity
+            ) or find_existing_article(
                 session,
                 project_id=project_id,
-                url_str=url_str,
-                external_source=lookup_source,
-                external_id=lookup_id,
-                text_fingerprint=text_fingerprint,
-                legacy_external_source=legacy_source,
+                identity=replace(
+                    identity, lookup_source=identity.new_source, lookup_id=identity.new_id
+                ),
             )
-            if article is None:
-                article = _fetch_substrate_article_after_unique_violation(
-                    session,
-                    project_id=project_id,
-                    url_str=url_str,
-                    external_source=resolved_external_source,
-                    external_id=resolved_external_id,
-                    text_fingerprint=text_fingerprint,
-                    legacy_external_source=legacy_source,
-                )
             if article is None:
                 raise RuntimeError(
                     "substrate_article insert collided on unique key but concurrent row "

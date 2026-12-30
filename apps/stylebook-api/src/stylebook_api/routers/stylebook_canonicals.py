@@ -37,6 +37,7 @@ from backfield_entities.geo.geometry_bind import (
 )
 from backfield_entities.geo.geometry_kind import same_geometry_shape
 from backfield_entities.geo.place_shape import place_shape, place_shapes
+from backfield_entities.geo.place_write_lock import hold_place_writes
 from backfield_events import record_canonical_updated
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, ConfigDict, Field
@@ -487,6 +488,7 @@ def create_canonical_location(
     sb = require_stylebook_by_slug_in_auth_org(session, auth=auth, stylebook_slug=stylebook_slug)
     if sb.id is None:
         raise HTTPException(status_code=404, detail="Stylebook not found")
+    hold_place_writes(session, organization_id=int(sb.organization_id))
     label = body.label.strip()
     if not label:
         raise HTTPException(status_code=400, detail="label is required")
@@ -551,6 +553,7 @@ def patch_canonical_location(
     sb = require_stylebook_by_slug_in_auth_org(session, auth=auth, stylebook_slug=stylebook_slug)
     if sb.id is None:
         raise HTTPException(status_code=404, detail="Stylebook not found")
+    hold_place_writes(session, organization_id=int(sb.organization_id))
     canon = session.get(StylebookLocationCanonical, canonical_id)
     if canon is None or int(canon.stylebook_id) != int(sb.id):
         raise HTTPException(status_code=404, detail="Canonical location not found")
@@ -646,6 +649,7 @@ def patch_canonical_location_geometry(
     sb = require_stylebook_by_slug_in_auth_org(session, auth=auth, stylebook_slug=stylebook_slug)
     if sb.id is None:
         raise HTTPException(status_code=404, detail="Stylebook not found")
+    hold_place_writes(session, organization_id=int(sb.organization_id))
     canon = session.get(StylebookLocationCanonical, canonical_id)
     if canon is None or int(canon.stylebook_id) != int(sb.id):
         raise HTTPException(status_code=404, detail="Canonical location not found")
@@ -690,6 +694,7 @@ def adopt_canonical_location_geometry_from_substrate(
     sb = require_stylebook_by_slug_in_auth_org(session, auth=auth, stylebook_slug=stylebook_slug)
     if sb.id is None:
         raise HTTPException(status_code=404, detail="Stylebook not found")
+    hold_place_writes(session, organization_id=int(sb.organization_id))
     canon = session.get(StylebookLocationCanonical, canonical_id)
     if canon is None or int(canon.stylebook_id) != int(sb.id):
         raise HTTPException(status_code=404, detail="Canonical location not found")
@@ -738,6 +743,7 @@ def apply_canonical_location_geometry_to_substrates(
     sb = require_stylebook_by_slug_in_auth_org(session, auth=auth, stylebook_slug=stylebook_slug)
     if sb.id is None:
         raise HTTPException(status_code=404, detail="Stylebook not found")
+    hold_place_writes(session, organization_id=int(sb.organization_id))
     canon = session.get(StylebookLocationCanonical, canonical_id)
     if canon is None or int(canon.stylebook_id) != int(sb.id):
         raise HTTPException(status_code=404, detail="Canonical location not found")
@@ -810,6 +816,7 @@ def delete_canonical_location(
     if sb.id is None:
         raise HTTPException(status_code=404, detail="Stylebook not found")
     require_org_admin(session, auth, int(sb.organization_id))
+    hold_place_writes(session, organization_id=int(sb.organization_id))
 
     try:
         result = delete_location_canonical_and_requeue(

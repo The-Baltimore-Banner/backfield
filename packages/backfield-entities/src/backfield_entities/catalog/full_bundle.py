@@ -66,6 +66,7 @@ from backfield_entities.entities.person.persist import (
 )
 from backfield_entities.entities.person.types import derive_person_sort_key
 from backfield_entities.geo.place_shape import OUTLINE_DIGITS
+from backfield_entities.geo.place_write_lock import hold_place_writes
 
 # v2: location canonical rows only (legacy path ``canonicals/part-*.jsonl``, kind ``canonical``).
 # v3: per-entity shards under ``canonicals/{entity}/`` with kinds ``canonical_location``, …
@@ -1502,6 +1503,7 @@ def import_stylebook_bundle(
     ]
 
     prog({"phase": "canonicals"})
+    hold_place_writes(session, organization_id=organization_id)
     with zipfile.ZipFile(Path(zip_path), "r") as zf:
         prefix = _bundle_root_prefix_from_zip(zf)
         files_by_kind: dict[str, list[dict[str, Any]]] = {}
@@ -1525,6 +1527,7 @@ def import_stylebook_bundle(
                     )
         session.commit()
 
+    hold_place_writes(session, organization_id=organization_id)
     _seed_missing_primary_aliases(session, stylebook_id=new_sb_id)
     session.commit()
 

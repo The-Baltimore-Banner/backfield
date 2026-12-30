@@ -57,6 +57,7 @@ from backfield_entities.cleanup.removal_ops import (
 )
 from backfield_entities.cleanup.runs import require_run
 from backfield_entities.entities.location.linked_locks import lock_for_removal
+from backfield_entities.geo.place_write_lock import hold_place_writes_for_stylebook
 
 RETIREMENT = "retirement"
 DELETION = "deletion"
@@ -310,6 +311,8 @@ def _apply_retirement(
     caller: ActionCaller,
     reindex: ReindexEntity | None,
 ) -> RemovalApplyResult:
+    if models.singular == "location":
+        hold_place_writes_for_stylebook(session, stylebook_id)
     not_open = run_not_open_refusal(session, stylebook_id=stylebook_id, run_id=run_id)
     if not_open is not None:
         raise not_open
@@ -400,6 +403,8 @@ def _apply_deletion(
     caller: ActionCaller,
     reindex: ReindexEntity | None,
 ) -> RemovalApplyResult:
+    if models.singular == "location":
+        hold_place_writes_for_stylebook(session, stylebook_id)
     not_open = run_not_open_refusal(session, stylebook_id=stylebook_id, run_id=run_id)
     if not_open is not None:
         raise not_open

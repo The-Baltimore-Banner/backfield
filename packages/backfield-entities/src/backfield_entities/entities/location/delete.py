@@ -9,6 +9,7 @@ from sqlmodel import Session
 
 from backfield_entities.cleanup.entity_models import cleanup_entity_models
 from backfield_entities.cleanup.removal_ops import RemovalActivity, delete_canonical
+from backfield_entities.geo.place_write_lock import hold_place_writes_for_stylebook
 
 
 @dataclass(frozen=True)
@@ -36,6 +37,7 @@ def delete_location_canonical_and_requeue(
     with review reason ``reset_pending_after_canonical_deleted``. The work is shared with the
     other entity kinds and the cleanup API (``cleanup/removal_ops.py``).
     """
+    hold_place_writes_for_stylebook(session, int(stylebook_id))
     canon = session.get(StylebookLocationCanonical, canonical_id)
     if canon is None or int(canon.stylebook_id) != int(stylebook_id):
         raise LookupError("Canonical location not found")

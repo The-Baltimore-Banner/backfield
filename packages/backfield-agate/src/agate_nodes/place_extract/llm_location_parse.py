@@ -20,7 +20,7 @@ from agate_nodes.place_extract.place_schemas import (
 )
 
 
-def _normalize_components_dict(components_data: dict[str, Any]) -> dict[str, Any]:
+def normalize_components_dict(components_data: dict[str, Any]) -> dict[str, Any]:
     """Coerce optional component sub-objects before ``LocationComponents`` validation."""
     components = dict(components_data)
 
@@ -111,7 +111,7 @@ def place_from_llm_location_entry(location_data: dict[str, Any]) -> Place:
     if not isinstance(components_data, dict):
         raise ValueError("Components field must be a dictionary")
 
-    location_components = LocationComponents(**_normalize_components_dict(components_data))
+    location_components = LocationComponents(**normalize_components_dict(components_data))
     location_info_obj = LocationInfo(
         full=location_str,
         type=location_type,

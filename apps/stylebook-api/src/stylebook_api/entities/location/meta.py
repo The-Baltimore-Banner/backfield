@@ -7,6 +7,7 @@ from typing import Any, Literal
 from uuid import UUID
 
 from backfield_db import BackfieldProject, StylebookLocationCanonical, StylebookLocationMeta
+from backfield_entities.geo.place_write_lock import hold_place_writes
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 from sqlmodel import Session, select
@@ -39,6 +40,13 @@ class CreateMetaRequest(BaseModel):
     meta_type: str = Field(..., min_length=1)
     value_type: ValueTypeLiteral
     value: str | int | float | bool
+
+
+def _hold_place_writes(session: Session, *, stylebook_slug: str, auth: dict[str, Any]) -> None:
+    stylebook = require_stylebook_by_slug_in_auth_org(
+        session, auth=auth, stylebook_slug=stylebook_slug
+    )
+    hold_place_writes(session, organization_id=int(stylebook.organization_id))
 
 
 def _canonical_for_stylebook_or_404(
@@ -106,6 +114,7 @@ def upsert_stylebook_location_meta(
     auth: dict[str, Any] = Depends(get_auth),
 ) -> dict[str, Any]:
     require_stylebook_edit_access(session, auth=auth, stylebook_slug=stylebook_slug)
+    _hold_place_writes(session, stylebook_slug=stylebook_slug, auth=auth)
     sb = require_stylebook_by_slug_in_auth_org(
         session, auth=auth, stylebook_slug=stylebook_slug
     )
@@ -167,6 +176,7 @@ def update_stylebook_location_meta(
     auth: dict[str, Any] = Depends(get_auth),
 ) -> dict[str, Any]:
     require_stylebook_edit_access(session, auth=auth, stylebook_slug=stylebook_slug)
+    _hold_place_writes(session, stylebook_slug=stylebook_slug, auth=auth)
     _canonical_for_stylebook_or_404(
         session, stylebook_slug=stylebook_slug, canonical_id=canonical_id, auth=auth
     )
@@ -225,6 +235,7 @@ def delete_stylebook_location_meta(
     auth: dict[str, Any] = Depends(get_auth),
 ) -> dict[str, str]:
     require_stylebook_edit_access(session, auth=auth, stylebook_slug=stylebook_slug)
+    _hold_place_writes(session, stylebook_slug=stylebook_slug, auth=auth)
     _canonical_for_stylebook_or_404(
         session, stylebook_slug=stylebook_slug, canonical_id=canonical_id, auth=auth
     )

@@ -64,6 +64,9 @@ class AgentState(TypedDict, total=False):
     use_cache_llm_miss_recall: bool
     cache_adjudication_audit: dict[str, Any] | None
     boundary_lookup: BoundaryLookupFn | None
+    # Keep the state and country that the geocoder gave for a point. The save compares them with
+    # the ones of a place name answer.
+    record_geocoder_admin: bool
     area_boundary: AreaBoundaryOutcome | None
     # The Stylebook record of a street whose stored box was dropped.
     street_canonical_id: str | None

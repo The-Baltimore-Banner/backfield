@@ -15,6 +15,11 @@ One rule: a transaction that can lock more than one place or record takes this l
 when it reads no outline. A load locks the rows of several layers, one layer after the other. It
 could hold a record and wait for a place, while the other transaction holds the place and waits for
 the record. A transaction that changes only one of these rows cannot be part of such a circle.
+
+A transaction that writes a place takes the lock of its organization before this one
+(``geo/place_write_lock.py``). The full order is: the organization, the stored outlines, the turn
+of a merge, the saved places, and then the records of the Stylebook. A load takes the locks of all
+organizations whose places it can change, and then this one.
 """
 
 from __future__ import annotations
@@ -22,10 +27,12 @@ from __future__ import annotations
 from collections.abc import Iterable
 
 from backfield_db import StylebookLocationCanonical, SubstrateLocation
+from backfield_entities.geo.transaction_marks import is_marked, mark
 from sqlalchemy import inspect, text
 from sqlmodel import Session, col, select
 
 BOUNDARY_LOAD_LOCK_KEY = 0x6266626F756E6431  # "bfbound1"
+_BOUNDARY_MARK = "boundary_shapes"
 
 
 class RowGoneError(LookupError):
@@ -44,6 +51,7 @@ def _is_postgres(session: Session) -> bool:
 def lock_boundary_loads(session: Session) -> None:
     """Wait for, then hold until the transaction ends, the lock that serializes loads."""
     session.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": BOUNDARY_LOAD_LOCK_KEY})
+    mark(session, _BOUNDARY_MARK)
 
 
 def hold_boundary_shapes(session: Session) -> None:
@@ -52,6 +60,12 @@ def hold_boundary_shapes(session: Session) -> None:
         session.execute(
             text("SELECT pg_advisory_xact_lock_shared(:key)"), {"key": BOUNDARY_LOAD_LOCK_KEY}
         )
+    mark(session, _BOUNDARY_MARK)
+
+
+def boundary_lock_is_held(session: Session) -> bool:
+    """True when this transaction holds the lock, for a load or for a write."""
+    return is_marked(session, _BOUNDARY_MARK)
 
 
 def lock_shapes(

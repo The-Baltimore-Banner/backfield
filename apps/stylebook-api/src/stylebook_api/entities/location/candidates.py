@@ -33,6 +33,7 @@ from backfield_entities.cleanup.decision_ops import defer_candidate as defer_can
 from backfield_entities.cleanup.entity_models import cleanup_entity_models
 from backfield_entities.entities.linking.shortlist import substrate_match_shortlist
 from backfield_entities.entities.location.types import PLACE_EXTRACT_LOCATION_TYPES
+from backfield_entities.geo.place_write_lock import hold_place_writes
 from fastapi import APIRouter, Body, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
 from sqlalchemy import exists, false, true
@@ -551,6 +552,17 @@ def candidate_context(
     )
 
 
+def _locked_candidate(
+    session: Session, project: BackfieldProject, substrate_location_id: int
+) -> SubstrateLocation:
+    """Take the place write lock, and read the row again: it can have changed before the lock."""
+    hold_place_writes(session, organization_id=int(project.organization_id))
+    loc = session.get(SubstrateLocation, substrate_location_id)
+    if loc is None:
+        raise HTTPException(status_code=404, detail="Substrate location not found")
+    return loc
+
+
 @router.post("/candidates/{substrate_location_id}/note")
 def candidate_update_note(
     substrate_location_id: int,
@@ -564,7 +576,7 @@ def candidate_update_note(
     loc = session.get(SubstrateLocation, substrate_location_id)
     if loc is None:
         raise HTTPException(status_code=404, detail="Substrate location not found")
-    require_candidate_project_in_stylebook(
+    project, _ = require_candidate_project_in_stylebook(
         session,
         auth=auth,
         project_id=int(loc.project_id),
@@ -572,6 +584,7 @@ def candidate_update_note(
         stylebook_slug=stylebook_slug,
         require_edit=True,
     )
+    loc = _locked_candidate(session, project, substrate_location_id)
     if loc.stylebook_location_canonical_id is not None:
         raise HTTPException(status_code=409, detail="Location is already linked to a canonical")
     if str(loc.canonical_link_status) not in (CANONICAL_LINK_PENDING, CANONICAL_LINK_WAIVED):
@@ -700,7 +713,7 @@ def defer_candidate(
     loc = session.get(SubstrateLocation, substrate_location_id)
     if loc is None:
         raise HTTPException(status_code=404, detail="Substrate location not found")
-    require_candidate_project_in_stylebook(
+    project, _ = require_candidate_project_in_stylebook(
         session,
         auth=auth,
         project_id=int(loc.project_id),
@@ -708,6 +721,7 @@ def defer_candidate(
         stylebook_slug=stylebook_slug,
         require_edit=True,
     )
+    loc = _locked_candidate(session, project, substrate_location_id)
     try:
         defer_candidate_decision(
             session, cleanup_entity_models("locations"), loc, provenance="stylebook_ui_defer"
@@ -729,7 +743,7 @@ def clear_candidate_recommendation(
     loc = session.get(SubstrateLocation, substrate_location_id)
     if loc is None:
         raise HTTPException(status_code=404, detail="Substrate location not found")
-    require_candidate_project_in_stylebook(
+    project, _ = require_candidate_project_in_stylebook(
         session,
         auth=auth,
         project_id=int(loc.project_id),
@@ -737,6 +751,7 @@ def clear_candidate_recommendation(
         stylebook_slug=stylebook_slug,
         require_edit=True,
     )
+    loc = _locked_candidate(session, project, substrate_location_id)
     if loc.stylebook_location_canonical_id is not None:
         raise HTTPException(status_code=409, detail="Location is already linked to a canonical")
     if loc.canonical_link_status != CANONICAL_LINK_PENDING:
@@ -765,7 +780,7 @@ def accept_candidate(
     loc = session.get(SubstrateLocation, substrate_location_id)
     if loc is None:
         raise HTTPException(status_code=404, detail="Substrate location not found")
-    _, guarded_stylebook = require_candidate_project_in_stylebook(
+    project, guarded_stylebook = require_candidate_project_in_stylebook(
         session,
         auth=auth,
         project_id=int(loc.project_id),
@@ -773,6 +788,7 @@ def accept_candidate(
         stylebook_slug=stylebook_slug,
         require_edit=True,
     )
+    loc = _locked_candidate(session, project, substrate_location_id)
     stylebook_id = int(guarded_stylebook.id)
     models = cleanup_entity_models("locations")
     try:

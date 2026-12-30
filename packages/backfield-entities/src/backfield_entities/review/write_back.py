@@ -27,6 +27,7 @@ from backfield_entities.cleanup.envelope import (
     ItemResult,
     count_statuses,
 )
+from backfield_entities.geo.place_write_lock import hold_place_writes_for_stylebook
 from backfield_entities.quality.check_runs import get_latest_succeeded_cleanup_check_run
 from backfield_entities.review.recommendation import (
     Recommendation,
@@ -110,6 +111,8 @@ def _write_candidate(
     if suggested_action is None:
         raise _Refusal(REASON_INVALID_ITEM, "Candidates take `link`, `create`, or `defer`.")
     models = cleanup_entity_models(item.entity)
+    if models.singular == "location":
+        hold_place_writes_for_stylebook(session, stylebook_id)
     row = session.get(models.substrate, item.candidate_id)
     if row is None or int(row.project_id) not in project_ids:
         raise _Refusal(REASON_NOT_FOUND, "This candidate is not in this Stylebook.")

@@ -38,6 +38,7 @@ from backfield_entities.catalog.graph_stylebook_refs import reassign_stylebook_r
 from backfield_entities.catalog.stylebook_record_slug import allocate_unique_stylebook_slug
 from backfield_entities.entities.location.linked_locks import lock_places_linked_to_canonicals
 from backfield_entities.geo.boundary_lock import hold_boundary_shapes
+from backfield_entities.geo.place_write_lock import hold_place_writes
 
 
 class StylebookLibraryError(ValueError):
@@ -491,6 +492,10 @@ def _delete_stylebook_once(
         raise StylebookLibraryError("stylebook not found")
 
     org_id = int(book.organization_id)
+    hold_place_writes(session, organization_id=org_id)
+    book = session.exec(select(Stylebook).where(Stylebook.id == stylebook_id)).first()
+    if book is None:  # another request deleted it while this one waited
+        raise StylebookLibraryError("stylebook not found")
     all_ids = session.exec(select(Stylebook.id).where(Stylebook.organization_id == org_id)).all()
     if len(all_ids) <= 1:
         raise StylebookLibraryError("cannot delete the last stylebook for an organization")

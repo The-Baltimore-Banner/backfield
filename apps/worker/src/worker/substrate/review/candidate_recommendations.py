@@ -52,6 +52,7 @@ from backfield_entities.entities.person.policy import (
     decide_person_canonical_persist_plan,
     plan_requires_llm_person_canonical_adjudication,
 )
+from backfield_entities.geo.place_write_lock import hold_place_writes_for_stylebook
 from backfield_entities.review.recommendation import (
     Recommendation,
     RecommendationTier,
@@ -481,6 +482,8 @@ def apply_candidate_review(
 ) -> bool:
     """Resolve the model answer and write the recommendation; True when one was written."""
     with Session(engine) as session:
+        if prepared.entity_type == "location":
+            hold_place_writes_for_stylebook(session, stylebook_id)
         row = session.get(_ROW_MODELS[prepared.entity_type], prepared.candidate_id)
         if row is None or not _pending_open(row):
             return False

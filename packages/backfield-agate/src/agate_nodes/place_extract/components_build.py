@@ -138,6 +138,18 @@ class _Subdivision:
 
 
 @dataclass(frozen=True)
+class KnownJurisdiction:
+    """The state or country of a place, from a saved answer and not from the rules.
+
+    The name that goes with it has no words for a country. A last part such as "Mexico" is then
+    the city in Missouri.
+    """
+
+    country_abbr: str
+    subdivision_abbr: str = ""
+
+
+@dataclass(frozen=True)
 class _ParsedLocation:
     parts: list[str]
     city: str
@@ -146,6 +158,8 @@ class _ParsedLocation:
     country: _Country | None
     postal_code: str
     country_was_explicit: bool
+    #: False when nothing in the name gave a country, and the parser filled in the United States.
+    country_was_matched: bool
 
 
 def normalize_journalistic_block_address(location: str) -> str:
@@ -322,6 +336,7 @@ def _parse_location_parts(
     location: str,
     location_type: str,
     context: ArticleContext,
+    known: KnownJurisdiction | None = None,
 ) -> _ParsedLocation:
     parts = split_location_parts(location)
     jurisdiction_must_be_explicit = location_type == "natural" or location_type.startswith("region")
@@ -333,10 +348,12 @@ def _parse_location_parts(
 
     if location_type == "country":
         explicit_country = _lookup_country(location)
+        if explicit_country is None and known is not None:
+            explicit_country = _lookup_country(known.country_abbr)
         if explicit_country is None:
             explicit_country = _Country(name=location.strip(), abbr="")
         parts = []
-    elif parts:
+    elif parts and known is None:
         country_candidate = _lookup_country(parts[-1])
         subdivision_candidate = _lookup_subdivision(parts[-1], None)
         prefer_subdivision = subdivision_candidate is not None and (
@@ -347,6 +364,7 @@ def _parse_location_parts(
             parts = parts[:-1]
 
     country = explicit_country
+    only_a_us_zip_code = False
     if parts:
         remainder, postal_code, postal_country = _extract_postal_code(
             parts[-1],
@@ -359,13 +377,22 @@ def _parse_location_parts(
                 parts = parts[:-1]
             if country is None and postal_country:
                 country = _lookup_country(postal_country)
+                only_a_us_zip_code = postal_country == "US"
 
-    if parts and (location_type == "state" or len(parts) >= 2):
+    if known is not None:
+        # The name has no state that the rules can read, so each part that is left stays.
+        country = _lookup_country(known.country_abbr)
+        if known.subdivision_abbr:
+            subdivision = _lookup_subdivision(known.subdivision_abbr, known.country_abbr)
+        if location_type == "state":
+            parts = []
+    elif parts and (location_type == "state" or len(parts) >= 2):
         subdivision = _lookup_subdivision(parts[-1], country.abbr if country else None)
-    if subdivision is not None:
-        parts = parts[:-1]
+        if subdivision is not None:
+            parts = parts[:-1]
     if (
-        location_type in {"political_district", "city"}
+        known is None
+        and location_type in {"political_district", "city"}
         and (country is None or country.abbr == "US")
         and _STARTS_WITH_WASHINGTON_DC_RE.match(location)
     ):
@@ -382,6 +409,8 @@ def _parse_location_parts(
 
     if country is None:
         country = _country_for_subdivision(subdivision)
+    # Five digits are a postal code in many countries, so they do not name one: "Paris, 75001".
+    country_was_matched = country is not None and not (only_a_us_zip_code and subdivision is None)
     if country is None and not jurisdiction_must_be_explicit:
         country = _lookup_country("US")
     if country is None and not jurisdiction_must_be_explicit:
@@ -389,6 +418,7 @@ def _parse_location_parts(
 
     if (
         subdivision is None
+        and known is None
         and location_type == "county"
         and country is not None
         and country.abbr == "US"
@@ -396,7 +426,12 @@ def _parse_location_parts(
     ):
         # Before the article is asked: this county-level city is in Maryland in every story.
         subdivision = _lookup_subdivision("MD", "US")
-    if subdivision is None and not explicit_country and not jurisdiction_must_be_explicit:
+    if (
+        subdivision is None
+        and known is None
+        and not explicit_country
+        and not jurisdiction_must_be_explicit
+    ):
         inferred_abbr = _state_leading_district_name(location, location_type)
         if not inferred_abbr:
             inferred_abbr = context.state_for_city(city) if city else context.anchor_state_abbr
@@ -410,6 +445,7 @@ def _parse_location_parts(
         country=country,
         postal_code=postal_code,
         country_was_explicit=explicit_country is not None,
+        country_was_matched=country_was_matched and bool(country and country.abbr),
     )
 
 
@@ -563,16 +599,53 @@ def _neighborhood_from_parts(
     return ""
 
 
+@dataclass(frozen=True)
+class MatchedJurisdiction:
+    """What the rules read in a place name, before the parser fills in the United States."""
+
+    #: The name without its country, ZIP code, and state.
+    parts: tuple[str, ...]
+    country_abbr: str
+    country_name: str
+    subdivision_abbr: str
+    postal_code: str
+
+
+def _clean_location(location: str) -> str:
+    return _WASHINGTON_DC_RE.sub(r"\1, DC", normalize_journalistic_block_address(location))
+
+
+def matched_jurisdiction(
+    location: str, location_type: str, context: ArticleContext
+) -> MatchedJurisdiction:
+    """The country and the state that the rules matched. An empty code means no match."""
+    parsed = _parse_location_parts(_clean_location(location), location_type, context)
+    parts = [*parsed.parts, *(part for part in (parsed.city, parsed.county) if part)]
+    country = parsed.country if parsed.country_was_matched else None
+    return MatchedJurisdiction(
+        parts=tuple(parts),
+        country_abbr=country.abbr if country else "",
+        country_name=country.name if country else "",
+        subdivision_abbr=parsed.subdivision.abbr if parsed.subdivision else "",
+        postal_code=parsed.postal_code,
+    )
+
+
 def build_components(
     location: str,
     location_type: str,
     context: ArticleContext,
+    *,
+    known: KnownJurisdiction | None = None,
 ) -> dict[str, Any]:
-    """Build production-shaped components deterministically from a location string."""
-    location = normalize_journalistic_block_address(location)
-    location = _WASHINGTON_DC_RE.sub(r"\1, DC", location)
+    """Build production-shaped components deterministically from a location string.
+
+    ``known`` gives the state or country that the rules could not read. The name must then not
+    have the words for it any more.
+    """
+    location = _clean_location(location)
     components = _empty_components()
-    parsed = _parse_location_parts(location, location_type, context)
+    parsed = _parse_location_parts(location, location_type, context, known)
     parts = parsed.parts
     state_abbr = parsed.subdivision.abbr if parsed.subdivision else ""
     components["state"] = {
@@ -663,3 +736,11 @@ def build_components(
         components["county"] = _county_name(primary)
 
     return components
+
+
+def name_without_country(location: str) -> str:
+    """The name as written, without a country that the rules can read at its end."""
+    parts = split_location_parts(_clean_location(location))
+    if len(parts) > 1 and _lookup_country(parts[-1]) is not None:
+        parts = parts[:-1]
+    return ", ".join(parts)

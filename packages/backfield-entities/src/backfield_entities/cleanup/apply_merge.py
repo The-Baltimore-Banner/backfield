@@ -29,6 +29,7 @@ from backfield_entities.entities.location.merge import (
 )
 from backfield_entities.entities.organization.merge import merge_organization_canonical_into
 from backfield_entities.entities.person.merge import merge_person_canonical_into
+from backfield_entities.geo.place_write_lock import hold_place_writes_for_stylebook
 
 MergeEntityType = Literal["location", "person", "organization"]
 
@@ -189,6 +190,9 @@ def apply_merge(
     Raises ``ValueError`` for anything the merge guard refuses (missing record, different kinds,
     metadata conflict). The caller commits.
     """
+    if request.entity_type == "location":
+        # Before the labels are read.
+        hold_place_writes_for_stylebook(session, request.stylebook_id)
     outcome = _run_merge(session, request)
     record_redirect(
         session,

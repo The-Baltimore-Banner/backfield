@@ -54,6 +54,7 @@ from sqlalchemy import delete, func, update
 from sqlmodel import Session, col, select
 
 from backfield_entities.geo.boundary_lock import hold_boundary_shapes
+from backfield_entities.geo.place_write_lock import hold_place_writes_for_project
 
 
 class ProjectTeardownError(Exception):
@@ -194,6 +195,10 @@ def delete_project(session: Session, project_id: int) -> None:
         raise ProjectTeardownError("cannot delete the General project")
 
     pid = int(project_id)
+    hold_place_writes_for_project(session, pid)
+    project = session.exec(select(BackfieldProject).where(BackfieldProject.id == pid)).first()
+    if project is None:  # another request deleted it while this one waited
+        raise ProjectTeardownError("project not found")
     hold_boundary_shapes(session)  # before many places are locked: see geo.boundary_lock
     _clear_project_non_cascading_dependents(session, project_id=pid)
     _delete_project_execution_records(session, project_id=pid)

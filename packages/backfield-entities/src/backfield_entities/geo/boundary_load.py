@@ -34,6 +34,10 @@ from backfield_entities.geo.linked_places import (
     lock_places_of,
     refresh_map_cells,
 )
+from backfield_entities.geo.place_write_lock import (
+    hold_place_writes,
+    hold_place_writes_for_all_organizations,
+)
 from sqlalchemy import text
 from sqlmodel import Session, select
 
@@ -331,6 +335,10 @@ def load_boundary_layer(
     ``record_layer_overlaps``; roll the transaction back then.
     """
     _check_features(spec.key, features)
+    if spec.organization_id is None:
+        hold_place_writes_for_all_organizations(session)
+    else:
+        hold_place_writes(session, organization_id=spec.organization_id)
     lock_boundary_loads(session)
 
     session.execute(_CREATE_STAGE_SQL)

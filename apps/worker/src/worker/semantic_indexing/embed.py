@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import logging
+from dataclasses import dataclass
 
 from backfield_ai.embeddings import EmbeddingConfigurationError, embed_texts_for_model_config
 from backfield_ai.model_resolve import resolve_semantic_embedding_model_config_id
+from backfield_entities.geo.place_write_lock import hold_place_writes_for_project
 from backfield_entities.ingest.semantic_indexing.db_output import (
     semantic_entity_types_for_consolidated_domains,
 )
@@ -21,6 +23,16 @@ from backfield_entities.ingest.semantic_indexing.embedding_contract import (
 from sqlmodel import Session
 
 logger = logging.getLogger(__name__)
+
+_DOCUMENTS_FAILED = "One or more semantic documents failed to embed."
+
+
+@dataclass(frozen=True)
+class _AnsweredBatch:
+    outcomes: list[EmbeddingVectorOutcome]
+    embedding_model: str
+    #: Why the whole batch failed, or None.
+    error: str | None
 
 
 def embed_pending_semantic_documents(
@@ -63,6 +75,9 @@ def embed_pending_semantic_documents(
         batches=len(batches),
     )
 
+    # All calls to the provider come first, and then the writes. The writes hold the place write
+    # lock, and no other story can be saved while it is held.
+    answered: list[_AnsweredBatch] = []
     for batch in batches:
         try:
             # Pass the caller's session so auth does not open a nested QueuePool
@@ -87,16 +102,7 @@ def embed_pending_semantic_documents(
                 )
                 for doc in batch.documents
             ]
-            apply_summary = apply_embedding_batch_outcomes(
-                session,
-                outcomes=outcomes,
-                embedding_model=model_config_id,
-            )
-            summary.indexed += apply_summary.indexed
-            summary.failed += apply_summary.failed
-            summary.skipped += apply_summary.skipped
-            summary.status = "partial" if summary.indexed else "failed"
-            summary.error = str(exc)
+            answered.append(_AnsweredBatch(outcomes, model_config_id, error=str(exc)))
             continue
 
         if summary.embedding_model is None:
@@ -114,22 +120,29 @@ def embed_pending_semantic_documents(
             )
             for i, item in enumerate(result.items)
         ]
+        error = None
+        if result.batch_error:
+            error = (
+                f"The embedding call failed ({batch_error_class})."
+                if batch_error_class
+                else _DOCUMENTS_FAILED
+            )
+        answered.append(_AnsweredBatch(outcomes, result.litellm_model, error=error))
+
+    if any(document.entity_type == "location" for document in pending):
+        hold_place_writes_for_project(session, project_id)
+    for batch_answer in answered:
         apply_summary = apply_embedding_batch_outcomes(
             session,
-            outcomes=outcomes,
-            embedding_model=result.litellm_model,
+            outcomes=batch_answer.outcomes,
+            embedding_model=batch_answer.embedding_model,
         )
         summary.indexed += apply_summary.indexed
         summary.failed += apply_summary.failed
         summary.skipped += apply_summary.skipped
-
-        if result.batch_error or apply_summary.failed:
+        if batch_answer.error or apply_summary.failed:
             summary.status = "partial" if summary.indexed else "failed"
-            summary.error = (
-                f"The embedding call failed ({batch_error_class})."
-                if batch_error_class
-                else "One or more semantic documents failed to embed."
-            )
+            summary.error = batch_answer.error or _DOCUMENTS_FAILED
 
     if summary.failed and summary.indexed:
         summary.status = "partial"

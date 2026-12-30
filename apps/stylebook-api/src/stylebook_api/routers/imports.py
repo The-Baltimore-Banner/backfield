@@ -11,6 +11,7 @@ from backfield_auth.gate import require_project_access
 from backfield_db import BackfieldProject, StylebookLocationMeta
 from backfield_entities.catalog.canonical_meta import coerce_import_scalar
 from backfield_entities.entities.location.persist import create_standalone_canonical
+from backfield_entities.geo.place_write_lock import hold_place_writes
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 from sqlmodel import Session, select
@@ -283,6 +284,7 @@ class _GeoJsonLocationsImporter:
         created: list[ImportGeoJSONCreatedRow] = []
         failed: list[ImportGeoJSONFailedRow] = []
 
+        hold_place_writes(session, organization_id=int(proj.organization_id))
         for i, feat in enumerate(exploded_features):
             if not isinstance(feat, dict):
                 failed.append(
@@ -557,6 +559,7 @@ def import_geojson_stylebook(
     sb = require_stylebook_by_slug_in_auth_org(session, auth=auth, stylebook_slug=stylebook_slug)
     if sb.id is None:
         raise HTTPException(status_code=404, detail="Stylebook not found")
+    hold_place_writes(session, organization_id=int(sb.organization_id))
     stylebook_id = int(sb.id)
 
     gj = payload.geojson

@@ -142,6 +142,10 @@ from backfield_entities.geo.linked_places import (
     restore_outline_copies,
 )
 from backfield_entities.geo.place_shape import boundary_outlines, place_shape, place_shapes
+from backfield_entities.geo.place_write_lock import (
+    hold_place_writes,
+    hold_place_writes_for_all_organizations,
+)
 from backfield_entities.geo.radius_match import SEARCH_CIRCLE_SQL, near_place_ctes
 from backfield_entities.ingest.geocode_cache.resolve import _canonical_winner_passes_content_sanity
 from backfield_entities.matching.spatial import (
@@ -1386,6 +1390,7 @@ def test_a_save_waits_for_a_load_before_it_locks_a_place(shared: _Shared) -> Non
         shared.persist(session)
         session.commit()
     with Session(shared.engine) as loader:
+        hold_place_writes_for_all_organizations(loader)
         lock_boundary_loads(loader)
         thread, pid, errors = shared.start(shared.persist)
         assert shared.wait_until_blocked(thread, pid)
@@ -1421,6 +1426,7 @@ def test_a_delete_waits_for_a_load_before_it_locks_a_place(shared: _Shared, oper
         )
 
     with Session(shared.engine) as loader:
+        hold_place_writes_for_all_organizations(loader)
         lock_boundary_loads(loader)
         thread, pid, errors = shared.start(work)
         assert shared.wait_until_blocked(thread, pid)
@@ -1758,6 +1764,7 @@ def test_a_save_that_waited_for_a_load_does_not_use_an_old_copy(
             assign_geojson_geometry(session, place, drawn)
         session.commit()
     with Session(shared.engine) as loader:
+        hold_place_writes_for_all_organizations(loader)
         lock_boundary_loads(loader)
         thread, pid, errors = shared.start(
             lambda session: _apply_to_place(session, record_id, place_id, shared.project_id)
@@ -2216,6 +2223,7 @@ def test_two_opposite_merges_take_turns(
             "target_canonical_id": target,
         }
         if captured:
+            hold_place_writes(session, organization_id=shared.organization_id)
             capture_merge_before_state(session, cleanup_entity_models("locations"), **ids)
         merge_location_canonical_into(session, **ids)
 
@@ -2236,7 +2244,9 @@ def test_two_opposite_merges_take_turns(
         session.commit()
     thread, _, errors = started[0]
     thread.join(30)
-    assert [str(error) for error in errors] == ["target canonical not in this stylebook"]
+    # Both give up in the first read after the wait: the one of the capture, or of the merge.
+    expected = "canonical not found" if captured else "target canonical not in this stylebook"
+    assert [str(error) for error in errors] == [expected]
 
 
 def _with_a_late_place(shared: _Shared) -> tuple[int, int, str, str, int, str]:
@@ -2759,6 +2769,7 @@ def test_a_record_of_the_state_before_a_cleanup_waits_for_a_load(
         rows.append(state.source.canonical)
 
     with Session(shared.engine) as loader:
+        hold_place_writes_for_all_organizations(loader)
         lock_boundary_loads(loader)
         thread, pid, errors = shared.start(capture)
         assert shared.wait_until_blocked(thread, pid)

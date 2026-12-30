@@ -39,6 +39,7 @@ from backfield_entities.cleanup.ledger import ActionCaller, record_action
 from backfield_entities.cleanup.redirects import link_redirect_to_action, resolve_canonical
 from backfield_entities.cleanup.runs import require_run
 from backfield_entities.entities.location.merge import GeometryWinner
+from backfield_entities.geo.place_write_lock import hold_place_writes_for_stylebook
 
 OPERATION = "merge"
 ACTIVITY_SOURCE = "cleanup_api"
@@ -172,6 +173,8 @@ def _apply_item(
     reindex: ReindexEntity | None,
 ) -> MergeItemResult:
     """Run one item; the caller rolls back on any exception."""
+    if models.singular == "location":
+        hold_place_writes_for_stylebook(session, stylebook_id)
     blocked = _precheck(session, models, stylebook_id=stylebook_id, run_id=run_id, item=item)
     if blocked is not None:
         return blocked
