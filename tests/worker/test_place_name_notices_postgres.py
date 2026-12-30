@@ -114,6 +114,14 @@ def _learn(room: _Newsroom, number: int = 1) -> None:
     room.run(_Model(_CALIF, _CALIF_CHECK), _CITY, url=_url(number))
 
 
+def _learn_texas(room: _Newsroom) -> None:
+    room.run(
+        _Model({"Dallas, Tex.": ("US-TX", "Tex.")}, {"Tex.": "US-TX"}),
+        ("Dallas, Tex.", "city"),
+        url=_url(99),
+    )
+
+
 def _one_story(room: _Newsroom, number: int = 1) -> None:
     room.run(_Model({"Columbia": ("US-MD", None)}), _COLUMBIA, url=_url(number))
 
@@ -138,9 +146,7 @@ def test_one_spelling_in_twenty_stories_gives_one_message(office: _Office) -> No
 
 def test_two_spellings_that_wait_are_in_one_message(office: _Office) -> None:
     _learn(office.room)
-    office.room.run(
-        _Model({"Dallas, Tex.": ("US-TX", "Tex.")}, {"Tex.": "US-TX"}), ("Dallas, Tex.", "city")
-    )
+    _learn_texas(office.room)
 
     assert office.send() == {"email": 2, "slack": 2}
     for texts in office.messages.values():
@@ -537,7 +543,9 @@ def test_a_sender_that_was_too_slow_stops(office: _Office) -> None:
     _learn(room)
 
     def slow(_text: str) -> SendResult:
-        office.now += SENDER_TURN
+        office.answers.clear()
+        _learn_texas(room)
+        office.now = datetime.now(UTC) + SENDER_TURN + timedelta(minutes=1)
         with Session(room.engine) as session:
             assert store.take_turn(
                 session,
@@ -549,7 +557,9 @@ def test_a_sender_that_was_too_slow_stops(office: _Office) -> None:
         return _OK
 
     office.answers["email"] = slow
-    assert office.send() == {"email": 1, "slack": 1}
+    assert office.send()["email"] == 1
+    [text] = office.messages["email"]
+    assert "Tex." not in text, "the new notice is left to the other sender"
     assert room.sql(
         "SELECT count(*) FROM stylebook_place_name_notice_sender WHERE organization_id = :o"
     ) == [1], "the turn of the other sender stays"
@@ -557,9 +567,7 @@ def test_a_sender_that_was_too_slow_stops(office: _Office) -> None:
 
 def test_one_bad_notice_does_not_stop_the_others(office: _Office) -> None:
     _learn(office.room)
-    office.room.run(
-        _Model({"Dallas, Tex.": ("US-TX", "Tex.")}, {"Tex.": "US-TX"}), ("Dallas, Tex.", "city")
-    )
+    _learn_texas(office.room)
     office.answers["slack"] = lambda text: (
         SendResult(False, "HTTP 400", refused=True) if "Tex." in text else _OK
     )
