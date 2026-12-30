@@ -93,9 +93,13 @@ def lock_location_rows(
     project_id: int,
     fingerprints: Iterable[str],
     external_identities: Iterable[tuple[str, str]],
+    record_ids: Iterable[str] = (),
     street_names: Iterable[str] = (),
 ) -> None:
     """Lock locations matching by identity fingerprint or by (external source, external id).
+
+    ``record_ids`` also locks the places that are linked to these Stylebook records, because an
+    answer of the Stylebook can find a place by its link.
 
     ``street_names`` also locks every street with one of these normalized names, because a street
     that is geocoded again replaces the box on its older rows.
@@ -111,6 +115,9 @@ def lock_location_rows(
         )
         for source, external_id in sorted(set(external_identities))
     )
+    wanted_records = sorted(set(record_ids))
+    if wanted_records:
+        matches.append(col(SubstrateLocation.stylebook_location_canonical_id).in_(wanted_records))
     wanted_streets = sorted(set(street_names))
     if wanted_streets:
         matches.append(

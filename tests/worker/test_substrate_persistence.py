@@ -1560,7 +1560,7 @@ def test_superseded_ingest_disposes_linked_substrate_with_no_remaining_mentions(
         "points": [],
         "needs_review": [],
     }
-    cache_places = {
+    new_places = {
         **region_places,
         "areas": {
             **region_places["areas"],
@@ -1568,9 +1568,9 @@ def test_superseded_ingest_disposes_linked_substrate_with_no_remaining_mentions(
                 {
                     **region_places["areas"]["regions"][0],
                     "geocode": {
-                        "geocode_type": "stylebook",
+                        "geocode_type": "region_llm",
                         "result": {
-                            "id": "stylebook:placeholder",
+                            "id": "region:redline-new",
                             "formatted_address": "Red Line, Chicago, IL",
                             "geometry": CHICAGO_POINT,
                         },
@@ -1615,13 +1615,12 @@ def test_superseded_ingest_disposes_linked_substrate_with_no_remaining_mentions(
         assert cid
         assert old_loc.canonical_link_status == CANONICAL_LINK_LINKED
 
-        cache_places["areas"]["regions"][0]["geocode"]["result"]["id"] = f"stylebook:{cid}"
         _, retired1, disposed1, _ = persist_from_consolidated(
             session,
             project_id=project_id,
             graph_id="graph-red",
             run_id="run-red-b",
-            consolidated={"text": text, "url": url, "places": cache_places},
+            consolidated={"text": text, "url": url, "places": new_places},
             db_output_params={"auto_apply_canonicalization": True, "stylebook_id": sb_id},
         )
         assert retired1 == 1
@@ -1642,7 +1641,7 @@ def test_superseded_ingest_disposes_linked_substrate_with_no_remaining_mentions(
             )
         ).all()
         assert len(linked) == 1
-        assert linked[0].external_id == f"stylebook:{cid}:red-line-chicago-il"
+        assert linked[0].external_id == "region:redline-new"
 
 
 def test_superseded_ingest_keeps_substrate_when_other_stories_still_mention() -> None:

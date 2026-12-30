@@ -156,6 +156,11 @@ A cache answer has the id of the first answer, so Backfield Output finds the pla
 already. It does not change the cache row, or the identity, address, geocoder and shape of that
 place. A row that was answered from a Stylebook record is used only while that record is active.
 
+An answer of the Stylebook has the id of the record. When no saved place has that id, Backfield
+Output looks for a place of the project that is linked to the record and has the same name and
+type. That place keeps its identity and address, so that a later map answer finds it too. Its shape
+follows the usual rules: the answer can replace it, but not when an editor chose it.
+
 The lookup of stored boundaries for areas does not depend on the cache setting. It runs after the
 cache and before external geocoding, and a cached box never replaces its answer (see
 [`boundary-containment.md`](boundary-containment.md#linking-a-place)).
