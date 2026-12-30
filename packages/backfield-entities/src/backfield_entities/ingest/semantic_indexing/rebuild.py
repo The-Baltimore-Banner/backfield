@@ -39,17 +39,18 @@ def request_rebuild(session: Session, *, project_id: int, article_id: int) -> No
     session.add(row(project_id=project_id, article_id=article_id))
 
 
-def waiting_rebuilds(
-    session: Session, project_ids: Iterable[int], *, limit: int = 200
-) -> list[RebuildRequest]:
+def next_waiting_rebuild(
+    session: Session, project_id: int, *, after_id: int
+) -> RebuildRequest | None:
+    """The oldest request of the project with a higher id. So a job tries each of them once."""
     row = SubstrateLocationSearchRebuild
-    rows = session.exec(
-        select(row.id, row.project_id, row.article_id)
-        .where(col(row.project_id).in_(set(project_ids)))
+    found = session.exec(
+        select(row.id, row.article_id)
+        .where(col(row.project_id) == project_id, col(row.id) > after_id)
         .order_by(col(row.id))
-        .limit(limit)
-    ).all()
-    return [RebuildRequest(int(i or 0), int(p), int(a)) for i, p, a in rows]
+        .limit(1)
+    ).first()
+    return None if found is None else RebuildRequest(int(found[0] or 0), project_id, found[1])
 
 
 def finish_rebuild(session: Session, request: RebuildRequest) -> None:

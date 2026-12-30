@@ -176,15 +176,17 @@ def _snapshot(room: _Newsroom) -> dict[str, list[Any]]:
 @pytest.fixture
 def provider(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     """An embedding provider. ``before_answer`` runs while it works."""
-    state = SimpleNamespace(before_answer=None, texts=[])
+    state = SimpleNamespace(before_answer=None, fail_next=False, texts=[])
 
     def answer(_session: Session, *, texts: list[str], **_kwargs: object) -> object:
         state.texts.append(list(texts))
         step, state.before_answer = state.before_answer, None
         if step is not None:
             step()
+        vector, error = ([0.1, 0.2], None) if not state.fail_next else (None, "Broken")
+        state.fail_next = False
         return SimpleNamespace(
-            items=[SimpleNamespace(vector=[0.1, 0.2], error_class=None) for _ in texts],
+            items=[SimpleNamespace(vector=vector, error_class=error) for _ in texts],
             litellm_model="test",
             dimensions=2,
             batch_error=None,
@@ -872,6 +874,28 @@ def test_a_vector_of_an_old_text_is_not_saved(
     summary = job(True)
     assert (summary.status, room.sql(status)) == ("succeeded", ["ready"])
     assert provider.texts[-2:] == [["old"], ["new text"]], "the job starts again"
+
+
+def test_a_job_builds_every_story_that_waits_also_after_one_that_fails(
+    desk: _Desk, provider: SimpleNamespace
+) -> None:
+    urls = [f"https://x.test/{number}" for number in range(4)]
+    desk.room.run(_learn(), _CITY, url=urls[0])
+    for url in urls[1:]:
+        desk.room.run(_Model({}), _CITY, url=url)
+    article_ids = [_index(desk.room, url) for url in urls]
+    desk.undo("calif")
+    waiting = (
+        "SELECT article_id FROM substrate_location_search_rebuild WHERE project_id = :p "
+        "ORDER BY article_id"
+    )
+    assert desk.room.sql(waiting) == sorted(article_ids)
+    assert len(desk.jobs) == 1, "one job for the project"
+
+    provider.fail_next = True
+    assert _rebuild(desk.room) == 3
+    assert desk.room.sql(waiting) == [min(article_ids)]
+    assert _rebuild(desk.room) == 1
 
 
 def test_a_project_without_search_entries_gets_none(desk: _Desk) -> None:

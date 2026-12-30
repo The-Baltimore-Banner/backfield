@@ -10,7 +10,7 @@ from backfield_entities.ingest.semantic_indexing.builders import (
 from backfield_entities.ingest.semantic_indexing.contracts import SemanticBuilderEntityType
 from backfield_entities.ingest.semantic_indexing.rebuild import (
     finish_rebuild,
-    waiting_rebuilds,
+    next_waiting_rebuild,
 )
 from backfield_entities.ingest.semantic_indexing.reindex_contract import SemanticReindexScope
 from backfield_entities.ingest.semantic_indexing.sync import sync_semantic_documents_for_article
@@ -24,8 +24,9 @@ def run_waiting_rebuilds(session: Session, project_id: int) -> int:
 
     A request stays when its entries could not be embedded, and the next job tries it again.
     """
-    ready = 0
-    for request in waiting_rebuilds(session, [project_id]):
+    ready = last_id = 0
+    while (request := next_waiting_rebuild(session, project_id, after_id=last_id)) is not None:
+        last_id = request.id
         result = run_semantic_reindex_for_scope(
             session,
             SemanticReindexScope(
