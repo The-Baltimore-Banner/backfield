@@ -115,7 +115,7 @@ def _send_to(
             if message is None:
                 return accepted
             if now() - started > SEND_WITHIN:
-                continue
+                return accepted  # the next start prepares it again
             result = send(settings, message.text)
             _save(engine, settings, destination, message, result, now())
             if result.accepted:

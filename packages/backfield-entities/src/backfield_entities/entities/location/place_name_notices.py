@@ -71,7 +71,7 @@ def add_answer_notice(session: Session, answer: StylebookPlaceNameAnswer) -> Non
 
 
 def add_review_notice(
-    session: Session, use: SubstratePlaceNameAnswerUse, *, name_key: str
+    session: Session, use: SubstratePlaceNameAnswerUse, *, name_key: str, is_new: bool = True
 ) -> None:
     """Tell about a place that a story save sent to review, unless the editors know it.
 
@@ -79,6 +79,9 @@ def add_review_notice(
     replaced the old places. The editors heard about it already, or, when an editor undid the
     answer, the review is what they asked for. A review that a person solved is over, and a later
     one is new.
+
+    ``is_new`` is False when the story came back to the result of an earlier run. Then the notice
+    only goes back with it.
     """
     from backfield_entities.entities.location.place_name_answers import spelling_key
 
@@ -102,7 +105,8 @@ def add_review_notice(
     readings = _readings(session, [use.answer_id, *(other.answer_id for other in others)])
     earlier = [other for other in others if _same_result(other, use, readings)]
     if earlier:
-        _follow_newest_use(session, [int(other.id or 0) for other in earlier], int(use.id or 0))
+        _follow_use(session, [int(other.id or 0) for other in earlier], int(use.id or 0))
+    if earlier or not is_new:
         return
     organization_id = session.exec(
         select(BackfieldProject.organization_id).where(BackfieldProject.id == use.project_id)
@@ -146,16 +150,18 @@ def _readings(session: Session, answer_ids: Iterable[int | None]) -> dict[int, t
     }
 
 
-def _follow_newest_use(session: Session, old_use_ids: list[int], use_id: int) -> None:
+def _follow_use(session: Session, old_use_ids: list[int], use_id: int) -> None:
     """The notice goes with the place that the story has now, and so do its status and its button.
 
     The link in a message that was sent still works, because a use record is never deleted.
     """
     notice = StylebookPlaceNameNotice
     found = session.exec(
-        select(notice).where(col(notice.use_id).in_(old_use_ids)).order_by(col(notice.id).desc())
+        select(notice)
+        .where(col(notice.use_id).in_([*old_use_ids, use_id]))
+        .order_by(col(notice.id).desc())
     ).first()
-    if found is not None:
+    if found is not None and found.use_id != use_id:
         found.use_id = use_id
         session.add(found)
         session.flush()
@@ -199,6 +205,8 @@ def due_notices(
             col(delivery.status) != NOTICE_SENT,
             col(delivery.next_try_at) <= now,
             or_(
+                # It was due before, so only the time of the next try counts.
+                col(delivery.error).is_not(None),
                 and_(col(notice.kind) == NOTICE_SPELLING, story_is_known),
                 and_(
                     col(notice.kind) != NOTICE_SPELLING,

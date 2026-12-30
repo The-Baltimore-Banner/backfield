@@ -45,6 +45,7 @@ export interface PlaceNameUse {
   state: "waiting" | "solved" | "gone" | null
   answer_id: number | null
   answer_meaning: string | null
+  answer_undone: boolean
   story_meaning: string | null
   spelling_meaning: string | null
   project_name: string

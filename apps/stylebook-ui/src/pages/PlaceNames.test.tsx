@@ -47,6 +47,7 @@ const waiting: PlaceNameUse = {
   state: "waiting",
   answer_id: null,
   answer_meaning: null,
+  answer_undone: false,
   story_meaning: null,
   spelling_meaning: null,
   project_name: "News",

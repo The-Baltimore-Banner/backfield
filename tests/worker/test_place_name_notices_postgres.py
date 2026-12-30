@@ -396,6 +396,44 @@ def test_a_new_text_of_the_story_makes_no_second_review(office: _Office) -> None
     assert office.kinds() == ["story", "review", "story"]
 
 
+def test_a_notice_goes_back_with_a_story_that_goes_back(office: _Office) -> None:
+    for body in ("One Springfield.", "Two Springfield.", "One Springfield."):
+        office.room.run(
+            _Model({"Springfield": "not_sure"}), ("Springfield", "city"), body=body
+        )
+    assert office.kinds() == ["review"]
+    office.send(_TOMORROW)
+    assert "Sentence: “One Springfield.”" in office.messages["email"][0]
+
+
+def test_a_review_says_that_its_answer_was_undone(
+    office: _Office,
+    desk: _Desk,  # noqa: F811
+) -> None:
+    [place] = office.room.extract(_Model(_CALIF, _CALIF_CHECK), _CITY)
+    office.room.save(
+        office.room.entry(place, point=[-76.6, 39.3], admin={"country": "US", "state": "MD"})
+    )
+    office.send()
+    office.messages["email"].clear()
+    # Only the answer: the undo of the page also gives the place another reason.
+    office.room.undo("calif")
+    office.send(_TOMORROW)
+    [text] = office.messages["email"]
+    assert "The AI had read it as California. This answer was undone, and we do not use" in text
+
+
+def test_the_button_works_after_the_daily_time_was_changed(
+    office: _Office, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _one_story(office.room)
+    office.answers["slack"] = lambda _text: _DOWN
+    office.send(_TOMORROW)
+    office.answers.clear()
+    monkeypatch.setenv(conf.DAILY_AT_ENV, (office.now + timedelta(hours=9)).strftime("%H:%M"))
+    assert office.send(RETRY_AFTER[0])["slack"] == 1
+
+
 def test_the_status_goes_with_the_newest_use(
     office: _Office,
     desk: _Desk,  # noqa: F811

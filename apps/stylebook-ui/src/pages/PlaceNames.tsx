@@ -206,7 +206,10 @@ function UseCard({
             {use.spelling_meaning}. We used neither.
           </p>
         ) : use.answer_meaning ? (
-          <p className="mt-1 text-sm">The AI read it as {use.answer_meaning}.</p>
+          <p className="mt-1 text-sm">
+            The AI read it as {use.answer_meaning}.
+            {use.answer_undone ? " This answer was undone, and we do not use it any more." : null}
+          </p>
         ) : null}
         <Story story={use.story} sentence={use.sentence} />
         <p className="mt-1 text-xs text-muted-foreground">
@@ -256,6 +259,17 @@ export default function PlaceNames() {
   const [undoing, setUndoing] = useState<PlaceNameAnswer | null>(null)
   const [version, setVersion] = useState(0)
   const reload = useCallback(() => setVersion((value) => value + 1), [])
+  /** The sender needs a moment, so the state of a message is read twice. */
+  const [sentAt, setSentAt] = useState(0)
+  const reloadAfterSending = useCallback(() => {
+    reload()
+    setSentAt(Date.now())
+  }, [reload])
+  useEffect(() => {
+    if (!sentAt) return
+    const timer = setTimeout(reload, 15_000)
+    return () => clearTimeout(timer)
+  }, [sentAt, reload])
   const listed = loaded?.key === wanted ? loaded : null
   const failed = error?.key === wanted ? error : null
 
@@ -342,7 +356,7 @@ export default function PlaceNames() {
         {listed.view === "unresolved"
           ? listed.items.map((use) => (
               <li key={use.id}>
-                <UseCard use={use} stylebookSlug={stylebookSlug} onSent={reload} />
+                <UseCard use={use} stylebookSlug={stylebookSlug} onSent={reloadAfterSending} />
               </li>
             ))
           : listed.items.map((answer) => (
@@ -352,7 +366,7 @@ export default function PlaceNames() {
                   learning={listed.learning}
                   stylebookSlug={stylebookSlug}
                   onUndo={() => setUndoing(answer)}
-                  onSent={reload}
+                  onSent={reloadAfterSending}
                 />
               </li>
             ))}

@@ -52,7 +52,7 @@ def test_a_story_cannot_start_a_block_of_code() -> None:
 
 def test_a_missing_sentence_shows_the_whole_name() -> None:
     link = _LINK.format(1)
-    name = "Somewhere " * 20 + "End"
+    name = "Somewhere " * 60 + "End"
     entry = _entry(1, "x", StoryInfo("A trip", None), " ", name, "Undo it here:", link)
     assert f"The sentence is not available. The full name is “{name}”." in _one(entry)
 
@@ -79,6 +79,13 @@ def test_the_worst_story_still_fits() -> None:
     text = _one(_make(text=bad, title=bad, url="https://x.test/" + "&" * 580, sentence=bad))
     assert len(text) <= 3900
     assert f"<{_LINK.format(1)}>" in text and "Open the tunnel first." in text
+
+
+def test_the_story_stays_known_when_an_entry_is_shortened() -> None:
+    url = "https://x.test/?" + "&" * 560
+    text = _one(_make(title="", url=url, sentence="&" * 390))
+    assert len(text) <= 3900
+    assert "Story: <https://x.test/?&amp;" in text
 
 
 def test_only_a_web_address_becomes_a_link() -> None:

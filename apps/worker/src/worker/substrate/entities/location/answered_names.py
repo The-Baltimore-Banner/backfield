@@ -440,6 +440,13 @@ class AnsweredNames:
                 .order_by(col(use.id))
             ).first()
             if found is not None:
+                if found.review_reason is not None:
+                    add_review_notice(
+                        self.session,
+                        found,
+                        name_key=spelling_key(found.original_name),
+                        is_new=False,
+                    )
                 return int(found.id or 0)
         row = use(
             **same,

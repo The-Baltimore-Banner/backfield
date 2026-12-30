@@ -26,16 +26,21 @@ logger = logging.getLogger(__name__)
 INTERVAL_S = 180.0
 #: Long enough for a queue that is full for hours. Extra tasks find nothing to send.
 EXPIRES_S = 6 * 3600
+_SHORT_WAITS = {"socket_timeout": 5, "socket_connect_timeout": 5, "max_retries": 0}
 
 
 def start_sender() -> None:
     try:
-        celery_app.send_task(
-            SEND_NOTICES_TASK,
-            queue=os.environ.get("CELERY_QUEUE", "agate"),
-            expires=EXPIRES_S,
-            retry=False,
-        )
+        # A connection of its own, because this runs in the event loop of the consumer. It must not
+        # wait for a Redis that does not answer.
+        with celery_app.connection_for_write(transport_options=_SHORT_WAITS) as connection:
+            celery_app.send_task(
+                SEND_NOTICES_TASK,
+                queue=os.environ.get("CELERY_QUEUE", "agate"),
+                expires=EXPIRES_S,
+                retry=False,
+                connection=connection,
+            )
     except Exception:
         logger.warning("The sender of notices was not started; the next start is soon")
 

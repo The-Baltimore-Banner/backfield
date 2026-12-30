@@ -305,6 +305,7 @@ def test_the_worker_starts_the_sender_on_its_own_queue(
     monkeypatch.setattr(
         celery_app, "send_task", lambda name, **k: started.append((name, k["queue"]))
     )
+    # No Redis here. The connection opens at its first use.
     entries: list[Any] = []
 
     def call_repeatedly(seconds: float, function: Any) -> Any:

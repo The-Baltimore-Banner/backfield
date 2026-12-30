@@ -20,5 +20,6 @@ export function wantedPathInOrganization(state: unknown, organizationSlug: strin
   const base = `/org/${encodeURIComponent(organizationSlug)}`
   const page = wantedPath(state)
   if (!page.startsWith("/org/")) return `${base}${page}`
-  return page.startsWith(`${base}/`) ? page : `${base}/`
+  const isTheSame = page.startsWith(base) && /^(?:[/?]|$)/.test(page.slice(base.length))
+  return isTheSame ? page : `${base}/`
 }

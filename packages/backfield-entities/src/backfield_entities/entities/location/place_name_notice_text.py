@@ -8,7 +8,7 @@ characters are escaped, so that a story cannot call people or hide a link.
 from __future__ import annotations
 
 import re
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, replace
 from urllib.parse import quote, urlsplit
 
@@ -34,7 +34,7 @@ SLACK_CHARACTERS = 3900
 #: SNS takes 256 KB with everything around the text.
 EMAIL_BYTES = 200_000
 
-_NAME, _TITLE, _SENTENCE, _URL = 150, 200, 400, 600
+_NAME, _FULL_NAME, _TITLE, _SENTENCE, _URL = 150, 1000, 200, 400, 600
 
 
 @dataclass(frozen=True)
@@ -120,7 +120,7 @@ def _entry(
         story_url=url,
         sentence=f"Sentence: “{words}”"
         if words
-        else f"The sentence is not available. The full name is “{_short(full_name, _SENTENCE)}”.",
+        else f"The sentence is not available. The full name is “{_short(full_name, _FULL_NAME)}”.",
         action=action,
         link=link,
     )
@@ -165,6 +165,8 @@ def _review_text(use: UseInfo) -> str:
         )
     elif use.answer_meaning:
         text += f" The AI had read it as {use.answer_meaning}."
+        if use.answer_undone:
+            text += " This answer was undone, and we do not use it any more."
     if use.state == "solved":
         text += " Somebody solved this already."
     elif use.state == "gone":
@@ -266,6 +268,19 @@ def _written(entry: Entry, style: Style) -> str:
     )
 
 
+def _shorter(entry: Entry) -> Iterator[Entry]:
+    """For an entry that fills a message alone, because its characters are escaped.
+
+    The link to the page always stays, and the story stays known as long as it can.
+    """
+    entry = replace(entry, sentence=_short(entry.sentence, 60))
+    yield entry
+    entry = replace(entry, text=_short(entry.text, 500), story=_short(entry.story, 60))
+    yield entry
+    story = entry.story or "The address of the story is too long to show."
+    yield replace(entry, story=story, story_url=None)
+
+
 def compose(entries: Sequence[Entry], *, style: Style, link_help: str) -> list[Message]:
     """All entries, in as few messages as the limit allows. Every entry is in one message."""
     first = "Backfield has news about how it reads place names in stories."
@@ -279,18 +294,10 @@ def compose(entries: Sequence[Entry], *, style: Style, link_help: str) -> list[M
     parts: list[str] = []
     for entry in entries:
         part = _written(entry, style)
-        if style.size(text_of([part])) > style.limit:
-            # Escaped characters can make it longer. The link to the page always stays.
-            part = _written(
-                replace(
-                    entry,
-                    text=_short(entry.text, 500),
-                    story=_short(entry.story, 60),
-                    story_url=None,
-                    sentence=_short(entry.sentence, 60),
-                ),
-                style,
-            )
+        for shorter in _shorter(entry):
+            if style.size(text_of([part])) <= style.limit:
+                break
+            part = _written(shorter, style)
         if parts and style.size(text_of([*parts, part])) > style.limit:
             messages.append(Message(tuple(ids), text_of(parts)))
             ids, parts = [], []

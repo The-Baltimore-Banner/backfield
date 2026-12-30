@@ -102,6 +102,7 @@ class UseInfo:
     #: The answer that was used, and the two readings of the model when they did not agree.
     answer_id: int | None
     answer_meaning: str | None
+    answer_undone: bool
     story_meaning: str | None
     spelling_meaning: str | None
     project_name: str
@@ -429,6 +430,7 @@ def _uses(session: Session, organization_id: int, ids: Iterable[int | None]) -> 
                 state=_state(live) if row.review_reason else None,
                 answer_id=row.answer_id,
                 answer_meaning=names.of(used.code, county_state) if used is not None else None,
+                answer_undone=used is not None and used.status == PLACE_ANSWER_UNDONE,
                 story_meaning=names.optional(row.story_code) if disagreed else None,
                 spelling_meaning=names.optional(row.spelling_code) if disagreed else None,
                 project_name=project.name,
