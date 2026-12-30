@@ -16,7 +16,13 @@ from agate_utils.geocoding.provider_health import (
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field, model_validator
 
 from .agent import run_advanced_geocoding_agent
-from .location_limits import location_needs_review_entry, split_locations_for_geocoding
+from .location_limits import (
+    has_place_name_fallback,
+    location_needs_review_entry,
+    place_name_is_unresolved,
+    split_locations_for_geocoding,
+    unresolved_name_review_entry,
+)
 from .place_dedupe import deduplicate_consolidated_places
 
 logger = logging.getLogger(__name__)
@@ -338,6 +344,10 @@ async def _run_geocode_agent_pipeline_tracked(
         )
     ]
 
+    # A place whose name nobody could complete has no state to look in. It goes to review as it is.
+    unresolved_names = [loc for loc in filtered_locations if place_name_is_unresolved(loc)]
+    filtered_locations = [loc for loc in filtered_locations if not place_name_is_unresolved(loc)]
+
     if unsupported_locations:
         _pipe_log(
             "Moving %s location(s) with unsupported types to needs_review",
@@ -428,6 +438,10 @@ async def _run_geocode_agent_pipeline_tracked(
             )
         )
 
+    all_consolidated_places["needs_review"].extend(
+        unresolved_name_review_entry(loc) for loc in unresolved_names
+    )
+
     # Track processing stats
     start_time = time.time()
     processed_count = 0
@@ -469,6 +483,8 @@ async def _run_geocode_agent_pipeline_tracked(
         """
         location_info = loc.get("location", {})
         location_name = location_info.get("full", "")
+        # The cache can have an answer for the same words with another state.
+        use_cache = params.useCache and not has_place_name_fallback(loc)
 
         try:
             _pipe_log(
@@ -501,14 +517,15 @@ async def _run_geocode_agent_pipeline_tracked(
                     brave_search_api_key=brave_search_api_key,
                     geocodio_api_key=geocodio_api_key,
                     openai_api_key=openai_api_key,
-                    use_cache=params.useCache,
+                    use_cache=use_cache,
                     stylebook_api_url=stylebook_api_url,
                     project_slug=project_slug,
                     organization_id=organization_id,
                     service_api_token=service_api_token,
-                    cache_resolve=cache_resolve,
-                    geocode_cache_bundle=cache_bundle,
+                    cache_resolve=cache_resolve if use_cache else None,
+                    geocode_cache_bundle=cache_bundle if use_cache else None,
                     boundary_lookup=boundary_lookup,
+                    record_geocoder_admin=bool(meta.get("record_geocoder_admin")),
                     use_cache_llm_ambiguous_sanity=params.useCacheLlmAdjudication,
                     use_cache_llm_miss_recall=params.useCacheLlmAdjudicationOnMissRecall,
                     evaluation_llm_model=eval_lm_model,
@@ -623,14 +640,16 @@ async def _run_geocode_agent_pipeline_tracked(
                         existing_ids = {
                             item.get("id")
                             for item in all_consolidated_places["areas"][area_type]
-                            if item.get("id")
+                            if item.get("id") and not has_place_name_fallback(item)
                         }
 
                         # Only add items that don't already exist
                         for item in places["areas"][area_type]:
-                            if item.get("id") not in existing_ids:
+                            # An answered name keeps its own entry: the save must know it.
+                            if item.get("id") not in existing_ids or has_place_name_fallback(item):
                                 all_consolidated_places["areas"][area_type].append(item)
-                                existing_ids.add(item.get("id"))
+                                if not has_place_name_fallback(item):
+                                    existing_ids.add(item.get("id"))
 
                 if places.get("points"):
                     all_consolidated_places["points"].extend(places["points"])
@@ -699,7 +718,12 @@ class GeocodeAgent:
         params: GeocodeAgentParams,
         ctx: AgateEnvContext,
     ) -> GeocodeAgentOutput:
-        from .runner import attach_boundary_lookup, attach_geocode_cache_bundle, geocode_db_slots
+        from .runner import (
+            attach_boundary_lookup,
+            attach_geocode_cache_bundle,
+            attach_geocoder_admin_setting,
+            geocode_db_slots,
+        )
 
         db_slots = geocode_db_slots()
         attach_geocode_cache_bundle(
@@ -709,4 +733,5 @@ class GeocodeAgent:
             db_slots=db_slots,
         )
         attach_boundary_lookup(ctx, db_slots=db_slots)
+        attach_geocoder_admin_setting(ctx, db_slots=db_slots)
         return await run_geocode_agent_pipeline(inp, params, ctx)

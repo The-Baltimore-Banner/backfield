@@ -153,6 +153,27 @@ def attach_boundary_lookup(
     ctx.metadata["boundary_lookup"] = look_up
 
 
+def attach_geocoder_admin_setting(
+    ctx: AgateEnvContext, *, db_slots: threading.BoundedSemaphore
+) -> None:
+    """Keep the geocoder's state and country only for an organization with the name fallback on."""
+    from agate_runtime.run_execution import current_project_id
+    from backfield_entities.entities.location.place_name_answers import (
+        fallback_is_on_for_project,
+        fallback_organization_slug,
+    )
+
+    project_id = current_project_id()
+    if project_id is None or not fallback_organization_slug():
+        return
+
+    from backfield_db.session import get_engine
+    from sqlmodel import Session
+
+    with db_slots, Session(get_engine()) as session:
+        ctx.metadata["record_geocoder_admin"] = fallback_is_on_for_project(session, project_id)
+
+
 def attach_geocode_cache_bundle(
     ctx: AgateEnvContext,
     *,

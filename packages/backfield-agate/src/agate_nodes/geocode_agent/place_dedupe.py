@@ -9,6 +9,8 @@ import unicodedata
 from dataclasses import dataclass
 from typing import Any
 
+from .location_limits import has_place_name_fallback
+
 _NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
 _POINT_TYPES = frozenset({"address", "place", "point"})
 _AREA_BUCKETS = ("states", "counties", "cities", "neighborhoods", "regions", "other")
@@ -123,6 +125,9 @@ def _same_place(left: _RetainedPlace, right: _RetainedPlace) -> bool:
     if _type_family(left.entry) != _type_family(right.entry):
         return False
     if not _jurisdictions_compatible(left.entry, right.entry):
+        return False
+    if has_place_name_fallback(left.entry) or has_place_name_fallback(right.entry):
+        # The save finds one place for both, and it must know each name that led there.
         return False
 
     if _type_family(left.entry) not in _POINT_TYPES:

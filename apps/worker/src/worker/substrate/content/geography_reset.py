@@ -8,6 +8,7 @@ from backfield_db import SubstrateLocationMention
 from sqlmodel import Session, col, select
 
 from worker.substrate.content.geography_guard import places_of_article
+from worker.substrate.entities.location.mention_sources import clear_mention_sources
 from worker.substrate.entities.location.mentions import (
     dispose_orphan_substrates_after_retired_mentions,
     mention_is_from_an_editor,
@@ -71,6 +72,7 @@ def replace_machine_geography_for_article(
         if not mention.deleted:
             cleared_location_ids.add(int(mention.location_id))
             suppress_system_occurrences(session, mention_id=int(mention.id))  # type: ignore[arg-type]
+            clear_mention_sources(session, int(mention.id))  # type: ignore[arg-type]
         mention.deleted = True
         session.add(mention)
         affected_location_ids.add(int(mention.location_id))

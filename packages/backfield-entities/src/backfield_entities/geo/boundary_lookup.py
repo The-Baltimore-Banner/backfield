@@ -300,6 +300,33 @@ def find_place_boundary(
     )
 
 
+class CountyUnit(BaseModel):
+    """A county of a state. ``code`` is its id in the source, such as the Census GEOID."""
+
+    code: str
+    name: str
+    boundary_id: int
+
+
+def find_counties(
+    session: Session, *, organization_id: int, state_name: str
+) -> tuple[CountyUnit, ...]:
+    """The counties of a state that the organization can see. Empty when none are stored."""
+    state = _find_state(session, organization_id, state_name)
+    if state is None:
+        return ()
+    units = _visible_units(session, organization_id, (UNIT_COUNTY,), inside_id=state.id)
+    return tuple(
+        CountyUnit(code=unit.external_id, name=unit.name, boundary_id=unit.id) for unit in units
+    )
+
+
+def county_is_listed(counties: Iterable[CountyUnit], name: str) -> bool:
+    """True when the name is one of these counties, by the rules of ``find_place_boundary``."""
+    units = [_Unit(c.boundary_id, UNIT_COUNTY, c.code, c.name, "") for c in counties]
+    return bool(_match_counties(units, name))
+
+
 def find_project_place_boundary(
     session: Session,
     *,

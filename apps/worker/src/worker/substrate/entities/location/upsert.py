@@ -9,6 +9,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
+from uuid import uuid4
 
 from backfield_db import BackfieldBoundary, SubstrateLocation, SubstrateLocationCache
 from backfield_entities.entities.location.geometry_apply import (
@@ -50,6 +51,9 @@ logger = logging.getLogger(__name__)
 
 # Consolidated place payload key from GeocodeAgent (ignored by geometry/canonical logic).
 _AGATE_GEOCODE_ROUTER_AUDIT_KEY = "agate_geocode_router_audit"
+
+# The state and the country that the geocoder gave for its point, with that point.
+GEOCODER_ADMIN_KEY = "geocoder_admin"
 
 # Fine-grained POIs sharing one Stylebook canonical still get distinct substrate rows.
 _FINE_GRAINED_LOCATION_TYPES_DISAMBIGUATE_BY_NAME = frozenset(
@@ -111,6 +115,9 @@ def _place_extract_persist_fields_from_entry(entry: dict[str, Any]) -> dict[str,
     comps = entry.get("components")
     if isinstance(comps, dict):
         out["place_extract_components"] = comps
+    _geocode_type, result = _geocode_meta_from_entry(entry)
+    if result and isinstance(result.get("admin"), dict):
+        out[GEOCODER_ADMIN_KEY] = result["admin"]
     kind = entry.get("address_place_kind")
     if isinstance(kind, str) and kind.strip():
         out["address_place_kind"] = kind.strip().lower()
@@ -1316,3 +1323,81 @@ def _upsert_location(
             location_type=location_type_str,
         )
     return LocationUpsertResult(location=loc, created=False, updated=True)
+
+
+def add_location_of_answered_name(
+    session: Session,
+    *,
+    project_id: int,
+    entry: dict[str, Any],
+    run_id: str,
+    graph_id: str,
+) -> SubstrateLocation:
+    """Add a new place row for an entry. It changes no other row, and it writes no cache row.
+
+    The row gets the identity that the same entry has without an answer, so that later stories
+    find it. When another row has that identity already, the new row gets one of its own. The
+    caller holds the lock of the organization, so nobody can take the identity in between.
+    """
+    fields = _location_fields_for_entry(project_id=project_id, bucket="points", entry=entry)
+    if fields is None:
+        raise ValueError("a place needs a name")
+    details = {
+        "graph_id": graph_id,
+        "run_id": run_id,
+        "raw_entry_id": _raw_entry_id_for_source_details(entry, display_name=fields.display_name),
+        **_place_extract_persist_fields_from_entry(entry),
+    }
+    geometry_json, geometry_type = fields.geometry_json, fields.geometry_type_str
+    h3_cell, h3_resolution = fields.h3_cell, fields.h3_resolution
+    boundary_id, geometry_kind = fields.boundary_id, fields.geometry_kind
+    if boundary_id is not None:
+        outline = visible_boundary_geometry(session, project_id=project_id, boundary_id=boundary_id)
+        geometry_json = None
+        geometry_type = str(outline["type"]) if outline is not None else None
+        h3_cell, h3_resolution = _h3_parts_from_geometry(outline)
+        geometry_kind = GEOMETRY_KIND_BOUNDARY
+        if outline is None:
+            boundary_id = geometry_kind = None
+            details[DISPOSITION_KEY] = OUTLINE_GONE_BEFORE_SAVE
+
+    external_source, external_id = fields.external_source, fields.external_id
+    fingerprint = fields.fingerprint
+    taken = _fetch_substrate_location_after_unique_violation(
+        session,
+        project_id=project_id,
+        external_source=external_source,
+        external_id=external_id,
+        identity_fingerprint=fingerprint,
+    )
+    if taken is not None:
+        external_source = external_id = None
+        fingerprint = _sha256_hex(f"answered-name:{project_id}:{fingerprint}:{uuid4().hex}")
+    has_shape = geometry_json is not None or boundary_id is not None
+    location = SubstrateLocation(
+        project_id=project_id,
+        name=fields.display_name,
+        normalized_name=fields.normalized,
+        location_type=fields.location_type_str,
+        status="resolved" if fields.geocode_result and has_shape else "provisional",
+        external_source=external_source,
+        external_id=external_id,
+        identity_fingerprint=fingerprint,
+        geocode_type=fields.geocode_type,
+        geocode_layer=fields.geocode_layer,
+        geometry_kind=geometry_kind,
+        boundary_id=boundary_id,
+        formatted_address=fields.formatted_address,
+        source_kind="agate_geocode",
+        source_details_json=details,
+        geometry=geometry_bind_value(session, geometry_json) if geometry_json else None,
+        geometry_type=geometry_type,
+        geometry_json=geometry_json,
+        h3_cell=h3_cell,
+        h3_resolution=h3_resolution,
+        geocode_router_audit_json=_router_audit_from_place_entry(entry),
+        added_by_place_answer=True,
+    )
+    session.add(location)
+    session.flush()
+    return location

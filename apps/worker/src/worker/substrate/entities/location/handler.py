@@ -7,7 +7,7 @@ import logging
 from dataclasses import dataclass, replace
 from typing import Any
 
-from backfield_db import SubstrateLocation, SubstrateLocationMention
+from backfield_db import BackfieldProject, SubstrateLocation, SubstrateLocationMention
 from backfield_entities.canonical.link import CANONICAL_LINK_PENDING, CANONICAL_LINK_UNLINKED
 from backfield_entities.canonical.link_commit_gate import (
     retain_link_after_veto,
@@ -19,11 +19,13 @@ from backfield_entities.entities.location.persist import (
     apply_canonical_persist_plan_review_only,
     refresh_aliases_for_linked_location,
 )
+from backfield_entities.entities.location.place_name_answers import fallback_of_entry
 from backfield_entities.entities.location.policy import (
     decide_location_canonical_persist_plan,
     plan_requires_llm_canonical_adjudication,
 )
 from backfield_entities.geo.boundary_lock import hold_boundary_shapes
+from backfield_entities.geo.place_write_lock import hold_place_writes_for_project
 from sqlmodel import Session, col, select
 
 from worker.substrate.canonical.adjudication import (
@@ -33,6 +35,12 @@ from worker.substrate.canonical.adjudication import (
     run_location_adjudication_llm,
 )
 from worker.substrate.canonical.model_answers import ModelQuestion, answers_from_model
+from worker.substrate.entities.location.answered_names import AnsweredNames
+from worker.substrate.entities.location.mention_sources import (
+    MentionSource,
+    SourcesOfRun,
+    clear_sources_of_unnamed_places,
+)
 from worker.substrate.entities.location.mentions import (
     _upsert_mention_and_occurrence,
     demote_container_mentions_for_article,
@@ -40,6 +48,7 @@ from worker.substrate.entities.location.mentions import (
     retire_stale_article_mentions_for_rerun,
 )
 from worker.substrate.entities.location.upsert import (
+    _display_name_for_place_entry,
     _iter_place_entries,
     _upsert_location,
     location_identities_for_entries,
@@ -88,6 +97,14 @@ def _location_identity_matches_snapshot(
     )
 
 
+def _organization_id(session: Session, project_id: int) -> int:
+    return int(
+        session.exec(
+            select(BackfieldProject.organization_id).where(BackfieldProject.id == project_id)
+        ).one()
+    )
+
+
 def _active_mention_for_article_location(
     session: Session,
     *,
@@ -115,6 +132,7 @@ def _apply_location_plan_and_mention(
     bucket: str,
     entry: dict[str, Any],
     plan: CanonicalPersistPlan,
+    keep_occurrences: bool = False,
 ) -> None:
     if ctx.stylebook_id is None:
         return
@@ -146,6 +164,7 @@ def _apply_location_plan_and_mention(
         graph_id=ctx.graph_id,
         bucket=bucket,
         preserve_editor_changes=ctx.policy == "smart_merge",
+        keep_occurrences=keep_occurrences,
     )
 
 
@@ -183,6 +202,7 @@ class LocationPersistHandler:
             return adj_model, adj_config_id
 
         # Again here, because another domain can have committed since the persist began.
+        hold_place_writes_for_project(session, ctx.project_id)
         hold_boundary_shapes(session)
         fingerprints, external_identities = location_identities_for_entries(
             project_id=ctx.project_id, entries=_iter_place_entries(places)
@@ -194,7 +214,15 @@ class LocationPersistHandler:
             external_identities=external_identities,
             street_names=replaced_street_names(_iter_place_entries(places)),
         )
+        sources = SourcesOfRun()
+        answered: list[tuple[str, dict[str, Any]]] = []
+        answered_location_ids: frozenset[int] = frozenset()
+        #: The places whose mention this first part of the save has written.
+        saved_mentions: set[int] = set()
         for bucket, entry in _iter_place_entries(places):
+            if fallback_of_entry(entry) is not None:
+                answered.append((bucket, entry))
+                continue
             upserted = _upsert_location(
                 session,
                 project_id=ctx.project_id,
@@ -207,6 +235,10 @@ class LocationPersistHandler:
             if upserted is None:
                 continue
             loc = upserted.location
+            sources.add(
+                int(loc.id),
+                MentionSource(_display_name_for_place_entry(entry), str(entry.get("type") or "")),
+            )
             active_mention = _active_mention_for_article_location(
                 session,
                 article_id=int(ctx.article_id),
@@ -268,6 +300,7 @@ class LocationPersistHandler:
                         bucket=bucket,
                         preserve_editor_changes=policy == "smart_merge",
                     )
+                    saved_mentions.add(int(loc.id))
                     continue
                 logger.warning(
                     "Linked location id=%s fails commit gate (%s); clearing FK and re-planning",
@@ -320,6 +353,7 @@ class LocationPersistHandler:
                     entry=entry,
                     plan=plan,
                 )
+                saved_mentions.add(int(loc.id))
             elif loc.stylebook_location_canonical_id is None:
                 loc.canonical_link_status = CANONICAL_LINK_UNLINKED
                 session.add(loc)
@@ -334,6 +368,7 @@ class LocationPersistHandler:
                     bucket=bucket,
                     preserve_editor_changes=policy == "smart_merge",
                 )
+                saved_mentions.add(int(loc.id))
             else:
                 _upsert_mention_and_occurrence(
                     session,
@@ -346,6 +381,32 @@ class LocationPersistHandler:
                     bucket=bucket,
                     preserve_editor_changes=policy == "smart_merge",
                 )
+                saved_mentions.add(int(loc.id))
+
+        if answered:
+            # In this transaction, and before a question to a model commits it: a place that an
+            # answer added is never without its mention and its use record.
+            names = AnsweredNames(
+                session,
+                ctx,
+                organization_id=_organization_id(session, ctx.project_id),
+                sources=sources,
+                touched_location_ids=touched_location_ids,
+                saved_mentions=saved_mentions,
+            )
+            for bucket, entry in answered:
+                names.save(bucket, entry)
+            answered_location_ids = frozenset(names.location_ids)
+            added += names.result.added
+            updated += names.result.updated
+            skipped += names.result.skipped
+        # A mention that waits for a model gets its sources when it is saved.
+        waiting = {item.location_id for item in pending_adjudication} - saved_mentions
+        sources.save(
+            session,
+            article_id=int(ctx.article_id),
+            location_ids=touched_location_ids - waiting,
+        )
 
         if pending_adjudication:
             llm_results = answers_from_model(
@@ -364,7 +425,8 @@ class LocationPersistHandler:
                     for item in pending_adjudication
                 ],
             )
-            # A commit released this lock too. Take it before the rows are locked again.
+            # A commit released these locks too. Take them before the rows are locked again.
+            hold_place_writes_for_project(session, ctx.project_id)
             hold_boundary_shapes(session)
             applied = relock_in_id_order(
                 session,
@@ -413,7 +475,13 @@ class LocationPersistHandler:
                     bucket=item.bucket,
                     entry=item.entry,
                     plan=plan,
+                    keep_occurrences=item.location_id in answered_location_ids,
                 )
+            sources.save(
+                session,
+                article_id=int(ctx.article_id),
+                location_ids=waiting,
+            )
 
         retired_mentions = 0
         substrates_disposed = 0
@@ -438,6 +506,14 @@ class LocationPersistHandler:
                     retired_mentions,
                     substrates_disposed,
                 )
+
+        # A normal run with no places keeps the old ones, and then also their sources.
+        if policy == "replace" or (policy == "smart_merge" and touched_location_ids):
+            clear_sources_of_unnamed_places(
+                session,
+                article_id=int(ctx.article_id),
+                named_location_ids=touched_location_ids,
+            )
 
         # Every live mention for this article now exists and stale ones are gone,
         # so this is the first point where "does it contain the story's own

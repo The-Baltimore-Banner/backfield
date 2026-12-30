@@ -19,6 +19,7 @@ from sqlalchemy import (
     Text,
     UniqueConstraint,
     func,
+    text,
 )
 from sqlmodel import Field, SQLModel
 
@@ -191,6 +192,10 @@ class SubstrateLocation(SQLModel, table=True):
         default=None,
         sa_column=Column(JSONB_ON_POSTGRES, nullable=True),
     )
+    # Added because of a saved place name answer. Nothing clears it: see place_answer_models.
+    added_by_place_answer: bool = Field(
+        default=False, sa_column=Column(Boolean, nullable=False, server_default=text("false"))
+    )
     created_at: datetime = Field(
         sa_column=Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
     )
@@ -254,6 +259,10 @@ class SubstrateLocationMention(SQLModel, table=True):
     source_details_json: dict | None = Field(
         default=None,
         sa_column=Column(JSON, nullable=True),
+    )
+    # Added because of a saved place name answer. Nothing clears it: see place_answer_models.
+    added_by_place_answer: bool = Field(
+        default=False, sa_column=Column(Boolean, nullable=False, server_default=text("false"))
     )
     created_at: datetime = Field(
         sa_column=Column(DateTime(timezone=True), server_default=func.now(), nullable=False)

@@ -380,6 +380,14 @@ Fleet-wide geocoder HTTP concurrency (Redis slots; `0` disables that provider's 
 - `GEOCODE_MAX_CONCURRENT`: per-article GeocodeAgent fan-out; default **10**
 - `GEOCODE_DB_MAX_CONCURRENT`: Stylebook cache lookups holding a DB connection at once; default 1
 
+Place names that the rules cannot read (see
+[place name fallback](../architecture/place-name-fallback.md)):
+
+- `BACKFIELD_PLACE_NAME_FALLBACK_ORGANIZATION`: the slug of the one organization whose stories may
+  ask a model. Default: empty, so nobody asks. Set it on the worker. Use it only for tests and
+  development until editors can see and undo the answers. While it is off, an undone answer still
+  sends its place to review.
+
 Pelias:
 
 - `PELIAS_BASE_URL`: Pelias API base URL, for example `http://localhost:4000/v1` for a local

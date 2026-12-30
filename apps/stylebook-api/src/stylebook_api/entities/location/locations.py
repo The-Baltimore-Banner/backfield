@@ -24,10 +24,12 @@ from backfield_entities.entities.linking.substrate_actions import (
     unlink_substrate_from_canonical,
 )
 from backfield_entities.entities.location.geometry_apply import save_edited_place_geometry
+from backfield_entities.entities.location.place_name_reviews import mark_place_name_solved
 from backfield_entities.entities.location.types import PLACE_EXTRACT_LOCATION_TYPES
 from backfield_entities.geo.boundary_lock import hold_boundary_shapes, lock_shapes
 from backfield_entities.geo.geometry_bind import GeometryBindError
 from backfield_entities.geo.place_shape import place_shape, place_shapes
+from backfield_entities.geo.place_write_lock import hold_place_writes
 from backfield_entities.ingest.semantic_indexing.reindex import (
     location_patch_affects_semantic_index,
 )
@@ -406,6 +408,7 @@ def unlink_substrate_from_canonical_route(
 ) -> UnlinkCanonicalResponse:
     proj = _project_by_slug(session, project_slug)
     require_project_access(session, auth, int(proj.id))
+    hold_place_writes(session, organization_id=int(proj.organization_id))
     stylebook_id = _require_stylebook_id(session, proj, stylebook_slug)
     loc = session.get(SubstrateLocation, location_id)
     if loc is None or int(loc.project_id) != int(proj.id):
@@ -446,6 +449,7 @@ def link_substrate_to_canonical_route(
 ) -> LinkCanonicalResponse:
     proj = _project_by_slug(session, project_slug)
     require_project_access(session, auth, int(proj.id))
+    hold_place_writes(session, organization_id=int(proj.organization_id))
     stylebook_id = _require_stylebook_id(session, proj, stylebook_slug)
     loc = session.get(SubstrateLocation, location_id)
     if loc is None or int(loc.project_id) != int(proj.id):
@@ -472,6 +476,7 @@ def link_substrate_to_canonical_route(
         if "not in this stylebook" in msg:
             raise HTTPException(status_code=400, detail=msg) from e
         raise HTTPException(status_code=409, detail=msg) from e
+    mark_place_name_solved(session, loc)
     session.commit()
     enqueue_semantic_reindex_for_entity(
         session,
@@ -495,6 +500,7 @@ def create_location_from_article_evidence(
     """Create a saved place from a manually selected article passage."""
     proj = _project_by_slug(session, project_slug)
     require_project_access(session, auth, int(proj.id))
+    hold_place_writes(session, organization_id=int(proj.organization_id))
 
     label = body.label.strip()
     location_type = body.location_type.strip()
@@ -607,9 +613,11 @@ def patch_location(
 ) -> LocationResponse:
     proj = _project_by_slug(session, project_slug)
     require_project_access(session, auth, int(proj.id))
+    hold_place_writes(session, organization_id=int(proj.organization_id))
     loc = session.get(SubstrateLocation, location_id)
     if loc is None or int(loc.project_id) != int(proj.id):
         raise HTTPException(status_code=404, detail="Location not found")
+    before = (loc.name, loc.location_type, loc.formatted_address, loc.status)
     if body.name is not None:
         loc.name = body.name.strip()
         loc.normalized_name = _normalize_name(body.name)
@@ -619,6 +627,8 @@ def patch_location(
         loc.formatted_address = body.formatted_address
     if body.status is not None:
         loc.status = _map_incoming_status(body.status) or body.status
+    if (loc.name, loc.location_type, loc.formatted_address, loc.status) != before:
+        mark_place_name_solved(session, loc)
     session.add(loc)
     session.commit()
     if location_patch_affects_semantic_index(body):
@@ -645,6 +655,7 @@ def patch_location_geometry(
 ) -> LocationResponse:
     proj = _project_by_slug(session, project_slug)
     require_project_access(session, auth, int(proj.id))
+    hold_place_writes(session, organization_id=int(proj.organization_id))
     loc = session.get(SubstrateLocation, location_id)
     if loc is None or int(loc.project_id) != int(proj.id):
         raise HTTPException(status_code=404, detail="Location not found")
@@ -653,6 +664,7 @@ def patch_location_geometry(
         save_edited_place_geometry(session, loc, body.geometry_json)
     except GeometryBindError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    mark_place_name_solved(session, loc)
     loc.updated_at = datetime.now(UTC)
     session.add(loc)
     session.commit()
@@ -681,6 +693,7 @@ def delete_location(
 ) -> dict[str, Any]:
     proj = _project_by_slug(session, project_slug)
     require_project_access(session, auth, int(proj.id))
+    hold_place_writes(session, organization_id=int(proj.organization_id))
     loc = session.get(SubstrateLocation, location_id)
     if loc is None or int(loc.project_id) != int(proj.id):
         raise HTTPException(status_code=404, detail="Location not found")
@@ -918,6 +931,7 @@ def replace_location_mention_occurrences(
     """Replace all active mention occurrences for one article+location (Agate Review)."""
     proj = _project_by_slug(session, project_slug)
     require_project_access(session, auth, int(proj.id))
+    hold_place_writes(session, organization_id=int(proj.organization_id))
     loc = session.get(SubstrateLocation, location_id)
     if loc is None or int(loc.project_id) != int(proj.id):
         raise HTTPException(status_code=404, detail="Location not found")

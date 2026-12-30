@@ -39,9 +39,11 @@ from agate_nodes.extraction.shared_llm import (
     extract_reasoning_effort,
     llm_attempt_timeout,
     model_config_id_from_params,
+    node_deadline_monotonic,
     preflight_unchunked_prompt,
     resolve_extract_litellm_model,
 )
+from agate_nodes.place_extract.answer_runner import place_name_answers_for_run
 from agate_nodes.place_extract.article_context import extract_article_context
 from agate_nodes.place_extract.compact_array_parse import (
     is_compact_array_entry,
@@ -52,6 +54,7 @@ from agate_nodes.place_extract.compact_expand import expand_compact_entry
 from agate_nodes.place_extract.compact_prompt import COMPACT_OUTPUT_INSTRUCTIONS
 from agate_nodes.place_extract.legacy_prompts import LEGACY_PLACE_PROMPT_FINGERPRINTS
 from agate_nodes.place_extract.llm_location_parse import place_from_llm_location_entry
+from agate_nodes.place_extract.name_fallback import fill_missing_parts
 from agate_nodes.place_extract.place_schemas import Place
 from agate_nodes.place_extract.prompt_template import (
     resolve_place_extract_prompt,
@@ -441,6 +444,53 @@ class PlaceExtractNode:
 
         return PlaceExtractOutput(**strip_transient_chunk_keys(output_data))
 
+    async def _fill_missing_parts(
+        self,
+        locations: list[dict[str, Any]],
+        *,
+        text: str,
+        flattened_input: dict[str, Any],
+        params: PlaceExtractParams,
+        ctx: AgateEnvContext,
+        model: str,
+        start_time: float,
+    ) -> list[dict[str, Any]]:
+        """Ask for the state, country, or county of each name that the rules could not read."""
+
+        def ask(prompt: str, system_message: str) -> str:
+            return call_llm(
+                prompt=prompt,
+                model=model,
+                system_message=system_message,
+                force_json=True,
+                temperature=0.0,
+                max_retries=2,
+                timeout=40.0,
+                openai_api_key=ctx.get_api_key("OPENAI_API_KEY"),
+                anthropic_api_key=ctx.get_api_key("ANTHROPIC_API_KEY"),
+                gemini_api_key=ctx.get_api_key("GEMINI_API_KEY"),
+                openrouter_api_key=ctx.get_api_key("OPENROUTER_API_KEY"),
+                azure_api_key=ctx.get_api_key("AZURE_API_KEY"),
+                azure_api_base=ctx.get_api_key("AZURE_API_BASE"),
+                # The project's own instructions are for the extraction. An empty text keeps
+                # them out, and None would bring them in.
+                project_system_prompt="",
+                model_config_id=model_config_id_from_params(params),
+                reasoning_effort=extract_reasoning_effort(model),
+            )
+
+        answers = await asyncio.to_thread(
+            place_name_answers_for_run, ctx, payload=flattened_input, text=text, model=model
+        )
+        elapsed = time.time() - start_time
+        return await fill_missing_parts(
+            locations,
+            text=text,
+            answers=answers,
+            ask=ask,
+            deadline=node_deadline_monotonic(time.monotonic() - elapsed),
+        )
+
     async def run(
         self,
         inp: PlaceExtractInput,
@@ -498,6 +548,15 @@ class PlaceExtractNode:
                 parse_chunk_response=parse_chunk,
                 stitch=stitch_place_candidates,
                 resolved_model=resolved_model,
+            )
+            locations = await self._fill_missing_parts(
+                locations,
+                text=envelope.text,
+                flattened_input=flattened_input,
+                params=params,
+                ctx=ctx,
+                model=resolved_model,
+                start_time=start_time,
             )
             return self._passthrough_output(
                 text=envelope.text,
@@ -578,9 +637,18 @@ class PlaceExtractNode:
         except (ValueError, TypeError) as e:
             raise ValueError(f"Failed to parse LLM response as location data: {e}") from e
 
+        completed = await self._fill_missing_parts(
+            [location.model_dump() for location in locations],
+            text=text,
+            flattened_input=flattened_input,
+            params=params,
+            ctx=ctx,
+            model=resolved_model,
+            start_time=start_time,
+        )
         return self._passthrough_output(
             text=text,
-            locations=[location.model_dump() for location in locations],
+            locations=completed,
             flattened_input=flattened_input,
             input_dict=input_dict,
             response_data=response_data,

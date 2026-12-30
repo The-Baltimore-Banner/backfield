@@ -449,6 +449,30 @@ def _geocode_subnational_label_mismatch_qa(
     return False
 
 
+def geocoder_admin(geocoding_result: Any) -> dict[str, Any] | None:
+    """The state and the country that the geocoder gave for its point, with the point.
+
+    None when the geocoder named no country, so that nobody takes the wanted state for the found
+    one. The wording of the label is not used: a geocoder can repeat the words of the question.
+    """
+    point = _point_coordinates_from_geocode(geocoding_result)
+    if point is None:
+        return None
+    confidence = _geocoding_confidence_dict(geocoding_result)
+    parts = confidence.get("address_components")  # Geocodio
+    if isinstance(parts, dict):
+        country, state = parts.get("country"), parts.get("state")
+    else:
+        country, state = confidence.get("pelias_country_code"), confidence.get("pelias_region_a")
+    if not isinstance(country, str) or not country.strip():
+        return None
+    return {
+        "country": country.strip().upper(),
+        "state": state.strip().upper() if isinstance(state, str) else "",
+        "point": list(point),
+    }
+
+
 def _point_entry_without_geometry(entry: dict[str, Any]) -> dict[str, Any]:
     """Move rejected provider identity to audit-only metadata."""
     out = copy.deepcopy(entry)
@@ -799,6 +823,10 @@ async def consolidate_node(state: AgentState) -> AgentState:
         result_base["geometry_kind"] = geometry_kind
     if canonical_id is not None:
         result_base["canonical_id"] = str(canonical_id).strip()
+    if state.get("record_geocoder_admin"):
+        admin = geocoder_admin(geocoding_result)
+        if admin is not None:
+            result_base["admin"] = admin
     if confidence.get("boundary_id") is not None:
         # The match has the outline of a stored boundary. The entry names the boundary and leaves
         # the outline out, as the entry of a linked area does.

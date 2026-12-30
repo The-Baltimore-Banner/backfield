@@ -244,7 +244,7 @@ def _address_place_kind(
     return ADDRESS_PLACE_KIND_UNKNOWN
 
 
-def _is_private_place_or_residence(
+def is_private_place_or_residence(
     location: SubstrateLocation,
     entry: dict[str, Any] | None,
 ) -> bool:
@@ -894,7 +894,7 @@ def _decide_location_identity_plan(
 
     ``entry`` carries PlaceExtract extras (e.g. ``address_place_kind``) for address deferral rules.
     """
-    if _is_private_place_or_residence(location, entry):
+    if is_private_place_or_residence(location, entry):
         return CanonicalPersistPlan(
             decision=CanonicalPersistDecision.DEFER,
             resolution_reasons=(
@@ -1449,6 +1449,26 @@ def location_match_shortlist(
     return shortlist
 
 
+def defer_create_of_a_likely_duplicate(
+    session: Session,
+    *,
+    stylebook_id: int,
+    location: SubstrateLocation,
+    plan: CanonicalPersistPlan,
+    entry: dict[str, Any],
+) -> CanonicalPersistPlan:
+    """Turn a create into a review question when a record at the spot or with the name exists."""
+    if plan.decision == CanonicalPersistDecision.MATERIALIZE_NEW:
+        nearby = nearby_linkable_point_canonicals(
+            session, stylebook_id=stylebook_id, location=location
+        )
+        if nearby:
+            plan = _proximity_defer_plan(plan, nearby)
+    return defer_create_when_same_name_exists(
+        session, stylebook_id=stylebook_id, location=location, plan=plan, entry=entry
+    )
+
+
 def decide_location_canonical_persist_plan(
     session: Session,
     *,
@@ -1469,13 +1489,7 @@ def decide_location_canonical_persist_plan(
         location=location,
         entry=entry,
     )
-    if plan.decision == CanonicalPersistDecision.MATERIALIZE_NEW:
-        nearby = nearby_linkable_point_canonicals(
-            session, stylebook_id=stylebook_id, location=location
-        )
-        if nearby:
-            plan = _proximity_defer_plan(plan, nearby)
-    plan = defer_create_when_same_name_exists(
+    plan = defer_create_of_a_likely_duplicate(
         session, stylebook_id=stylebook_id, location=location, plan=plan, entry=entry
     )
     warnings = _geocode_quality_warning_payload(

@@ -30,6 +30,7 @@ from sqlalchemy.orm import aliased
 from sqlmodel import Session, col, select
 
 from worker.substrate.common import _WS_RE, _utcnow
+from worker.substrate.entities.location.mention_sources import clear_mention_sources
 from worker.substrate.entities.location.span import _find_mention_span
 from worker.substrate.entities.location.upsert import (
     _display_name_for_place_entry,
@@ -279,6 +280,7 @@ def retire_stale_article_mentions_for_rerun(
         if mention_is_from_an_editor(mention):
             continue
         suppress_system_occurrences(session, mention_id=int(mention.id))  # type: ignore[arg-type]
+        clear_mention_sources(session, int(mention.id))  # type: ignore[arg-type]
         mention.deleted = True
         mention.updated_at = now
         session.add(mention)
@@ -390,7 +392,13 @@ def _upsert_mention_and_occurrence(
     graph_id: str,
     bucket: str,
     preserve_editor_changes: bool = False,
-) -> None:
+    keep_occurrences: bool = False,
+) -> SubstrateLocationMention:
+    """Save the mention of a place in a story, with its text.
+
+    ``keep_occurrences`` adds the text to the one that this run saved already. Use it for the
+    second name of a place in the same run.
+    """
     mention_texts = mention_texts_for_persist(entry)
     if not mention_texts:
         fallback = _display_name_for_place_entry(entry)
@@ -465,7 +473,7 @@ def _upsert_mention_and_occurrence(
             mention.updated_at = now
             session.add(mention)
             session.flush()
-            return
+            return mention
         if mention.deleted:
             # The old association is gone. This one is from the machine, and has only its values.
             mention.edited = mention.added = False
@@ -486,10 +494,11 @@ def _upsert_mention_and_occurrence(
         session.add(mention)
         session.flush()
 
-    suppress_system_occurrences(
-        session,
-        mention_id=int(mention.id),
-    )
+    if not keep_occurrences:
+        suppress_system_occurrences(
+            session,
+            mention_id=int(mention.id),
+        )
 
     source_details = {"run_id": run_id, "graph_id": graph_id, "places_bucket": bucket}
     for order, (mention_text, span) in enumerate(_spans_for_mention_texts(
@@ -510,3 +519,4 @@ def _upsert_mention_and_occurrence(
         )
         session.add(occurrence)
     session.flush()
+    return mention

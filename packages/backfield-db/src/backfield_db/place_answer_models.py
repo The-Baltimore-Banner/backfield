@@ -1,0 +1,187 @@
+"""Saved answers for place names that the parser cannot read, and what each story did with them.
+
+The parser reads a place name with rules. When the rules find no state, country, or county, a
+model can be asked, and its answer is saved here. ``docs/architecture/place-name-fallback.md``
+describes the steps.
+
+The rows that a story added because of an answer can be removed later. So a use record holds plain
+ids and no foreign keys to those rows: it is history, and it must not stop or follow a removal.
+"""
+
+from __future__ import annotations
+
+from datetime import datetime
+
+from sqlalchemy import (
+    Boolean,
+    CheckConstraint,
+    Column,
+    DateTime,
+    ForeignKey,
+    Index,
+    Integer,
+    Text,
+    UniqueConstraint,
+    func,
+    text,
+)
+from sqlmodel import Field, SQLModel
+
+PLACE_ANSWER_KIND_STATE_OR_COUNTRY = "state_or_country"
+PLACE_ANSWER_KIND_COUNTY = "county"
+PLACE_ANSWER_ACTIVE = "active"
+PLACE_ANSWER_UNDONE = "undone"
+
+
+def _created_at() -> Column:
+    return Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+
+
+def _text_key() -> Column:
+    # Empty and not NULL, because a unique constraint treats two NULLs as different.
+    return Column(Text, nullable=False, server_default="")
+
+
+class StylebookPlaceNameAnswer(SQLModel, table=True):
+    """One answer of a model: a learned spelling, or an answer for one story.
+
+    A learned spelling ("Calif." is California) is for all stories of the organization. Its
+    ``story_key``, ``text_hash``, and ``location_type`` are empty. An answer for one story
+    ("Columbia" is in Maryland) has all three.
+
+    An answer never changes. It is active or undone. An undone answer stays, so that the same
+    spelling is not learned again.
+    """
+
+    __tablename__ = "stylebook_place_name_answer"
+    __table_args__ = (
+        UniqueConstraint(
+            "organization_id",
+            "story_key",
+            "text_hash",
+            "location_type",
+            "kind",
+            "county_state",
+            "name_key",
+            name="uq_stylebook_place_name_answer",
+        ),
+        CheckConstraint(
+            "status IN ('active', 'undone')", name="ck_stylebook_place_name_answer_status"
+        ),
+        CheckConstraint(
+            "kind IN ('state_or_country', 'county')", name="ck_stylebook_place_name_answer_kind"
+        ),
+        CheckConstraint(
+            "(kind = 'county') = (county_state <> '')",
+            name="ck_stylebook_place_name_answer_county_state",
+        ),
+        CheckConstraint(
+            "(story_key = '') = (text_hash = '') AND (story_key = '') = (location_type = '')",
+            name="ck_stylebook_place_name_answer_story_fields",
+        ),
+    )
+
+    id: int | None = Field(default=None, primary_key=True)
+    organization_id: int = Field(foreign_key="backfield_organization.id", ondelete="CASCADE")
+    story_key: str = Field(default="", sa_column=_text_key())
+    text_hash: str = Field(default="", sa_column=_text_key())
+    location_type: str = Field(default="", sa_column=_text_key())
+    kind: str = Field(sa_column=Column(Text, nullable=False))
+    #: The state of a county answer, such as ``US-MD``. A spelling has one meaning in each state.
+    county_state: str = Field(default="", sa_column=_text_key())
+    #: The spelling or the place name without periods, extra spaces, and upper case.
+    name_key: str = Field(sa_column=Column(Text, nullable=False))
+    name_text: str = Field(sa_column=Column(Text, nullable=False))
+    code: str = Field(sa_column=Column(Text, nullable=False))
+    reason: str = Field(default="", sa_column=_text_key())
+    first_project_id: int | None = Field(
+        default=None, foreign_key="backfield_project.id", ondelete="SET NULL", index=True
+    )
+    first_story_key: str = Field(sa_column=Column(Text, nullable=False))
+    first_sentence: str = Field(default="", sa_column=_text_key())
+    first_full_name: str = Field(sa_column=Column(Text, nullable=False))
+    model: str = Field(sa_column=Column(Text, nullable=False))
+    status: str = Field(
+        default=PLACE_ANSWER_ACTIVE,
+        sa_column=Column(Text, nullable=False, server_default=PLACE_ANSWER_ACTIVE),
+    )
+    created_at: datetime = Field(sa_column=_created_at())
+
+
+class SubstratePlaceNameAnswerUse(SQLModel, table=True):
+    """What one story did with one place name that the rules could not read.
+
+    A place that got its state, country, or county has ``answer_id``. A place that went to review
+    has ``review_reason``. It can have both, when the answer was good and its point was not.
+    """
+
+    __tablename__ = "substrate_place_name_answer_use"
+    __table_args__ = (
+        Index("ix_substrate_place_name_answer_use_answer", "answer_id"),
+        Index("ix_substrate_place_name_answer_use_article", "article_id"),
+        Index("ix_substrate_place_name_answer_use_mention", "mention_id"),
+        Index("ix_substrate_place_name_answer_use_kept_mention", "kept_mention_id"),
+    )
+
+    id: int | None = Field(default=None, primary_key=True)
+    project_id: int = Field(foreign_key="backfield_project.id", ondelete="CASCADE", index=True)
+    article_id: int = Field(sa_column=Column(Integer, nullable=False))
+    story_key: str = Field(sa_column=Column(Text, nullable=False))
+    run_id: str = Field(sa_column=Column(Text, nullable=False))
+    original_name: str = Field(sa_column=Column(Text, nullable=False))
+    location_type: str = Field(sa_column=Column(Text, nullable=False))
+    answer_id: int | None = Field(default=None, sa_column=Column(Integer, nullable=True))
+    review_reason: str | None = Field(default=None, sa_column=Column(Text, nullable=True))
+    review_detail: str | None = Field(default=None, sa_column=Column(Text, nullable=True))
+    #: The code that the model gave for the story, and the code that it gave for the spelling.
+    story_code: str | None = Field(default=None, sa_column=Column(Text, nullable=True))
+    spelling_code: str | None = Field(default=None, sa_column=Column(Text, nullable=True))
+    sentence: str = Field(default="", sa_column=_text_key())
+    mention_id: int | None = Field(default=None, sa_column=Column(Integer, nullable=True))
+    #: The mention that a person kept when the person solved the review.
+    kept_mention_id: int | None = Field(default=None, sa_column=Column(Integer, nullable=True))
+    location_id: int | None = Field(default=None, sa_column=Column(Integer, nullable=True))
+    canonical_id: str | None = Field(default=None, sa_column=Column(Text, nullable=True))
+    added_mention: bool = Field(
+        default=False, sa_column=Column(Boolean, nullable=False, server_default=text("false"))
+    )
+    added_location: bool = Field(
+        default=False, sa_column=Column(Boolean, nullable=False, server_default=text("false"))
+    )
+    added_canonical: bool = Field(
+        default=False, sa_column=Column(Boolean, nullable=False, server_default=text("false"))
+    )
+    created_at: datetime = Field(sa_column=_created_at())
+
+
+class SubstrateLocationMentionSource(SQLModel, table=True):
+    """Why a story has a mention now. ``use_id`` is empty when the rules read the name.
+
+    A story names a place in more than one way ("Los Angeles, CA" and "Los Angeles, Calif."), and
+    it still has one mention. A mention from before this table has no source, and a mention that a
+    person added has none either.
+    """
+
+    __tablename__ = "substrate_location_mention_source"
+
+    id: int | None = Field(default=None, primary_key=True)
+    mention_id: int = Field(
+        sa_column=Column(
+            Integer,
+            ForeignKey("substrate_location_mention.id", ondelete="CASCADE"),
+            nullable=False,
+            index=True,
+        )
+    )
+    use_id: int | None = Field(
+        default=None,
+        sa_column=Column(
+            Integer,
+            ForeignKey("substrate_place_name_answer_use.id", ondelete="CASCADE"),
+            nullable=True,
+            index=True,
+        ),
+    )
+    original_name: str = Field(sa_column=Column(Text, nullable=False))
+    location_type: str = Field(default="", sa_column=_text_key())
+    created_at: datetime = Field(sa_column=_created_at())

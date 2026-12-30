@@ -3,11 +3,18 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping
 from dataclasses import dataclass, field
+from hashlib import sha256
 from typing import Any
 from urllib.parse import urlparse
 
-from backfield_db import AgateProcessedItem, BackfieldProject, SubstrateArticle
+from backfield_db import (
+    AgateProcessedItem,
+    BackfieldProject,
+    SubstrateArticle,
+    SubstratePlaceNameAnswerUse,
+)
 from sqlmodel import Session, col, select
 
 # Legacy persist key for S3 ledger-backed articles. Do not write this going forward.
@@ -42,7 +49,7 @@ def resolve_article_outlet_external_source(
     return ARTICLE_TEXT_FINGERPRINT_SOURCE
 
 
-def _string_field(payload: dict[str, Any], key: str) -> str | None:
+def _string_field(payload: Mapping[str, Any], key: str) -> str | None:
     value = payload.get(key)
     if isinstance(value, str) and value.strip():
         return value.strip()
@@ -235,3 +242,146 @@ def repair_s3_article_external_sources(
     if apply:
         session.commit()
     return report
+
+
+@dataclass(frozen=True)
+class ArticleIdentity:
+    """The names by which a payload finds the article that is saved already."""
+
+    url: str | None
+    #: What the search uses, and what a new article gets. The two differ when the payload has no
+    #: id, or an id and no publication.
+    lookup_source: str | None
+    lookup_id: str | None
+    legacy_source: str | None
+    new_source: str
+    new_id: str
+    text_fingerprint: str
+    from_ledger: bool
+
+
+def article_text_fingerprint(*, project_id: int, text: str) -> str:
+    payload = json.dumps({"project_id": project_id, "text": text}, sort_keys=True)
+    return sha256(payload.encode("utf-8")).hexdigest()
+
+
+def resolve_article_identity(
+    session: Session,
+    *,
+    project_id: int,
+    payload: Mapping[str, Any],
+    text: str,
+    processed_item_id: int | None,
+) -> ArticleIdentity:
+    url = _string_field(payload, "url")
+    publication = _string_field(payload, "publication")
+    entry_id = payload.get("entry_id")
+    external_id = str(entry_id).strip() or None if entry_id is not None else None
+    fingerprint = article_text_fingerprint(project_id=project_id, text=text)
+
+    ledger_id = ""
+    if processed_item_id is not None:
+        item = session.get(AgateProcessedItem, processed_item_id)
+        if item is not None and item.ingestion_ledger_id:
+            ledger_id = str(item.ingestion_ledger_id).strip()
+    if ledger_id:
+        outlet = resolve_article_outlet_external_source(publication=publication, url=url)
+        return ArticleIdentity(
+            url=url,
+            lookup_source=outlet,
+            lookup_id=ledger_id,
+            legacy_source=S3_INGESTION_EXTERNAL_SOURCE,
+            new_source=outlet,
+            new_id=ledger_id,
+            text_fingerprint=fingerprint,
+            from_ledger=True,
+        )
+    return ArticleIdentity(
+        url=url,
+        lookup_source=publication,
+        lookup_id=external_id,
+        legacy_source=None,
+        new_source=publication or ARTICLE_TEXT_FINGERPRINT_SOURCE,
+        new_id=external_id or fingerprint,
+        text_fingerprint=fingerprint,
+        from_ledger=False,
+    )
+
+
+def find_existing_article(
+    session: Session, *, project_id: int, identity: ArticleIdentity
+) -> SubstrateArticle | None:
+    """The saved article of this story: by its id, then by its URL, then by its text."""
+
+    def first(*conditions: Any) -> SubstrateArticle | None:
+        return session.exec(
+            select(SubstrateArticle).where(
+                col(SubstrateArticle.project_id) == project_id, *conditions
+            )
+        ).first()
+
+    def by_id(source: str, external_id: str) -> SubstrateArticle | None:
+        return first(
+            col(SubstrateArticle.external_source) == source,
+            col(SubstrateArticle.external_id) == external_id,
+        )
+
+    if identity.lookup_id:
+        for source in dict.fromkeys((identity.lookup_source, identity.legacy_source)):
+            if source and (found := by_id(source, identity.lookup_id)) is not None:
+                return found
+    if identity.url:
+        found = first(col(SubstrateArticle.url) == identity.url)
+        if found is not None:
+            return found
+    return by_id(ARTICLE_TEXT_FINGERPRINT_SOURCE, identity.text_fingerprint)
+
+
+def story_keys(
+    session: Session, *, project_id: int, identity: ArticleIdentity
+) -> tuple[str, ...]:
+    """Every name that the story is known by, the most lasting one first.
+
+    A story can get a place name answer before it has an article row, so an answer is saved under
+    a name and not under a row id. A later run can know the story by another name. So the names of
+    the saved article are in the list too. A story with no URL and no id is known by its text.
+    """
+
+    keys = _story_keys(project_id, identity.url, identity.new_source, identity.new_id)
+    if identity.lookup_id:
+        # An id of the source outlasts a URL. A fingerprint of the text does not.
+        keys = keys[::-1]
+    if identity.from_ledger:
+        # The source is the outlet, and a corrected outlet name changes it.
+        keys = (json.dumps([project_id, "ledger", identity.lookup_id]), *keys)
+    article = find_existing_article(session, project_id=project_id, identity=identity)
+    if article is not None:
+        keys += keys_of_article(session, article)
+    return tuple(dict.fromkeys(keys))
+
+
+def keys_of_article(session: Session, article: SubstrateArticle) -> tuple[str, ...]:
+    """The names of a saved article, with the ones that its earlier runs used for an answer."""
+    use = SubstratePlaceNameAnswerUse
+    earlier = session.exec(
+        select(use.story_key)
+        .where(col(use.project_id) == article.project_id, col(use.article_id) == article.id)
+        .distinct()
+        .order_by(col(use.story_key))
+    ).all()
+    return (
+        *_story_keys(
+            int(article.project_id), article.url, article.external_source, article.external_id
+        ),
+        *earlier,
+    )
+
+
+def _story_keys(
+    project_id: int, url: str | None, source: str | None, external_id: str | None
+) -> tuple[str, ...]:
+    by_url = (json.dumps([project_id, "url", url]),) if url else ()
+    by_id = (
+        (json.dumps([project_id, "id", source, external_id]),) if source and external_id else ()
+    )
+    return (*by_url, *by_id)

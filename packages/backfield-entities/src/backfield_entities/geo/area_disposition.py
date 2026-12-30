@@ -37,6 +37,9 @@ ABSTAINED_AMBIGUOUS_LINE = "abstained_ambiguous_line"
 #: The street has more pieces than one lookup reads. Part of it would look like all of it.
 ABSTAINED_INCOMPLETE_LINE = "abstained_incomplete_line"
 
+#: The state, country, or county of the name is not known, so nobody looked for the place.
+UNRESOLVED_PLACE_NAME = "unresolved_place_name"
+
 STREET_ABSTENTIONS: frozenset[str] = frozenset(
     {ABSTAINED_NO_LINE, ABSTAINED_AMBIGUOUS_LINE, ABSTAINED_INCOMPLETE_LINE}
 )
@@ -49,6 +52,7 @@ SHAPELESS_BY_DECISION: frozenset[str] = (
             COUNTRY_IDENTITY,
             OUTLINE_REMOVED,
             OUTLINE_GONE_BEFORE_SAVE,
+            UNRESOLVED_PLACE_NAME,
         }
     )
     | STREET_ABSTENTIONS

@@ -15,6 +15,7 @@ from sqlmodel import Session, col, select
 
 from backfield_entities.canonical.link import CANONICAL_LINK_PENDING
 from backfield_entities.cleanup.candidates import stylebook_project_ids
+from backfield_entities.entities.location.place_name_reviews import PLACE_NAME_REVIEW_SOURCE
 
 CandidateEntityType = Literal["person", "organization", "location"]
 CANDIDATE_ENTITY_TYPES: tuple[CandidateEntityType, ...] = ("person", "organization", "location")
@@ -41,6 +42,8 @@ def _pending_filters(entity_type: CandidateEntityType, project_ids: list[int]) -
         col(model.project_id).in_(project_ids),
         model.canonical_link_status == CANONICAL_LINK_PENDING,
         getattr(model, _LINK_COLUMNS[entity_type]).is_(None),
+        # Nobody knows the state of such a place, so a match by its name would be a guess.
+        model.source_kind != PLACE_NAME_REVIEW_SOURCE,
     ]
 
 

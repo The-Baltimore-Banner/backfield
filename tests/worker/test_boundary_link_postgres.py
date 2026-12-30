@@ -57,6 +57,7 @@ from backfield_entities.geo.geometry_bind import (
     assign_geojson_geometry_exact_kind,
 )
 from backfield_entities.geo.place_shape import boundary_outlines, place_shape
+from backfield_entities.geo.place_write_lock import hold_place_writes_for_all_organizations
 from backfield_entities.ingest.geocode_cache.resolve import (
     resolve_geocode_cache_strict_with_outcome,
     try_resolve_substrate_location_cache_geometry,
@@ -322,6 +323,8 @@ def world() -> Iterator[_World]:
                 session.add(project)
                 session.add(license_row)
                 session.flush()
+                # One transaction stands for several writers here, and some take the boundary lock.
+                hold_place_writes_for_all_organizations(session)
                 yield _World(
                     session,
                     organization_id,

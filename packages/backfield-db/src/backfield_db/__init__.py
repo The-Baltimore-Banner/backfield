@@ -31,6 +31,11 @@ from backfield_db.event_models import (
     BackfieldWebhookSubscription,
 )
 from backfield_db.image_embedding_models import SubstrateImageEmbedding
+from backfield_db.place_answer_models import (
+    StylebookPlaceNameAnswer,
+    SubstrateLocationMentionSource,
+    SubstratePlaceNameAnswerUse,
+)
 from backfield_db.semantic_document_models import (
     SubstrateLocationSemanticDocument,
     SubstrateOrganizationSemanticDocument,
@@ -110,6 +115,9 @@ __all__ = [
     "BackfieldAiDefaultModelRole",
     "BackfieldAiModelConfig",
     "BackfieldAiProjectModelOverride",
+    "StylebookPlaceNameAnswer",
+    "SubstrateLocationMentionSource",
+    "SubstratePlaceNameAnswerUse",
     "BackfieldBoundary",
     "BackfieldBoundaryLayer",
     "BackfieldBoundaryLicense",
