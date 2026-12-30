@@ -60,17 +60,17 @@ class ReviewReason(StrEnum):
 #: What an editor reads. The codes are for the program.
 REVIEW_MESSAGES: dict[ReviewReason, str] = {
     ReviewReason.undone: "An editor undid the answer for this name.",
-    ReviewReason.not_sure: "The model was not sure which place the story means.",
-    ReviewReason.bad_answer: "The model gave an answer that is not possible for this place.",
-    ReviewReason.call_failed: "The model did not answer.",
-    ReviewReason.spelling_not_confirmed: "The check of the spelling did not agree.",
-    ReviewReason.spelling_check_failed: "The check of the spelling did not answer.",
+    ReviewReason.not_sure: "The AI was not sure which place the story means.",
+    ReviewReason.bad_answer: "The AI gave an answer that is not possible for this place.",
+    ReviewReason.call_failed: "The AI did not answer.",
+    ReviewReason.spelling_not_confirmed: "The AI read this spelling in two different ways.",
+    ReviewReason.spelling_check_failed: "The AI did not answer a second question about it.",
     ReviewReason.spelling_conflict: "This spelling already has another meaning.",
     ReviewReason.still_missing: "The state or county is still missing.",
     ReviewReason.point_elsewhere: "The point on the map is in another state or country.",
     ReviewReason.point_unknown: "The state of the point on the map is not known.",
     ReviewReason.other_boundary: "A place with the same name has another outline.",
-    ReviewReason.geocoder: "The geocoder found no good match.",
+    ReviewReason.geocoder: "The map search found no good match.",
 }
 
 

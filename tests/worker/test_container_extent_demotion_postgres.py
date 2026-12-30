@@ -25,11 +25,11 @@ from backfield_db import (
     SubstrateLocation,
     SubstrateLocationMention,
 )
-from backfield_entities.geo.geometry_bind import assign_geojson_geometry
-from sqlmodel import Session, col, create_engine, select
-from worker.substrate.entities.location.mentions import (
+from backfield_entities.entities.location.container_extent import (
     demote_container_mentions_for_article,
 )
+from backfield_entities.geo.geometry_bind import assign_geojson_geometry
+from sqlmodel import Session, col, create_engine, select
 
 from tests.project_helpers import project_ownership_fields
 

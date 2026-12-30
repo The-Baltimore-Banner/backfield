@@ -25,7 +25,7 @@ from backfield_db import (
 )
 from backfield_db.place_answer_models import PLACE_ANSWER_ACTIVE
 from backfield_db.text_sanitize import strip_nul_bytes
-from backfield_entities.canonical.link import CANONICAL_LINK_PENDING, CANONICAL_LINK_UNLINKED
+from backfield_entities.canonical.link import CANONICAL_LINK_UNLINKED
 from backfield_entities.entities.location.answered_place_catalog import (
     CatalogConflict,
     find_catalog_record,
@@ -34,28 +34,24 @@ from backfield_entities.entities.location.answered_place_catalog import (
     same_components,
 )
 from backfield_entities.entities.location.place_name_answers import (
-    REVIEW_MESSAGES,
     PlaceNameFallback,
     ReviewReason,
     fallback_of_entry,
     has_undone_answer,
     same_unit,
-    spelling_key,
 )
 from backfield_entities.entities.location.place_name_reviews import (
     PLACE_NAME_REVIEW_SOURCE,
-    mark_place_name_solved,
+    review_place,
 )
-from backfield_entities.geo.area_disposition import DISPOSITION_KEY, UNRESOLVED_PLACE_NAME
 from backfield_entities.geo.geometry_kind import same_geometry_shape
 from backfield_entities.ingest.article_external_identity import keys_of_article
 from sqlmodel import Session, col, select
 
-from worker.substrate.common import _normalize_name, _sha256_hex
+from worker.substrate.common import _normalize_name
 from worker.substrate.entities.location.mention_sources import MentionSource, SourcesOfRun
 from worker.substrate.entities.location.mentions import (
     _upsert_mention_and_occurrence,
-    mention_is_from_an_editor,
 )
 from worker.substrate.entities.location.upsert import (
     GEOCODER_ADMIN_KEY,
@@ -104,6 +100,7 @@ class AnsweredNames:
         #: The places whose mention this run has written. The names here add to it too.
         self.saved_mentions = saved_mentions
         self.location_ids: set[int] = set()
+        self._answered: list[tuple[dict[str, Any], PlaceNameFallback]] = []
         self.result = AnsweredNamesResult()
         article = session.get(SubstrateArticle, ctx.article_id)
         self.article_keys = keys_of_article(session, article) if article is not None else ()
@@ -122,8 +119,21 @@ class AnsweredNames:
             if bucket == "needs_review" or entry.get("geocoded") is False:
                 raise _NeedsReview(ReviewReason.geocoder, _geocoder_reason(entry))
             self._save_answered(bucket, entry, fallback)
+            self._answered.append((entry, fallback))
         except _NeedsReview as review:
             self._save_for_review(entry, fallback.for_review(review.reason, review.detail))
+
+    def review_undone_answers(self) -> set[int]:
+        """The places for review of the answers that were undone while the save waited for a model.
+
+        The save gave up its lock then. The undo took the mentions away and added these places,
+        and this run must know them, because it retires each place that it did not name.
+        """
+        before = set(self.location_ids)
+        for entry, fallback in self._answered:
+            if self._is_undone(fallback):
+                self._save_for_review(entry, fallback.for_review(ReviewReason.undone))
+        return self.location_ids - before
 
     def _is_undone(self, fallback: PlaceNameFallback) -> bool:
         """An editor can undo an answer while the story is geocoded."""
@@ -288,7 +298,17 @@ class AnsweredNames:
         _check_admin(record.geometry_json, fallback, known)
 
     def _save_for_review(self, entry: dict[str, Any], fallback: PlaceNameFallback) -> None:
-        location, is_new = self._review_place(fallback)
+        ctx = self.ctx
+        location, is_new = review_place(
+            self.session,
+            project_id=ctx.project_id,
+            article_id=ctx.article_id,
+            original_name=fallback.original_name,
+            location_type=fallback.location_type,
+            reason=fallback.review_reason or ReviewReason.not_sure,
+            in_stylebook=ctx.stylebook_id is not None,
+            details={"graph_id": ctx.graph_id, "run_id": ctx.run_id},
+        )
         review_entry = {
             **entry,
             "location": fallback.original_name,
@@ -306,80 +326,6 @@ class AnsweredNames:
             added_location=is_new,
             added_canonical=False,
         )
-
-    def _review_place(self, fallback: PlaceNameFallback) -> tuple[SubstrateLocation, bool]:
-        """The place of this name in this story that still waits for a person, or a new one."""
-        session, ctx = self.session, self.ctx
-        reason = fallback.review_reason or ReviewReason.not_sure
-        fingerprint = _sha256_hex(
-            "|".join(
-                (
-                    PLACE_NAME_REVIEW_SOURCE,
-                    str(ctx.project_id),
-                    str(ctx.article_id),
-                    spelling_key(fallback.original_name),
-                    fallback.location_type,
-                )
-            )
-        )
-        found = session.exec(
-            select(SubstrateLocation)
-            .where(
-                col(SubstrateLocation.project_id) == ctx.project_id,
-                col(SubstrateLocation.identity_fingerprint) == fingerprint,
-            )
-            .execution_options(populate_existing=True)
-        ).first()
-        if found is not None:
-            mention = self._mention(int(found.id or 0))
-            edited = (
-                mention is not None
-                and not mention.deleted
-                and mention_is_from_an_editor(mention)
-            )
-            if not edited:
-                # The place belongs to this story alone, so it can say the reason of this run.
-                self._set_review_reason(found, reason)
-                return found, False
-            # A person changed the mention, and this name needs a review again.
-            mark_place_name_solved(session, found)
-        location = SubstrateLocation(
-            project_id=ctx.project_id,
-            name=strip_nul_bytes(fallback.original_name),
-            normalized_name=_normalize_name(strip_nul_bytes(fallback.original_name)),
-            location_type=fallback.location_type,
-            status="needs_review",
-            identity_fingerprint=fingerprint,
-            source_kind=PLACE_NAME_REVIEW_SOURCE,
-            source_details_json={
-                "graph_id": ctx.graph_id,
-                "run_id": ctx.run_id,
-                "places_bucket": "needs_review",
-            },
-            canonical_link_status=CANONICAL_LINK_PENDING
-            if ctx.stylebook_id is not None
-            else CANONICAL_LINK_UNLINKED,
-        )
-        self._set_review_reason(location, reason)
-        session.add(location)
-        session.flush()
-        return location, True
-
-    def _set_review_reason(self, location: SubstrateLocation, reason: ReviewReason) -> None:
-        # A failed geocoder is no decision, so it must not explain a lost shape.
-        decided = reason is not ReviewReason.geocoder
-        location.source_details_json = {
-            **(location.source_details_json or {}),
-            DISPOSITION_KEY: UNRESOLVED_PLACE_NAME if decided else None,
-        }
-        location.canonical_review_reasons_json = [
-            {
-                "code": "place_name_unresolved",
-                "reason": reason.value,
-                "message": REVIEW_MESSAGES[reason],
-            }
-        ]
-        self.session.add(location)
 
     def _mention(self, location_id: int) -> SubstrateLocationMention | None:
         return self.session.exec(

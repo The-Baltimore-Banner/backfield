@@ -11,8 +11,10 @@ ids and no foreign keys to those rows: it is history, and it must not stop or fo
 from __future__ import annotations
 
 from datetime import datetime
+from typing import Any
 
 from sqlalchemy import (
+    JSON,
     Boolean,
     CheckConstraint,
     Column,
@@ -50,7 +52,7 @@ class StylebookPlaceNameAnswer(SQLModel, table=True):
     ("Columbia" is in Maryland) has all three.
 
     An answer never changes. It is active or undone. An undone answer stays, so that the same
-    spelling is not learned again.
+    spelling is not learned again. ``undo_id`` says who undid it and when.
     """
 
     __tablename__ = "stylebook_place_name_answer"
@@ -105,6 +107,36 @@ class StylebookPlaceNameAnswer(SQLModel, table=True):
         default=PLACE_ANSWER_ACTIVE,
         sa_column=Column(Text, nullable=False, server_default=PLACE_ANSWER_ACTIVE),
     )
+    undo_id: int | None = Field(
+        default=None,
+        foreign_key="stylebook_place_name_undo.id",
+        ondelete="SET NULL",
+        index=True,
+    )
+    created_at: datetime = Field(sa_column=_created_at())
+
+
+class StylebookPlaceNameUndo(SQLModel, table=True):
+    """One undo of an answer: who did it, when, what it removed, and what it kept.
+
+    The undo of an answer for one story also undoes the other answers for that name in the story.
+    Each of them has this row in ``undo_id``.
+    """
+
+    __tablename__ = "stylebook_place_name_undo"
+
+    id: int | None = Field(default=None, primary_key=True)
+    organization_id: int = Field(
+        foreign_key="backfield_organization.id", ondelete="CASCADE", index=True
+    )
+    #: The answer that the person chose.
+    answer_id: int = Field(sa_column=Column(Integer, nullable=False, index=True))
+    user_id: int | None = Field(
+        default=None, foreign_key="backfield_user.id", ondelete="SET NULL", index=True
+    )
+    #: The name of the person at that time. It stays when the account is deleted.
+    user_name: str = Field(default="", sa_column=_text_key())
+    result_json: dict[str, Any] = Field(sa_column=Column(JSON, nullable=False))
     created_at: datetime = Field(sa_column=_created_at())
 
 

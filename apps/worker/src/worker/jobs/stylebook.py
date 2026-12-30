@@ -19,7 +19,7 @@ from backfield_entities.ingest.semantic_indexing.reindex_contract import Semanti
 from sqlmodel import Session
 
 from worker.celery_app import celery_app
-from worker.semantic_indexing.reindex import run_semantic_reindex_for_scope
+from worker.semantic_indexing.reindex import run_semantic_reindex_for_scope, run_waiting_rebuilds
 from worker.substrate.review.run import execute_review_run
 
 logger = logging.getLogger(__name__)
@@ -253,7 +253,13 @@ def reindex_semantic_documents(
         entity_type=entity_type if entity_type in ("person", "location") else None,  # type: ignore[arg-type]
     )
     with Session(engine) as session:
-        return run_semantic_reindex_for_scope(session, scope)
+        result = run_semantic_reindex_for_scope(session, scope)
+        try:
+            result["rebuilt"] = run_waiting_rebuilds(session, scope.project_id)
+        except Exception:
+            # The entries of this story are ready. The requests stay and wait for the next job.
+            logger.exception("Waiting search rebuilds failed project_id=%s", scope.project_id)
+        return result
 
 
 @celery_app.task(name="worker.tasks.execute_review_run")

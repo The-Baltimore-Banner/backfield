@@ -33,10 +33,12 @@ from backfield_db.event_models import (
 from backfield_db.image_embedding_models import SubstrateImageEmbedding
 from backfield_db.place_answer_models import (
     StylebookPlaceNameAnswer,
+    StylebookPlaceNameUndo,
     SubstrateLocationMentionSource,
     SubstratePlaceNameAnswerUse,
 )
 from backfield_db.semantic_document_models import (
+    SubstrateLocationSearchRebuild,
     SubstrateLocationSemanticDocument,
     SubstrateOrganizationSemanticDocument,
     SubstratePersonSemanticDocument,
@@ -116,6 +118,8 @@ __all__ = [
     "BackfieldAiModelConfig",
     "BackfieldAiProjectModelOverride",
     "StylebookPlaceNameAnswer",
+    "StylebookPlaceNameUndo",
+    "SubstrateLocationSearchRebuild",
     "SubstrateLocationMentionSource",
     "SubstratePlaceNameAnswerUse",
     "BackfieldBoundary",

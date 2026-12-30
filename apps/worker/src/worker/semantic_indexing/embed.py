@@ -17,6 +17,7 @@ from backfield_entities.ingest.semantic_indexing.embedding import (
     plan_embedding_batches,
 )
 from backfield_entities.ingest.semantic_indexing.embedding_contract import (
+    EmbeddingBatchPlan,
     EmbeddingRunSummary,
     EmbeddingVectorOutcome,
 )
@@ -24,6 +25,8 @@ from sqlmodel import Session
 
 logger = logging.getLogger(__name__)
 
+#: How often a job starts again for documents whose text changed while the provider answered.
+_MAX_ROUNDS = 3
 _DOCUMENTS_FAILED = "One or more semantic documents failed to embed."
 
 
@@ -41,8 +44,14 @@ def embed_pending_semantic_documents(
     project_id: int,
     article_id: int,
     entity_types: tuple[str, ...],
+    may_commit: bool = False,
 ) -> EmbeddingRunSummary:
-    """Batch-embed pending semantic documents for one article scope."""
+    """Batch-embed pending semantic documents for one article scope.
+
+    A document whose text changed while the provider answered stays pending. With ``may_commit``
+    the job starts again for it. That commits the caller's transaction, so set it only when
+    nothing else is in the transaction.
+    """
     pending = collect_pending_semantic_documents(
         session,
         project_id=project_id,
@@ -75,8 +84,61 @@ def embed_pending_semantic_documents(
         batches=len(batches),
     )
 
-    # All calls to the provider come first, and then the writes. The writes hold the place write
-    # lock, and no other story can be saved while it is held.
+    seen = {(d.entity_type, d.document_id, d.search_text) for d in pending}
+    still_changing = False
+    for round_number in range(1, _MAX_ROUNDS + 1):
+        skipped = summary.skipped
+        _embed_batches(
+            session, batches, summary, project_id=project_id, article_id=article_id
+        )
+        if summary.skipped == skipped or not may_commit:
+            break
+        # The text of a document changed, or the document is gone.
+        changed = [
+            document
+            for document in collect_pending_semantic_documents(
+                session, project_id=project_id, article_id=article_id, entity_types=entity_types
+            )
+            if (document.entity_type, document.document_id, document.search_text) not in seen
+        ]
+        if not changed:
+            break
+        if round_number == _MAX_ROUNDS:
+            still_changing = True
+            break
+        seen |= {(d.entity_type, d.document_id, d.search_text) for d in changed}
+        # The next round calls the provider again, so it must not hold the place write lock.
+        session.commit()
+        batches = plan_embedding_batches(changed)
+        summary.batches += len(batches)
+
+    if summary.failed and summary.indexed:
+        summary.status = "partial"
+    elif summary.failed and not summary.indexed:
+        summary.status = "failed"
+    elif summary.indexed:
+        summary.status = "succeeded"
+    else:
+        summary.status = "skipped"
+    if still_changing and summary.status != "failed":
+        summary.status, summary.error = "partial", "The text of a document changed again."
+
+    return summary
+
+
+def _embed_batches(
+    session: Session,
+    batches: list[EmbeddingBatchPlan],
+    summary: EmbeddingRunSummary,
+    *,
+    project_id: int,
+    article_id: int,
+) -> None:
+    """Ask the provider for every batch, and then save the answers in one short step.
+
+    The writes hold the place write lock, and no other story can be saved while it is held.
+    """
+    model_config_id = str(summary.model_config_id)
     answered: list[_AnsweredBatch] = []
     for batch in batches:
         try:
@@ -129,7 +191,7 @@ def embed_pending_semantic_documents(
             )
         answered.append(_AnsweredBatch(outcomes, result.litellm_model, error=error))
 
-    if any(document.entity_type == "location" for document in pending):
+    if any(d.entity_type == "location" for batch in batches for d in batch.documents):
         hold_place_writes_for_project(session, project_id)
     for batch_answer in answered:
         apply_summary = apply_embedding_batch_outcomes(
@@ -144,15 +206,6 @@ def embed_pending_semantic_documents(
             summary.status = "partial" if summary.indexed else "failed"
             summary.error = batch_answer.error or _DOCUMENTS_FAILED
 
-    if summary.failed and summary.indexed:
-        summary.status = "partial"
-    elif summary.failed and not summary.indexed:
-        summary.status = "failed"
-    elif summary.indexed:
-        summary.status = "succeeded"
-
-    return summary
-
 
 def embed_pending_semantic_documents_for_db_output(
     session: Session,
@@ -160,6 +213,7 @@ def embed_pending_semantic_documents_for_db_output(
     project_id: int,
     article_id: int,
     consolidated_domain_keys: tuple[str, ...],
+    may_commit: bool = False,
 ) -> EmbeddingRunSummary:
     """Batch-embed pending semantic documents after Backfield Output."""
     entity_types = semantic_entity_types_for_consolidated_domains(consolidated_domain_keys)
@@ -168,4 +222,5 @@ def embed_pending_semantic_documents_for_db_output(
         project_id=project_id,
         article_id=article_id,
         entity_types=entity_types,
+        may_commit=may_commit,
     )

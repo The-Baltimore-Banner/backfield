@@ -8,11 +8,38 @@ from backfield_entities.ingest.semantic_indexing.builders import (
     SUPPORTED_SEMANTIC_BUILDER_ENTITY_TYPES,
 )
 from backfield_entities.ingest.semantic_indexing.contracts import SemanticBuilderEntityType
+from backfield_entities.ingest.semantic_indexing.rebuild import (
+    finish_rebuild,
+    waiting_rebuilds,
+)
 from backfield_entities.ingest.semantic_indexing.reindex_contract import SemanticReindexScope
 from backfield_entities.ingest.semantic_indexing.sync import sync_semantic_documents_for_article
 from sqlmodel import Session
 
 from worker.semantic_indexing.embed import embed_pending_semantic_documents
+
+
+def run_waiting_rebuilds(session: Session, project_id: int) -> int:
+    """Build the entries of the stories that an undo changed. Returns how many are ready.
+
+    A request stays when its entries could not be embedded, and the next job tries it again.
+    """
+    ready = 0
+    for request in waiting_rebuilds(session, [project_id]):
+        result = run_semantic_reindex_for_scope(
+            session,
+            SemanticReindexScope(
+                project_id=request.project_id,
+                article_id=request.article_id,
+                entity_type="location",
+            ),
+        )
+        if result["embedding"]["status"] in ("failed", "partial"):
+            continue
+        finish_rebuild(session, request)
+        session.commit()
+        ready += 1
+    return ready
 
 
 def run_semantic_reindex_for_scope(
@@ -39,6 +66,7 @@ def run_semantic_reindex_for_scope(
         project_id=scope.project_id,
         article_id=scope.article_id,
         entity_types=entity_types,
+        may_commit=True,
     )
     session.commit()
 

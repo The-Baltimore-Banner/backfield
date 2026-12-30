@@ -74,7 +74,10 @@ All schema changes use the single Alembic chain under `packages/backfield-db/ale
 - Generated vectors: `substrate_article_embedding`, `substrate_image_embedding`.
 - Locations: `substrate_location`, `substrate_location_mention`,
   `substrate_location_mention_occurrence`, `substrate_location_cache`,
-  `substrate_location_semantic_document`.
+  `substrate_location_semantic_document`, and `substrate_location_search_rebuild`, which lists the
+  stories whose location search entries must be built again. `edited_by_person` marks a place that
+  a person edited, drew, linked, or unlinked. The tables for place names that the rules cannot
+  read are in [Place names that the rules cannot read](place-name-fallback.md).
 - People: `substrate_person`, `substrate_person_mention`,
   `substrate_person_mention_occurrence`, `substrate_person_semantic_document`.
 - Organizations: `substrate_organization`, `substrate_organization_mention`,

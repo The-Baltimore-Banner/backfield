@@ -96,6 +96,9 @@ from backfield_entities.entities.linking.substrate_actions import (
     unlink_substrate_from_canonical,
 )
 from backfield_entities.entities.location import geometry_apply, linked_locks
+from backfield_entities.entities.location.container_extent import (
+    demote_container_mentions_for_article,
+)
 from backfield_entities.entities.location.geometry_apply import (
     GEOMETRY_EDITORIAL_OVERRIDE_KEY,
     NoGeographyToApplyError,
@@ -209,7 +212,6 @@ from worker.substrate.content.geography_guard import (
     count_article_geometry,
     count_article_shapeless_by_decision,
 )
-from worker.substrate.entities.location.mentions import demote_container_mentions_for_article
 from worker.substrate.orchestration import persist_from_consolidated
 
 from tests.project_helpers import (

@@ -605,7 +605,7 @@ def test_semantic_document_writer_records_each_vectors_own_length() -> None:
     )
 
     class _FakeSession:
-        def get(self, _model: object, _id: int) -> SubstratePersonSemanticDocument:
+        def get(self, *_args: object, **_options: bool) -> SubstratePersonSemanticDocument:
             return row
 
         def add(self, _row: object) -> None:

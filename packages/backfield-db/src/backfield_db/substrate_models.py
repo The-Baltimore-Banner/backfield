@@ -196,6 +196,11 @@ class SubstrateLocation(SQLModel, table=True):
     added_by_place_answer: bool = Field(
         default=False, sa_column=Column(Boolean, nullable=False, server_default=text("false"))
     )
+    # A person edited, drew, linked, or unlinked this place. Nothing clears it. An undo of a saved
+    # place name answer keeps such a place.
+    edited_by_person: bool = Field(
+        default=False, sa_column=Column(Boolean, nullable=False, server_default=text("false"))
+    )
     created_at: datetime = Field(
         sa_column=Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
     )

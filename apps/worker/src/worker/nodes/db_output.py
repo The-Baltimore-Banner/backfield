@@ -478,6 +478,7 @@ def run_db_output(params: dict[str, Any], inputs: dict[str, Any]) -> dict[str, A
                     project_id=project_id,
                     article_id=int(result["article_id"]),
                     consolidated_domain_keys=[str(key) for key in domain_keys],
+                    may_commit=True,
                 )
                 prior = result.get("semantic_indexing")
                 embedding_payload = (
