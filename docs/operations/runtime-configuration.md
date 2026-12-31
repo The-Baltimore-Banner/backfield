@@ -334,7 +334,8 @@ Each Celery child owns a pool, so worker concurrency multiplies database capacit
 - `AGATE_NODE_TIMEOUT_S`: async node wall-clock timeout; default **1200**.
 - `EXTRACT_LLM_ATTEMPT_TIMEOUT_S`: longest a single extract-node model request may take before
   retry; default **120** (capped by the node's `llmTimeout`). `0` gives each request the whole
-  budget.
+  budget. The larger second request after a cut-off answer may use the rest of the node's
+  `llmTimeout` instead.
 - `TASK_SOFT_TIME_LIMIT` / `TASK_HARD_TIME_LIMIT`: Celery limits for processed items; defaults
   **1500** / **1800** (above the node timeout with buffer).
 - `TASK_STALE_RUNNING_GRACE_S`: extra time before an over-limit running item is stale; default 300.

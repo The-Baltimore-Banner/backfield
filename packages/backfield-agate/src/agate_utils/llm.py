@@ -46,6 +46,7 @@ def call_llm(
     reasoning_effort: str | None = None,
     bedrock_api_key: str | None = None,
     images: Sequence[ModelImage] | None = None,
+    total_timeout: float | None = None,
 ) -> str:
     """Call an LLM through LiteLLM with exponential-backoff retries.
 
@@ -61,7 +62,8 @@ def call_llm(
         force_json: Ask for and clean a JSON response (default True).
         max_retries: Maximum attempts for transient failures (default 3).
         temperature: Sampling temperature, adjusted per model in ``backfield_ai.completion``.
-        max_tokens: Optional output cap; None lets the provider or model default apply.
+        max_tokens: Optional output cap for the first request; None lets the provider or model
+            default apply.
         openai_api_key / anthropic_api_key / gemini_api_key / openrouter_api_key /
             azure_api_key / azure_api_base: Provider credentials. Outside Agate runs, missing
             values fall back to the matching environment variables.
@@ -69,13 +71,16 @@ def call_llm(
             the bound run-execution prompt.
         timeout: Request timeout in seconds (default 300).
         model_config_id: Backfield AI catalog row id, resolved for Agate runs and recorded.
-        allow_max_tokens_bump: Retry once with a larger budget when output is cut off.
+        allow_max_tokens_bump: Ask once more with a larger budget when output is cut off.
         reasoning_effort: Optional ``reasoning_effort`` override.
         bedrock_api_key: Bedrock API key for a ``bedrock/`` model. With none, LiteLLM uses
             the AWS credential chain. Other models ignore it.
         images: Optional images, sent after the prompt as inline image parts of the user
             message. Prepare each with ``backfield_ai.image_input.load_model_image``, which keeps
             it within provider size limits. The model must accept image input.
+        total_timeout: Seconds the caller waits for the whole call. The larger request after a
+            cut-off answer may use what is left of it, because a long answer can need more than
+            ``timeout``. With none, that request gets ``timeout`` too.
 
     Raises:
         ValueError: If the prompt is empty or no API key is available for the model.
@@ -116,4 +121,5 @@ def call_llm(
         reasoning_effort=reasoning_effort,
         bedrock_api_key=bedrock_api_key,
         images=images,
+        total_timeout=total_timeout,
     )

@@ -80,7 +80,7 @@ After SIGKILL/OOM, `acks_late` redelivers tasks while DB claims may still be `ru
 
 ## Worker timeouts
 
-Compare `TASK_SOFT_TIME_LIMIT` and `TASK_HARD_TIME_LIMIT` with node-level LLM timeouts and `AGATE_NODE_TIMEOUT_S` (values in [runtime configuration](runtime-configuration.md)). Do not reduce the soft limit below a node's LLM timeout plus the worker execution buffer. A node that fails with an "LLM call exceeded its total time budget" message used its whole `llmTimeout` (default 600 s) across retries. Extract nodes cap each model request at `EXTRACT_LLM_ATTEMPT_TIMEOUT_S` (default 120 s) and retry, so one stalled request no longer uses the full budget.
+Compare `TASK_SOFT_TIME_LIMIT` and `TASK_HARD_TIME_LIMIT` with node-level LLM timeouts and `AGATE_NODE_TIMEOUT_S` (values in [runtime configuration](runtime-configuration.md)). Do not reduce the soft limit below a node's LLM timeout plus the worker execution buffer. A node that fails with an "LLM call exceeded its total time budget" message used its whole `llmTimeout` (default 600 s) across retries. Extract nodes cap each model request at `EXTRACT_LLM_ATTEMPT_TIMEOUT_S` (default 120 s) and retry, so one stalled request no longer uses the full budget. The second request after a cut-off answer is the exception: it may use the rest of the node's budget, because a long answer takes longer to write.
 
 Wide batches that stay `running` until soft-timeout often indicate geocoder stampede or a long
 Backfield Output persist wait—not LLM stretch. Check worker logs for
@@ -107,18 +107,28 @@ BACKFIELD_PARALLEL_GRAPH_LEVELS=0
 
 This serializes nodes within each item; it does not change concurrency across different batch items.
 
-## Extract nodes fail with truncated JSON
+## Extract nodes fail with a cut-off answer or truncated JSON
 
-Person, Organization, and Place Extract can fail with `Unterminated string` or similar
-JSON parse errors when a GPT-5.6 or GPT-6 model (Terra/Luna especially) spends the
-completion budget on hidden reasoning and returns a half-written object. Backfield
-forces `reasoning_effort=none` and an explicit `max_completion_tokens` for `gpt-5.6*`
-and `gpt-6*`. When a reply is cut off by that budget it retries once with a larger one (four
-times the budget, up to the model's output limit and 65,536 tokens); a reply that ended
-normally but is not valid JSON is retried once with the same budget. If failures persist, add
-Document Chunker or switch the extract node to GPT-5.5. A failed call's error message shows
-`output_chars` and the last 300 characters of the reply: a repeating tail means the model
-looped, which a larger budget will not fix.
+`The model's answer was cut off because it reached the output limit of N tokens` means that the
+answer was longer than the model was allowed to write, for example the list of places in a long
+events guide. Nothing from a cut-off answer is saved. Hidden reasoning counts against the limit
+too, so an answer can be cut off while its visible text is still short.
+
+Backfield sends an explicit first limit of 8,192 tokens (or the model's own output limit, when
+that is lower) for `gpt-5.6*` and `gpt-6*`, and for Claude when the answer must be JSON. Without a
+limit, Amazon Bedrock applies its own default, which can be far below what the model allows. Other
+models keep the provider's default, and a limit that the caller sets always wins. When an answer
+is cut off, Backfield asks once more, for every model, with four times the limit, up to the
+model's output limit and 65,536 tokens. The error names the last limit that was used. Both
+requests are recorded as AI calls with their tokens and cost.
+
+If the error persists, add Document Chunker. The error shows `output_chars` and the last 300
+characters of the answer: a repeating tail means the model looped, which more room will not fix.
+If the error says that the second request failed with a timeout, raise the node's `llmTimeout`.
+
+For `gpt-5.6*` and `gpt-6*`, Backfield also forces `reasoning_effort=none`, and a reply that ended
+normally but is not valid JSON is retried once with the same budget. If those failures persist,
+switch the extract node to another model.
 
 If the error says the model provider's content filter stopped the reply (`finish_reason`
 `content_filter`), the provider blocked the output partway through, for example on an article

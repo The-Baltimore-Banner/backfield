@@ -8,8 +8,16 @@ from collections.abc import Sequence
 from decimal import Decimal
 from typing import Any
 
+import litellm
+
 from backfield_ai.catalog_runtime import resolve_llm_auth_for_model_config
-from backfield_ai.completion import LiteLLMCompletionRejectedError, completion_text_sync
+from backfield_ai.completion import (
+    AnswerCutOffError,
+    LiteLLMCompletionRejectedError,
+    LiteLLMCompletionResult,
+    ReplacedAnswer,
+    completion_text_sync,
+)
 from backfield_ai.constants import (
     COST_ESTIMATE_SOURCE_NO_RESPONSE,
     DEFAULT_AI_CURRENCY,
@@ -82,6 +90,39 @@ def build_user_content(
     return parts
 
 
+def _persist_answered_attempt(
+    result: LiteLLMCompletionResult,
+    *,
+    attempt_number: int,
+    model_config_id: str | None,
+    error_type: str | None = None,
+    error_message: str | None = None,
+) -> None:
+    """Record one provider request that has a result: its tokens, its cost, and its outcome."""
+    persist_llm_attempt(
+        provider=result.provider,
+        provider_model_id=result.provider_model_id,
+        status="succeeded" if error_type is None else "failed",
+        attempt_number=attempt_number,
+        model_config_id=model_config_id,
+        model_config_snapshot_json={
+            "provider": result.provider,
+            "provider_model_id": result.provider_model_id,
+        },
+        prompt_tokens=result.prompt_tokens,
+        completion_tokens=result.completion_tokens,
+        total_tokens=result.total_tokens,
+        estimated_cost=result.estimated_cost,
+        currency=result.currency,
+        cost_estimate_incomplete=result.cost_estimate_incomplete,
+        latency_ms=result.latency_ms,
+        provider_request_id=None,
+        error_type=error_type,
+        error_message=error_message,
+        cost_estimate_source=result.cost_estimate_source,
+    )
+
+
 def call_llm_tracked_sync(
     prompt: str,
     model: str | None,
@@ -103,6 +144,7 @@ def call_llm_tracked_sync(
     reasoning_effort: str | None = None,
     bedrock_api_key: str | None = None,
     images: Sequence[ModelImage] | None = None,
+    total_timeout: float | None = None,
 ) -> str:
     if not prompt:
         raise ValueError("Prompt cannot be empty")
@@ -162,8 +204,36 @@ def call_llm_tracked_sync(
     sys_chars = len(system_message or "")
     prompt_chars = len(prompt)
 
+    second_request_deadline = (
+        time.monotonic() + total_timeout if total_timeout is not None else None
+    )
+    # One record per provider request: a replaced answer and its second request are two.
+    request_number = 1
+    larger_request = False
+
+    def record_replaced_answer(replaced: ReplacedAnswer) -> None:
+        nonlocal request_number, larger_request, max_tokens, allow_max_tokens_bump
+        _persist_answered_attempt(
+            replaced.result,
+            attempt_number=request_number,
+            model_config_id=mc_norm,
+            error_type=(AnswerCutOffError if replaced.cut_off else LiteLLMCompletionRejectedError)
+            .__name__,
+            error_message=replaced.reason[:2000],
+        )
+        request_number += 1
+        if replaced.cut_off:
+            # A later attempt starts with the larger limit. It must not pay for the short
+            # answer again, and it must not grow a second time.
+            larger_request = True
+            max_tokens = replaced.next_max_tokens
+            allow_max_tokens_bump = False
+
     last_err: Exception | None = None
     for attempt_idx in range(max_retries):
+        attempt_timeout = float(timeout)
+        if larger_request and second_request_deadline is not None:
+            attempt_timeout = float(max(1, int(second_request_deadline - time.monotonic())))
         try:
             logger.info(
                 "LiteLLM attempt %s/%s model=%s prompt_chars=%d system_chars=%d images=%d "
@@ -176,7 +246,7 @@ def call_llm_tracked_sync(
                 len(images or ()),
                 max_tokens,
                 force_json,
-                timeout,
+                attempt_timeout,
                 mc_norm or "none",
             )
             result = completion_text_sync(
@@ -186,30 +256,15 @@ def call_llm_tracked_sync(
                 api_base=api_base,
                 max_tokens=max_tokens,
                 temperature=float(temperature),
-                timeout=float(timeout),
+                timeout=attempt_timeout,
                 force_json_response=bool(force_json),
                 allow_max_tokens_bump=allow_max_tokens_bump,
                 reasoning_effort=reasoning_effort,
+                second_request_deadline=second_request_deadline,
+                on_replaced_answer=record_replaced_answer,
             )
-            snap = {"provider": result.provider, "provider_model_id": result.provider_model_id}
-            persist_llm_attempt(
-                provider=result.provider,
-                provider_model_id=result.provider_model_id,
-                status="succeeded",
-                attempt_number=attempt_idx + 1,
-                model_config_id=mc_norm,
-                model_config_snapshot_json=snap,
-                prompt_tokens=result.prompt_tokens,
-                completion_tokens=result.completion_tokens,
-                total_tokens=result.total_tokens,
-                estimated_cost=result.estimated_cost,
-                currency=result.currency,
-                cost_estimate_incomplete=result.cost_estimate_incomplete,
-                latency_ms=result.latency_ms,
-                provider_request_id=None,
-                error_type=None,
-                error_message=None,
-                cost_estimate_source=result.cost_estimate_source,
+            _persist_answered_attempt(
+                result, attempt_number=request_number, model_config_id=mc_norm
             )
             logger.info(
                 "LiteLLM ok model=%s latency_ms=%s prompt_tokens=%s completion_tokens=%s "
@@ -227,7 +282,6 @@ def call_llm_tracked_sync(
             return clean_json_response_text(text) if force_json else text
         except LiteLLMCompletionRejectedError as exc:
             last_err = exc
-            r = exc.result
             err_type = type(exc).__name__
             err_msg = str(exc)[:2000]
             logger.warning(
@@ -238,27 +292,15 @@ def call_llm_tracked_sync(
                 err_type,
                 err_msg[:500],
             )
-            snap = {"provider": r.provider, "provider_model_id": r.provider_model_id}
-            persist_llm_attempt(
-                provider=r.provider,
-                provider_model_id=r.provider_model_id,
-                status="failed",
-                attempt_number=attempt_idx + 1,
+            _persist_answered_attempt(
+                exc.result,
+                attempt_number=request_number,
                 model_config_id=mc_norm,
-                model_config_snapshot_json=snap,
-                prompt_tokens=r.prompt_tokens,
-                completion_tokens=r.completion_tokens,
-                total_tokens=r.total_tokens,
-                estimated_cost=r.estimated_cost,
-                currency=r.currency,
-                cost_estimate_incomplete=r.cost_estimate_incomplete,
-                latency_ms=r.latency_ms,
-                provider_request_id=None,
                 error_type=err_type,
                 error_message=err_msg,
-                cost_estimate_source=r.cost_estimate_source,
             )
-            # Deterministic reject (empty JSON, refusal): identical input fails again; do not retry.
+            # Deterministic reject (empty JSON, refusal, cut-off answer): identical input fails
+            # again; do not retry.
             raise Exception(f"LLM call failed: {exc}") from exc
         except Exception as exc:
             last_err = exc
@@ -277,7 +319,7 @@ def call_llm_tracked_sync(
                 provider="unknown",
                 provider_model_id=lm_model,
                 status="failed",
-                attempt_number=attempt_idx + 1,
+                attempt_number=request_number,
                 model_config_id=mc_norm,
                 model_config_snapshot_json=snap,
                 prompt_tokens=None,
@@ -293,6 +335,10 @@ def call_llm_tracked_sync(
                 error_message=err_msg,
                 cost_estimate_source=COST_ESTIMATE_SOURCE_NO_RESPONSE,
             )
+            request_number += 1
+            if larger_request and isinstance(exc, (litellm.Timeout, TimeoutError)):
+                # Another try would bill the same long answer again and time out again.
+                raise Exception(f"LLM call failed after {attempt_idx + 1} attempts: {exc}") from exc
             if attempt_idx < max_retries - 1:
                 wait_time = 2**attempt_idx
                 time.sleep(wait_time)

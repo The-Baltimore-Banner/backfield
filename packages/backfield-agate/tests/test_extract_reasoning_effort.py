@@ -120,3 +120,5 @@ def test_chunked_extract_passes_reasoning_effort() -> None:
     assert out["document_chunker"]["chunking_summary"]["chunk_count"] >= 2
     assert len(calls) >= 2
     assert {c["reasoning_effort"] for c in calls} == {"low"}
+    # A second request after a cut-off answer may use the rest of each chunk's wait.
+    assert all(c["total_timeout"] > c["timeout"] for c in calls)

@@ -465,7 +465,12 @@ deliberate short-term choice; chunked or averaged embeddings would be a future c
 GPT-5.6 extract completions (`gpt-5.6`, Sol, Terra, Luna) always send
 `reasoning_effort=none` and an explicit completion budget (default 8,192 tokens,
 retried once if the JSON is empty or truncated). Do not fall back to `minimal`; 5.6
-does not support it. Place, Person, and Organization Extract send
+does not support it. Claude gets the same explicit budget when the answer must be JSON (less if
+the model allows less), because Amazon Bedrock otherwise applies a low default. An answer that
+reaches its limit is asked for once more with a larger one, for every model; see
+[Extract nodes fail with a cut-off answer or truncated JSON](../operations/troubleshooting.md#extract-nodes-fail-with-a-cut-off-answer-or-truncated-json).
+Pass `total_timeout` to `call_llm` when the node waits longer than one request's `timeout`, so
+that second request can finish. Place, Person, and Organization Extract send
 `reasoning_effort=low` to the original GPT-5 family (`gpt-5`, `gpt-5-mini`,
 `gpt-5-nano`): at `minimal`, nano answers the extract prompt with an empty list for
 articles full of entities. Other GPT-5 calls still pick the lowest LiteLLM-supported
