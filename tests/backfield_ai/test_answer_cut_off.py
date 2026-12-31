@@ -7,6 +7,7 @@ sends to Amazon Bedrock and not only the arguments we pass to LiteLLM.
 from __future__ import annotations
 
 import json
+import time
 from collections.abc import Callable
 from decimal import Decimal
 from typing import Any
@@ -281,6 +282,7 @@ def _openai_style_reply(text: str, finish: str, completion_tokens: int) -> litel
         (4096, 128_000, 16_384),
         (30_000, 128_000, 65_536),
         (4096, 8192, 8192),
+        (8192, 10_000, 10_000),
         # The provider's default already was (about) the most the model can give.
         (16_384, 16_384, None),
         (65_530, 65_535, None),
@@ -473,3 +475,42 @@ def test_larger_request_that_times_out_after_throttling_is_not_sent_again(
         _call(max_retries=5)
 
     assert len(fake.requests) == 3
+    assert records[2]["estimated_cost"] is None
+    assert records[2]["cost_estimate_incomplete"] is True
+
+
+def test_no_second_request_when_the_caller_has_no_time_left(
+    provider: Any, records: list[dict[str, Any]]
+) -> None:
+    fake = provider(_bedrock_reply(CUT_OFF, "max_tokens"), _bedrock_reply(COMPLETE))
+
+    with pytest.raises(Exception, match="output limit of 8192 tokens"):
+        _call(total_timeout=0.5)
+
+    assert len(fake.requests) == 1
+    assert len(records) == 1
+
+
+def test_no_further_request_when_the_time_runs_out_after_throttling(
+    provider: Any, records: list[dict[str, Any]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake = provider(
+        _bedrock_reply(CUT_OFF, "max_tokens"),
+        httpx.Response(429, json={"message": "Too many tokens, please wait"}),
+        _bedrock_reply(COMPLETE),
+    )
+    real_monotonic = time.monotonic
+    waited = 0.0
+
+    def wait(_seconds: float) -> None:
+        nonlocal waited
+        waited = 700.0
+
+    monkeypatch.setattr(agate_llm_bridge.time, "sleep", wait)
+    monkeypatch.setattr(agate_llm_bridge.time, "monotonic", lambda: real_monotonic() + waited)
+
+    with pytest.raises(Exception, match="LLM call failed after 1 attempts"):
+        _call()
+
+    assert len(fake.requests) == 2
+    assert len(records) == 2

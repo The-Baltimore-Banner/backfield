@@ -40,7 +40,7 @@ _CLAUDE_JSON_DEFAULT_MAX_TOKENS = 8192
 _UNLISTED_CLAUDE_MAX_TOKENS = 4096
 # With no limit sent, the length of the cut-off answer stands in for the provider's default. A
 # second request must allow clearly more than that, or the default was already the maximum.
-_MIN_GROWTH_OVER_PROVIDER_DEFAULT = 1.25
+_MIN_GROWTH_OVER_PROVIDER_DEFAULT = 1.05
 
 
 @dataclass(frozen=True)
@@ -517,15 +517,16 @@ def _cut_off_message(answer: _ProviderAnswer, *, litellm_model: str, max_tokens:
     )
 
 
-def _second_request_timeout(timeout: float, deadline: float | None) -> float:
-    """Time for the larger second request: what is left of the caller's total wait.
+def larger_request_timeout(timeout: float, deadline: float | None) -> float | None:
+    """Time for a larger request: what is left of the caller's total wait, or None if none is.
 
     The answer arrives in one piece at the end, so a longer answer needs a longer wait. Whole
     seconds, because LiteLLM keeps one HTTP client for each distinct timeout.
     """
     if deadline is None:
         return timeout
-    return float(max(1, int(deadline - time.monotonic())))
+    seconds_left = int(deadline - time.monotonic())
+    return float(seconds_left) if seconds_left >= 1 else None
 
 
 def _request_larger_answer(
@@ -703,8 +704,11 @@ def completion_text_sync(
     ):
         first_max_tokens: int | None = kwargs.get("max_tokens")
         next_max_tokens = _next_max_tokens(litellm_model, first_max_tokens, answer)
-        if next_max_tokens is not None:
-            cut_off = answer.finish == "length"
+        cut_off = answer.finish == "length"
+        next_timeout = (
+            larger_request_timeout(timeout, second_request_deadline) if cut_off else timeout
+        )
+        if next_max_tokens is not None and next_timeout is not None:
             logger.info(
                 "LiteLLM unusable output; retry max_tokens=%s (was %s, finish_reason=%s, empty=%s)",
                 next_max_tokens,
@@ -730,8 +734,8 @@ def completion_text_sync(
                     )
                 )
             kwargs["max_tokens"] = next_max_tokens
+            kwargs["timeout"] = next_timeout
             if cut_off:
-                kwargs["timeout"] = _second_request_timeout(timeout, second_request_deadline)
                 answer = _request_larger_answer(
                     kwargs,
                     first=answer,

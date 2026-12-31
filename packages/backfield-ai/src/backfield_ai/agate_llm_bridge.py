@@ -17,9 +17,11 @@ from backfield_ai.completion import (
     LiteLLMCompletionResult,
     ReplacedAnswer,
     completion_text_sync,
+    larger_request_timeout,
 )
 from backfield_ai.constants import (
     COST_ESTIMATE_SOURCE_NO_RESPONSE,
+    COST_ESTIMATE_SOURCE_UNAVAILABLE,
     DEFAULT_AI_CURRENCY,
     DEFAULT_LLM_MODEL,
 )
@@ -232,8 +234,14 @@ def call_llm_tracked_sync(
     last_err: Exception | None = None
     for attempt_idx in range(max_retries):
         attempt_timeout = float(timeout)
-        if larger_request and second_request_deadline is not None:
-            attempt_timeout = float(max(1, int(second_request_deadline - time.monotonic())))
+        if larger_request:
+            time_left = larger_request_timeout(attempt_timeout, second_request_deadline)
+            if time_left is None:
+                # The caller has stopped waiting; another request would only cost money.
+                raise Exception(
+                    f"LLM call failed after {attempt_idx} attempts: {last_err}"
+                ) from last_err
+            attempt_timeout = time_left
         try:
             logger.info(
                 "LiteLLM attempt %s/%s model=%s prompt_chars=%d system_chars=%d images=%d "
@@ -315,6 +323,9 @@ def call_llm_tracked_sync(
                 err_msg[:500],
             )
             snap = {"litellm_model": lm_model}
+            larger_request_timed_out = larger_request and isinstance(
+                exc, (litellm.Timeout, TimeoutError)
+            )
             persist_llm_attempt(
                 provider="unknown",
                 provider_model_id=lm_model,
@@ -325,18 +336,23 @@ def call_llm_tracked_sync(
                 prompt_tokens=None,
                 completion_tokens=None,
                 total_tokens=None,
-                # No response came back, so there was nothing to bill or price.
-                estimated_cost=Decimal(0),
+                # No response came back, so there was nothing to bill or price. A long answer
+                # that timed out is the exception: the provider may bill what nobody read.
+                estimated_cost=None if larger_request_timed_out else Decimal(0),
                 currency=DEFAULT_AI_CURRENCY,
-                cost_estimate_incomplete=False,
+                cost_estimate_incomplete=larger_request_timed_out,
                 latency_ms=None,
                 provider_request_id=None,
                 error_type=err_type,
                 error_message=err_msg,
-                cost_estimate_source=COST_ESTIMATE_SOURCE_NO_RESPONSE,
+                cost_estimate_source=(
+                    COST_ESTIMATE_SOURCE_UNAVAILABLE
+                    if larger_request_timed_out
+                    else COST_ESTIMATE_SOURCE_NO_RESPONSE
+                ),
             )
             request_number += 1
-            if larger_request and isinstance(exc, (litellm.Timeout, TimeoutError)):
+            if larger_request_timed_out:
                 # Another try would bill the same long answer again and time out again.
                 raise Exception(f"LLM call failed after {attempt_idx + 1} attempts: {exc}") from exc
             if attempt_idx < max_retries - 1:
