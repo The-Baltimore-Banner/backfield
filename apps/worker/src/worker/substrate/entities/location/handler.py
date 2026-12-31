@@ -54,6 +54,7 @@ from worker.substrate.entities.location.upsert import (
     _iter_place_entries,
     _upsert_location,
     location_identities_for_entries,
+    records_of_identities,
     replaced_street_names,
 )
 from worker.substrate.entities.lock_order import (
@@ -214,6 +215,7 @@ class LocationPersistHandler:
             project_id=ctx.project_id,
             fingerprints=fingerprints,
             external_identities=external_identities,
+            record_ids=records_of_identities(external_identities),
             street_names=replaced_street_names(_iter_place_entries(places)),
         )
         sources = SourcesOfRun()

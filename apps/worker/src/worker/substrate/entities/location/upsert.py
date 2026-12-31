@@ -16,6 +16,7 @@ from backfield_entities.entities.location.geometry_apply import (
     clear_geometry_editorial_override,
     substrate_has_editorial_geometry_override,
 )
+from backfield_entities.entities.location.place_name_reviews import PLACE_NAME_REVIEW_SOURCE
 from backfield_entities.geo.area_disposition import (
     ABSTAINED_AMBIGUOUS_BOUNDARY,
     ABSTAINED_NO_BOUNDARY,
@@ -521,6 +522,15 @@ def location_identities_for_entries(
     return fingerprints, external_identities
 
 
+def records_of_identities(external_identities: Iterable[tuple[str, str]]) -> set[str]:
+    """The Stylebook records that answered. An upsert can use a place that is linked to one."""
+    return {
+        _stylebook_canonical_uuid_only(external_id)
+        for source, external_id in external_identities
+        if source == "stylebook_location"
+    }
+
+
 def _replaces_street_box(bucket: str, entry: dict[str, Any]) -> bool:
     """True when the entry is a new answer for a street: a line, or the decision to have no shape.
 
@@ -762,6 +772,33 @@ def _select_existing_substrate_location(
     ).first()
 
 
+def _select_place_of_record(
+    session: Session, *, project_id: int, record_id: str, name: str, location_type: str | None
+) -> SubstrateLocation | None:
+    """Load the saved place with this name and type that is linked to a Stylebook record, locked.
+
+    A place that was saved from a map answer has the id of that answer. When the Stylebook answers
+    for the same place later, only the link says that it is saved already. Places with different
+    names can share a record, so the name must be the same in the way that ids compare it. A place
+    that a person edited comes first, and then the oldest one.
+    """
+    rows = session.exec(
+        select(SubstrateLocation)
+        .where(
+            col(SubstrateLocation.project_id) == project_id,
+            col(SubstrateLocation.stylebook_location_canonical_id) == record_id,
+            col(SubstrateLocation.location_type).is_not_distinct_from(location_type),
+            col(SubstrateLocation.source_kind) != PLACE_NAME_REVIEW_SOURCE,
+        )
+        .order_by(col(SubstrateLocation.id))
+        .with_for_update(key_share=True)
+        .execution_options(populate_existing=True)
+    ).all()
+    wanted = _stylebook_place_name_identity_suffix(name)
+    same = [row for row in rows if _stylebook_place_name_identity_suffix(row.name) == wanted]
+    return min(same, key=lambda row: not row.edited_by_person, default=None)
+
+
 def _fetch_substrate_location_after_unique_violation(
     session: Session,
     *,
@@ -804,7 +841,7 @@ def _apply_substrate_location_merge(
     status: str,
     external_source: str | None,
     external_id: str | None,
-    fingerprint: str,
+    fingerprint: str | None,
     geocode_type: str | None,
     geocode_layer: str | None = None,
     geometry_kind: str | None = None,
@@ -1089,7 +1126,7 @@ def _upsert_location(
     authoritative_rejection = fields.authoritative_rejection
     external_source = fields.external_source
     external_id = fields.external_id
-    fingerprint = fields.fingerprint
+    fingerprint: str | None = fields.fingerprint
     geocoded = entry.get("geocoded")
 
     router_audit = _router_audit_from_place_entry(entry)
@@ -1112,8 +1149,33 @@ def _upsert_location(
         project_id=project_id,
         external_source=external_source,
         external_id=external_id,
-        fingerprint=fingerprint,
+        fingerprint=fields.fingerprint,
     )
+    found_by_record = False
+    if loc is None and external_source == "stylebook_location" and external_id:
+        loc = _select_place_of_record(
+            session,
+            project_id=project_id,
+            record_id=_stylebook_canonical_uuid_only(external_id),
+            name=display_name,
+            location_type=location_type_str,
+        )
+        if loc is not None:
+            # The place keeps its identity, also an empty one: a later map answer finds it by that
+            # identity, and a later Stylebook answer finds it by the link. It also keeps its
+            # address or the lack of one, because the answer only has the label of the record.
+            found_by_record = True
+            external_source, external_id = loc.external_source, loc.external_id
+            fingerprint = loc.identity_fingerprint
+            formatted_address = loc.formatted_address
+            same_shape = boundary_id == loc.boundary_id and (
+                geometry_json is None or same_geometry_shape(geometry_json, _current_shape(loc))
+            )
+            if geocode_type != _CACHE_GEOCODE_TYPE and (
+                same_shape or substrate_has_editorial_geometry_override(loc)
+            ):
+                # The type says who gave the shape, and the place keeps its shape.
+                geocode_type = None
     street_abstained = entry.get(DISPOSITION_KEY) in STREET_ABSTENTIONS
     if update_existing and _replaces_street_box(bucket, entry):
         older = _older_street_rows(session, project_id=project_id, normalized=normalized)
@@ -1182,7 +1244,7 @@ def _upsert_location(
                 project_id=project_id,
                 external_source=external_source,
                 external_id=external_id,
-                identity_fingerprint=fingerprint,
+                identity_fingerprint=fields.fingerprint,
             )
             if loc is None:
                 raise RuntimeError(
@@ -1297,6 +1359,9 @@ def _upsert_location(
     session.add(loc)
     session.flush()
     if bucket != "needs_review" and not street_abstained:
+        if found_by_record:
+            # The cache row keeps the map answer, which has the id of the place.
+            return LocationUpsertResult(location=loc, created=False, updated=True)
         _upsert_location_cache(
             session,
             project_id=project_id,

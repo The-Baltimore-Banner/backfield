@@ -149,7 +149,13 @@ def test_handlers_prelock_existing_rows_by_identity(monkeypatch) -> None:
     monkeypatch.setattr(
         location_handler,
         "lock_location_rows",
-        _recorder("location", f="fingerprints", e="external_identities", s="street_names"),
+        _recorder(
+            "location",
+            f="fingerprints",
+            e="external_identities",
+            r="record_ids",
+            s="street_names",
+        ),
     )
 
     places = _city_places()
@@ -160,6 +166,15 @@ def test_handlers_prelock_existing_rows_by_identity(monkeypatch) -> None:
             "location": "Light Street, Chicago, IL",
             "type": "street_road",
             "geocode_disposition": "abstained_no_line",
+        }
+    ]
+    # An answer of the Stylebook can use a place that is linked to the record.
+    places["areas"]["counties"] = [
+        {
+            "id": "stylebook:record-1",
+            "location": "Cook County, IL",
+            "type": "county",
+            "geocode": {"geocode_type": "stylebook", "result": {"id": "stylebook:record-1"}},
         }
     ]
     engine = create_engine("sqlite://", echo=False)
@@ -186,13 +201,17 @@ def test_handlers_prelock_existing_rows_by_identity(monkeypatch) -> None:
 
         person = session.exec(select(SubstratePerson)).one()
         organization = session.exec(select(SubstrateOrganization)).one()
-        location, street = session.exec(select(SubstrateLocation).order_by("id")).all()
+        by_type = {row.location_type: row for row in session.exec(select(SubstrateLocation))}
+        location, street, county = (by_type[t] for t in ("city", "street_road", "county"))
 
     assert recorded["person"]["f"] == [person.identity_fingerprint]
     assert recorded["org"]["f"] == [organization.identity_fingerprint]
     assert recorded["location"]["f"] == sorted(
-        [location.identity_fingerprint, street.identity_fingerprint]
+        row.identity_fingerprint for row in (location, street, county)
     )
     assert recorded["location"]["s"] == [street.normalized_name]
-    assert recorded["location"]["e"] == [(location.external_source, location.external_id)]
+    assert recorded["location"]["e"] == sorted(
+        (row.external_source, row.external_id) for row in (location, county)
+    )
+    assert recorded["location"]["r"] == ["record-1"]
     assert recorded["person"]["project_id"] == project_id
