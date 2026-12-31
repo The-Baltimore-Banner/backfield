@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from typing import Any
 from unittest.mock import MagicMock, patch
 
@@ -103,6 +104,7 @@ def test_organization_extract_gives_each_model_request_the_short_timeout(
         ],
         edges=[Edge(source="a", target="b", sourceHandle="text", targetHandle="text")],
     )
+    started = time.monotonic()
     with patch(
         "agate_nodes.organization_extract.node_port.call_llm",
         return_value='{"organizations": []}',
@@ -110,3 +112,50 @@ def test_organization_extract_gives_each_model_request_the_short_timeout(
         execute_graph(spec)
 
     assert call_llm.call_args.kwargs["timeout"] == 120.0
+    # A second, longer request after a cut-off answer may use the rest of the node's budget.
+    assert call_llm.call_args.kwargs["deadline"] - started == pytest.approx(600.0, abs=5.0)
+
+
+@pytest.mark.parametrize(
+    ("node_type", "module", "reply", "params"),
+    [
+        ("PlaceExtract", "place_extract", '{"locations": []}', {}),
+        ("PersonExtract", "person_extract", '{"people": []}', {}),
+        (
+            "CustomExtract",
+            "custom_extract",
+            '{"records": []}',
+            {
+                "record_type": "fee",
+                "fields": [{"name": "amount", "type": "string"}],
+            },
+        ),
+        ("ArticleMetadata", "article_metadata", '{"category": "other"}', {}),
+    ],
+)
+def test_extract_nodes_give_a_second_request_the_rest_of_their_budget(
+    monkeypatch: pytest.MonkeyPatch,
+    node_type: str,
+    module: str,
+    reply: str,
+    params: dict[str, Any],
+) -> None:
+    monkeypatch.delenv("EXTRACT_LLM_ATTEMPT_TIMEOUT_S", raising=False)
+    spec = GraphSpec(
+        name="second-request-budget",
+        nodes=[
+            NodeConfig(id="a", type="TextInput", params={"text": "Cook County approved funding."}),
+            NodeConfig(id="b", type=node_type, params={"llmTimeout": 600, **params}),
+        ],
+        edges=[Edge(source="a", target="b", sourceHandle="text", targetHandle="text")],
+    )
+    started = time.monotonic()
+    with patch(f"agate_nodes.{module}.node_port.call_llm", return_value=reply) as call_llm:
+        try:
+            execute_graph(spec)
+        except GraphExecutionError:
+            # Only the call is under test, not how each node reads its answer.
+            assert call_llm.called
+
+    assert call_llm.call_args.kwargs["timeout"] == 120.0
+    assert call_llm.call_args.kwargs["deadline"] - started == pytest.approx(600.0, abs=5.0)

@@ -4,14 +4,19 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from decimal import Decimal
 from typing import Any
 
 import litellm
 
-from backfield_ai.cost_estimate import litellm_estimated_cost_from_response
+from backfield_ai.cost_estimate import (
+    litellm_estimated_cost_from_response,
+    zero_cost_for_attempt_without_response,
+)
 from backfield_ai.json_clean import clean_json_response_text
 from backfield_ai.prompt_budget import resolve_model_context_limits
 
@@ -27,6 +32,19 @@ _OUTPUT_RETRY_GROWTH = 4
 # ``max_completion_tokens`` (visible + reasoning tokens).
 _GPT56_DEFAULT_MAX_COMPLETION_TOKENS = 8192
 _JSON_EXTRACT_DEFAULT_MAX_COMPLETION_TOKENS = _GPT56_DEFAULT_MAX_COMPLETION_TOKENS
+# First output limit for Claude when the caller wants JSON and sets no limit. Without one,
+# Amazon Bedrock applies its own default, which can be 4,096 tokens on a model that allows
+# 128,000. Thinking tokens count against the limit too. A longer first limit would not fit the
+# extract nodes' per-request timeout, so a long answer gets its room from the second request.
+_CLAUDE_JSON_DEFAULT_MAX_TOKENS = 8192
+# Claude models that LiteLLM does not list: the smallest output limit any Claude model has.
+_UNLISTED_CLAUDE_MAX_TOKENS = 4096
+# ``claude`` where a model name starts, not inside a name that someone chose for another model
+# (``openai/ft:gpt-4o-mini:newsroom:claude-replacement``).
+_CLAUDE_MODEL_NAME = re.compile(r"(?:^|[/.])claude[-.]", re.IGNORECASE)
+# With no limit sent, the length of the cut-off answer stands in for the provider's default. A
+# second request must allow clearly more than that, or the default was already the maximum.
+_MIN_GROWTH_OVER_PROVIDER_DEFAULT = 1.05
 
 
 @dataclass(frozen=True)
@@ -53,6 +71,31 @@ class LiteLLMCompletionRejectedError(RuntimeError):
     def __init__(self, message: str, *, result: LiteLLMCompletionResult) -> None:
         super().__init__(message)
         self.result = result
+
+
+class AnswerCutOffError(LiteLLMCompletionRejectedError):
+    """The answer reached the output limit, so it is incomplete and cannot be used."""
+
+
+@dataclass(frozen=True)
+class ReplacedAnswer:
+    """A billed answer that could not be used and that a second request will replace."""
+
+    result: LiteLLMCompletionResult
+    reason: str
+    cut_off: bool
+    next_max_tokens: int
+
+
+@dataclass(frozen=True)
+class _ProviderAnswer:
+    """One provider response with the parts that decide whether it is usable."""
+
+    response: Any
+    choice: Any
+    text: str
+    finish: str | None
+    latency_ms: int
 
 
 def _litellm_json_object_response_format_supported(litellm_model: str) -> bool:
@@ -269,17 +312,35 @@ def _assistant_json_is_parseable(text: str) -> bool:
         return False
     try:
         json.loads(candidate)
-    except json.JSONDecodeError:
+    except (ValueError, RecursionError):
+        # A model that repeats "[" can nest deeper than the decoder allows.
         return False
     return True
 
 
-def _effective_max_tokens(litellm_model: str, max_tokens: int | None) -> int | None:
-    """Caller cap, or a GPT-5.6 / GPT-6 default so JSON extract is not left uncapped."""
+def _is_claude(litellm_model: str) -> bool:
+    """True for Claude on any route (Anthropic, Amazon Bedrock, Vertex AI, OpenRouter, ...)."""
+    return _CLAUDE_MODEL_NAME.search(litellm_model.strip()) is not None
+
+
+def _effective_max_tokens(
+    litellm_model: str,
+    max_tokens: int | None,
+    *,
+    force_json_response: bool,
+) -> int | None:
+    """Caller cap, or a default for models whose JSON would otherwise be cut off too early.
+
+    GPT-5.6 and GPT-6 always get one. Claude gets one for JSON answers, never above the
+    model's own output limit. Other models keep the provider's default.
+    """
     if max_tokens is not None:
         return max_tokens
     if _needs_json_completion_guardrails(litellm_model):
         return _JSON_EXTRACT_DEFAULT_MAX_COMPLETION_TOKENS
+    if force_json_response and _is_claude(litellm_model):
+        model_limit = resolve_model_context_limits(litellm_model).max_output_tokens
+        return min(model_limit or _UNLISTED_CLAUDE_MAX_TOKENS, _CLAUDE_JSON_DEFAULT_MAX_TOKENS)
     return None
 
 
@@ -296,6 +357,20 @@ def _retry_max_tokens(litellm_model: str, current: int, finish: str | None) -> i
     ceiling = min(model_limit or _MAX_OUTPUT_RETRY_CEILING, _MAX_OUTPUT_RETRY_CEILING)
     grown = min(max(current * _OUTPUT_RETRY_GROWTH, 8192), ceiling)
     if grown <= current:
+        return None
+    return grown
+
+
+def _next_max_tokens(litellm_model: str, sent: int | None, answer: _ProviderAnswer) -> int | None:
+    """Output limit for the second request, or None when a second request cannot help."""
+    if sent is not None:
+        return _retry_max_tokens(litellm_model, sent, answer.finish)
+    if answer.finish != "length":
+        return None
+    _prompt, produced, _total = _usage_from_response(answer.response)
+    reached = produced or 0
+    grown = _retry_max_tokens(litellm_model, reached, answer.finish)
+    if grown is None or grown < reached * _MIN_GROWTH_OVER_PROVIDER_DEFAULT:
         return None
     return grown
 
@@ -321,11 +396,13 @@ def _needs_output_budget_retry(
     force_json_response: bool,
     litellm_model: str,
 ) -> bool:
-    """Retry once when the model spent the budget before usable JSON arrived."""
+    """Retry once when the model spent the budget before a usable answer arrived."""
     if finish == "content_filter":
         # The provider stopped the reply on purpose; asking again gets the same answer.
         return False
-    if text == "" and finish == "length":
+    if finish == "length" and (
+        text == "" or (force_json_response and not _assistant_json_is_parseable(text))
+    ):
         return True
     if (
         _needs_json_completion_guardrails(litellm_model)
@@ -371,6 +448,192 @@ def _apply_gpt5_litellm_kwargs(litellm_model: str, kwargs: dict[str, Any]) -> No
         kwargs["reasoning_effort"] = effort
 
 
+def _request_answer(kwargs: dict[str, Any]) -> _ProviderAnswer:
+    """Send one provider request and report it to the external-request metrics."""
+    from backfield_observability.external import emit_external_request
+
+    t0 = time.perf_counter()
+    try:
+        response = litellm.completion(**kwargs)
+    except Exception as exc:
+        emit_external_request(
+            operation="llm",
+            duration_seconds=time.perf_counter() - t0,
+            failed=True,
+            provider="litellm",
+            error_type=type(exc).__name__,
+            outcome="exception",
+        )
+        raise
+    latency_ms = int((time.perf_counter() - t0) * 1000)
+    emit_external_request(
+        operation="llm",
+        duration_seconds=latency_ms / 1000.0,
+        failed=False,
+        provider="litellm",
+        outcome="success",
+    )
+    choice = response.choices[0]
+    return _ProviderAnswer(
+        response=response,
+        choice=choice,
+        text=_extract_message_content_text(choice.message),
+        finish=getattr(choice, "finish_reason", None),
+        latency_ms=latency_ms,
+    )
+
+
+def _result_from_answer(
+    answer: _ProviderAnswer, *, litellm_model: str, text: str | None = None
+) -> LiteLLMCompletionResult:
+    return _build_completion_result(
+        resp=answer.response,
+        litellm_model=litellm_model,
+        text=answer.text if text is None else text,
+        latency_ms=answer.latency_ms,
+    )
+
+
+def _raise_if_refused(answer: _ProviderAnswer, *, litellm_model: str) -> None:
+    refusal = getattr(answer.choice.message, "refusal", None)
+    if refusal is not None and str(refusal).strip():
+        raise LiteLLMCompletionRejectedError(
+            f"Model refused to produce output: {refusal!r}",
+            result=_result_from_answer(answer, litellm_model=litellm_model, text=""),
+        )
+
+
+def _output_limit_label(answer: _ProviderAnswer, max_tokens: int | None) -> str:
+    """The limit an answer reached: the one we sent, else the length the provider allowed."""
+    if max_tokens is not None:
+        return f"{max_tokens} tokens"
+    _prompt, produced, _total = _usage_from_response(answer.response)
+    if produced:
+        return f"{produced} tokens (the provider's default)"
+    return "the provider's default"
+
+
+def _cut_off_message(answer: _ProviderAnswer, *, litellm_model: str, max_tokens: int | None) -> str:
+    # The end of the answer shows whether the model was repeating itself.
+    return (
+        "The model's answer was cut off because it reached the output limit of "
+        f"{_output_limit_label(answer, max_tokens)}, so it is incomplete and was not used "
+        f"(model={litellm_model!r}, output_chars={len(answer.text)}, tail={answer.text[-300:]!r})."
+    )
+
+
+def larger_request_timeout(timeout: float, deadline: float | None) -> float | None:
+    """Time for a larger request: what is left of the caller's total wait, or None if none is.
+
+    The answer arrives in one piece at the end, so a longer answer needs a longer wait. Whole
+    seconds, because LiteLLM keeps one HTTP client for each distinct timeout.
+    """
+    if deadline is None:
+        return timeout
+    seconds_left = int(deadline - time.monotonic())
+    return float(seconds_left) if seconds_left >= 1 else None
+
+
+def _request_larger_answer(
+    kwargs: dict[str, Any],
+    *,
+    first: _ProviderAnswer,
+    first_max_tokens: int | None,
+    litellm_model: str,
+) -> _ProviderAnswer:
+    """Send the second request after a cut-off answer.
+
+    A timeout, or a provider that refuses the larger limit, ends the call: starting over would
+    bill the same long answer again. Other errors (throttling, server errors) pass through.
+    """
+    t0 = time.perf_counter()
+    try:
+        return _request_answer(kwargs)
+    except (litellm.Timeout, TimeoutError, litellm.BadRequestError) as exc:
+        # A provider that rejects the request bills nothing. After a timeout it may bill the
+        # answer that nobody read, so that cost is unknown and not zero.
+        rejected = isinstance(exc, litellm.BadRequestError)
+        cost, incomplete, source, currency = (
+            zero_cost_for_attempt_without_response()
+            if rejected
+            else litellm_estimated_cost_from_response(None)
+        )
+        first_result = _result_from_answer(first, litellm_model=litellm_model)
+        label = _output_limit_label(first, first_max_tokens)
+        raise AnswerCutOffError(
+            "The model's answer was cut off because it reached the output limit of "
+            f"{label}, and a second request with a limit of {kwargs['max_tokens']} tokens "
+            f"failed (model={litellm_model!r}, timeout_s={kwargs['timeout']}, "
+            f"error={type(exc).__name__}: {str(exc)[:300]}).",
+            result=LiteLLMCompletionResult(
+                text="",
+                provider=first_result.provider,
+                provider_model_id=first_result.provider_model_id,
+                prompt_tokens=None,
+                completion_tokens=None,
+                total_tokens=None,
+                estimated_cost=cost,
+                currency=currency,
+                cost_estimate_incomplete=incomplete,
+                cost_estimate_source=source,
+                latency_ms=int((time.perf_counter() - t0) * 1000),
+            ),
+        ) from exc
+
+
+def _raise_if_json_answer_unusable(
+    answer: _ProviderAnswer,
+    *,
+    result: LiteLLMCompletionResult,
+    litellm_model: str,
+    messages: list[dict[str, Any]],
+    max_tokens: int | None,
+) -> None:
+    """Reject an answer that cannot be the JSON the caller asked for, and say why."""
+    text, finish = answer.text, answer.finish
+    if _assistant_json_is_parseable(text):
+        return
+
+    if finish == "content_filter":
+        raise LiteLLMCompletionRejectedError(
+            "The model provider's content filter stopped the reply before it was complete "
+            f"(model={litellm_model!r}, output_chars={len(text)}, "
+            f"filter={_filtered_content_categories(answer.choice)}). Retrying the same input "
+            "gives the same result.",
+            result=result,
+        )
+
+    if finish == "length":
+        raise AnswerCutOffError(
+            _cut_off_message(answer, litellm_model=litellm_model, max_tokens=max_tokens),
+            result=result,
+        )
+
+    prompt_chars = sum(len(str(m.get("content", ""))) for m in messages)
+    max_tokens_label = "omitted (provider default)" if max_tokens is None else str(max_tokens)
+    if text == "":
+        raise LiteLLMCompletionRejectedError(
+            "LiteLLM returned empty assistant content while JSON output was required "
+            f"(model={litellm_model!r}, finish_reason={finish!r}, "
+            f"max_tokens={max_tokens_label}, approx_prompt_chars={prompt_chars}).",
+            result=result,
+        )
+
+    if _needs_json_completion_guardrails(litellm_model):
+        preview = text[:400]
+        # The end of a cut-off reply shows whether the model was repeating itself.
+        tail = text[-300:] if len(text) > 700 else ""
+        raise LiteLLMCompletionRejectedError(
+            "LiteLLM returned truncated or invalid JSON while JSON output was required "
+            f"(model={litellm_model!r}, finish_reason={finish!r}, "
+            f"max_tokens={max_tokens_label}, approx_prompt_chars={prompt_chars}, "
+            f"output_chars={len(text)}, preview={preview!r}"
+            + (f", tail={tail!r}" if tail else "")
+            + ").",
+            result=result,
+        )
+
+
 def completion_text_sync(
     *,
     litellm_model: str,
@@ -383,14 +646,23 @@ def completion_text_sync(
     force_json_response: bool,
     allow_max_tokens_bump: bool = True,
     reasoning_effort: str | None = None,
+    second_request_deadline: float | None = None,
+    on_replaced_answer: Callable[[ReplacedAnswer], None] | None = None,
 ) -> LiteLLMCompletionResult:
-    """Single LiteLLM completion (no Backfield-level retries here).
+    """One LiteLLM completion, with at most one second request for an unusable answer.
 
     When ``max_tokens`` is None, it is omitted so the provider applies model defaults
-    (recommended for most OpenAI models). GPT-5.6 and GPT-6 are the exception: those
+    (recommended for most OpenAI models). GPT-5.6 and GPT-6 are an exception: those
     models get an explicit completion budget so JSON extract is not truncated by hidden
-    reasoning. LiteLLM remaps ``max_tokens`` to ``max_completion_tokens`` for the GPT-5
-    family (and GPT-6 when the provider expects the same shape).
+    reasoning. Claude is the other one, for JSON answers only. LiteLLM remaps
+    ``max_tokens`` to ``max_completion_tokens`` for the GPT-5 family (and GPT-6 when the
+    provider expects the same shape).
+
+    An answer that reached the output limit is asked for once more with more room, for every
+    model, unless ``allow_max_tokens_bump`` is False. That second request may run until
+    ``second_request_deadline`` (``time.monotonic()``) instead of ``timeout``. The result
+    describes the last request only; ``on_replaced_answer`` receives the first answer, with
+    its tokens and cost, before the second request is sent.
     """
     kwargs: dict[str, Any] = {
         "model": litellm_model,
@@ -398,7 +670,9 @@ def completion_text_sync(
         "timeout": timeout,
         "num_retries": 0,
     }
-    effective_max_tokens = _effective_max_tokens(litellm_model, max_tokens)
+    effective_max_tokens = _effective_max_tokens(
+        litellm_model, max_tokens, force_json_response=force_json_response
+    )
     if effective_max_tokens is not None:
         kwargs["max_tokens"] = effective_max_tokens
     if api_key:
@@ -421,154 +695,69 @@ def completion_text_sync(
     if force_json_response and _litellm_json_object_response_format_supported(litellm_model):
         kwargs["response_format"] = {"type": "json_object"}
 
-    t0 = time.perf_counter()
-    try:
-        resp = litellm.completion(**kwargs)
-    except Exception as exc:
-        from backfield_observability.external import emit_external_request
-
-        emit_external_request(
-            operation="llm",
-            duration_seconds=time.perf_counter() - t0,
-            failed=True,
-            provider="litellm",
-            error_type=type(exc).__name__,
-            outcome="exception",
-        )
-        raise
-
-    choice = resp.choices[0]
-    msg = choice.message
-    text = _extract_message_content_text(msg)
-    finish = getattr(choice, "finish_reason", None)
-
-    refusal = getattr(msg, "refusal", None)
-    if refusal is not None and str(refusal).strip():
-        latency_ms_ref = int((time.perf_counter() - t0) * 1000)
-        partial = _build_completion_result(
-            resp=resp,
-            litellm_model=litellm_model,
-            text="",
-            latency_ms=latency_ms_ref,
-        )
-        raise LiteLLMCompletionRejectedError(
-            f"Model refused to produce output: {refusal!r}",
-            result=partial,
-        )
+    answer = _request_answer(kwargs)
+    _raise_if_refused(answer, litellm_model=litellm_model)
 
     # Reasoning models can exhaust max_completion_tokens on hidden reasoning before any
-    # visible assistant text is emitted. GPT-5.6 / GPT-6 can also stop with truncated
-    # nonempty JSON. Retry once with a larger cap when that happens.
+    # visible assistant text is emitted, and a long list can outgrow the limit. GPT-5.6 / GPT-6
+    # can also stop with truncated nonempty JSON. Ask once more when that happens.
     if allow_max_tokens_bump and _needs_output_budget_retry(
-        text=text,
-        finish=finish,
+        text=answer.text,
+        finish=answer.finish,
         force_json_response=force_json_response,
         litellm_model=litellm_model,
     ):
-        current = kwargs.get("max_tokens")
-        if current is not None:
-            current_cap = int(current)
-            retry_cap = _retry_max_tokens(litellm_model, current_cap, finish)
-            if retry_cap is not None:
-                logger.info(
-                    "LiteLLM unusable JSON output; retry max_tokens=%s (was %s, "
-                    "finish_reason=%s, empty=%s)",
-                    retry_cap,
-                    current_cap,
-                    finish,
-                    text == "",
+        first_max_tokens: int | None = kwargs.get("max_tokens")
+        next_max_tokens = _next_max_tokens(litellm_model, first_max_tokens, answer)
+        cut_off = answer.finish == "length"
+        next_timeout = (
+            larger_request_timeout(timeout, second_request_deadline) if cut_off else timeout
+        )
+        if next_max_tokens is not None and next_timeout is not None:
+            logger.info(
+                "LiteLLM unusable output; retry max_tokens=%s (was %s, finish_reason=%s, empty=%s)",
+                next_max_tokens,
+                first_max_tokens,
+                answer.finish,
+                answer.text == "",
+            )
+            if on_replaced_answer is not None:
+                reason = (
+                    _cut_off_message(
+                        answer, litellm_model=litellm_model, max_tokens=first_max_tokens
+                    )
+                    if cut_off
+                    else "The model's answer was not valid JSON, so it was asked for again "
+                    f"(model={litellm_model!r}, finish_reason={answer.finish!r})."
                 )
-                kwargs["max_tokens"] = retry_cap
-                resp = litellm.completion(**kwargs)
-                choice = resp.choices[0]
-                msg = choice.message
-                text = _extract_message_content_text(msg)
-                finish = getattr(choice, "finish_reason", None)
+                on_replaced_answer(
+                    ReplacedAnswer(
+                        result=_result_from_answer(answer, litellm_model=litellm_model),
+                        reason=reason,
+                        cut_off=cut_off,
+                        next_max_tokens=next_max_tokens,
+                    )
+                )
+            kwargs["max_tokens"] = next_max_tokens
+            kwargs["timeout"] = next_timeout
+            if cut_off:
+                answer = _request_larger_answer(
+                    kwargs,
+                    first=answer,
+                    first_max_tokens=first_max_tokens,
+                    litellm_model=litellm_model,
+                )
+            else:
+                answer = _request_answer(kwargs)
+            _raise_if_refused(answer, litellm_model=litellm_model)
 
-    latency_ms = int((time.perf_counter() - t0) * 1000)
-
-    from backfield_observability.external import emit_external_request
-
-    emit_external_request(
-        operation="llm",
-        duration_seconds=latency_ms / 1000.0,
-        failed=False,
-        provider="litellm",
-        outcome="success",
-    )
-
-    if (
-        force_json_response
-        and finish == "content_filter"
-        and (text == "" or not _assistant_json_is_parseable(text))
-    ):
-        partial = _build_completion_result(
-            resp=resp,
+    result = _result_from_answer(answer, litellm_model=litellm_model)
+    if force_json_response:
+        _raise_if_json_answer_unusable(
+            answer,
+            result=result,
             litellm_model=litellm_model,
-            text=text,
-            latency_ms=latency_ms,
+            messages=messages,
+            max_tokens=kwargs.get("max_tokens"),
         )
-        raise LiteLLMCompletionRejectedError(
-            "The model provider's content filter stopped the reply before it was complete "
-            f"(model={litellm_model!r}, output_chars={len(text)}, "
-            f"filter={_filtered_content_categories(choice)}). Retrying the same input "
-            "gives the same result.",
-            result=partial,
-        )
-
-    if force_json_response and text == "":
-        prompt_chars = sum(len(str(m.get("content", ""))) for m in messages)
-        mt_display = kwargs.get("max_tokens")
-        if mt_display is None:
-            mt_display = "omitted (provider default)"
-        partial = _build_completion_result(
-            resp=resp,
-            litellm_model=litellm_model,
-            text="",
-            latency_ms=latency_ms,
-        )
-        raise LiteLLMCompletionRejectedError(
-            "LiteLLM returned empty assistant content while JSON output was required "
-            f"(model={litellm_model!r}, finish_reason={finish!r}, "
-            f"max_tokens={mt_display}, approx_prompt_chars={prompt_chars}). "
-            "If finish_reason is 'length', the completion budget was exhausted before any JSON was "
-            "emitted—shorten the input or pass a higher explicit max_tokens if your provider "
-            "requires one.",
-            result=partial,
-        )
-
-    if (
-        force_json_response
-        and _needs_json_completion_guardrails(litellm_model)
-        and text != ""
-        and not _assistant_json_is_parseable(text)
-    ):
-        prompt_chars = sum(len(str(m.get("content", ""))) for m in messages)
-        mt_display = kwargs.get("max_tokens")
-        if mt_display is None:
-            mt_display = "omitted (provider default)"
-        preview = text[:400]
-        # The end of a cut-off reply shows whether the model was repeating itself.
-        tail = text[-300:] if len(text) > 700 else ""
-        partial = _build_completion_result(
-            resp=resp,
-            litellm_model=litellm_model,
-            text=text,
-            latency_ms=latency_ms,
-        )
-        raise LiteLLMCompletionRejectedError(
-            "LiteLLM returned truncated or invalid JSON while JSON output was required "
-            f"(model={litellm_model!r}, finish_reason={finish!r}, "
-            f"max_tokens={mt_display}, approx_prompt_chars={prompt_chars}, "
-            f"output_chars={len(text)}, preview={preview!r}"
-            + (f", tail={tail!r}" if tail else "")
-            + ").",
-            result=partial,
-        )
-
-    return _build_completion_result(
-        resp=resp,
-        litellm_model=litellm_model,
-        text=text,
-        latency_ms=latency_ms,
-    )
+    return result

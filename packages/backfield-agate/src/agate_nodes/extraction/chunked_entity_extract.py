@@ -104,6 +104,7 @@ async def extract_entities_over_chunks(
                     force_json=True,
                     temperature=0.0,
                     timeout=llm_attempt_timeout(timeout),
+                    deadline=min(deadline, time.monotonic() + timeout),
                     openai_api_key=ctx.get_api_key("OPENAI_API_KEY"),
                     anthropic_api_key=ctx.get_api_key("ANTHROPIC_API_KEY"),
                     gemini_api_key=ctx.get_api_key("GEMINI_API_KEY"),
