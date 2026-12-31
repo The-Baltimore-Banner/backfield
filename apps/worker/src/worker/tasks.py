@@ -5,6 +5,6 @@ Importing the job modules registers every task on ``celery_app``. Task names sta
 """
 
 from worker.celery_app import celery_app
-from worker.jobs import runs, s3, stylebook, webhooks
+from worker.jobs import notices, runs, s3, stylebook, webhooks
 
-__all__ = ["celery_app", "runs", "s3", "stylebook", "webhooks"]
+__all__ = ["celery_app", "notices", "runs", "s3", "stylebook", "webhooks"]

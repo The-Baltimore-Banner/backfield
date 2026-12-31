@@ -12,6 +12,7 @@ vi.mock("@/lib/stylebook-api/placeNames", () => ({
   getPlaceNameUse: vi.fn(),
   listPlaceNameAnswers: vi.fn(),
   listUnresolvedPlaceNames: vi.fn(),
+  sendPlaceNameNoticeAgain: vi.fn(),
   previewPlaceNameUndo: vi.fn(),
   undoPlaceName: vi.fn(),
 }))
@@ -24,6 +25,7 @@ const calif: PlaceNameAnswer = {
   full_name: "Los Angeles, Calif.",
   part: "state",
   meaning: "California",
+  read_as: "California",
   known_spellings: ["CA", "California"],
   within: null,
   story: { title: "A trip west", url: "https://x.test/1" },
@@ -33,6 +35,7 @@ const calif: PlaceNameAnswer = {
   undone: false,
   undone_at: null,
   undone_by: null,
+  notice: { id: 70, email: "sent", slack: "failed" },
 }
 const waiting: PlaceNameUse = {
   id: 9,
@@ -44,11 +47,13 @@ const waiting: PlaceNameUse = {
   state: "waiting",
   answer_id: null,
   answer_meaning: null,
+  answer_undone: false,
   story_meaning: null,
   spelling_meaning: null,
   project_name: "News",
   project_slug: "news",
   stylebook_slug: "main",
+  notice: { id: 90, email: "waiting", slack: "waiting" },
 }
 const item = { article_id: null, story: null, story_url: null, why: null }
 const result: UndoResult = {
@@ -78,8 +83,14 @@ beforeEach(() => {
     items: [calif],
     total: 1,
     learning: true,
+    off_reason: null,
   })
-  vi.mocked(api.listUnresolvedPlaceNames).mockResolvedValue({ items: [waiting], total: 1 })
+  vi.mocked(api.listUnresolvedPlaceNames).mockResolvedValue({
+    items: [waiting],
+    total: 1,
+    learning: true,
+    off_reason: null,
+  })
   vi.mocked(api.previewPlaceNameUndo).mockResolvedValue(result)
   vi.mocked(api.undoPlaceName).mockResolvedValue({ ...result, stories: 3 })
 })
@@ -161,7 +172,10 @@ describe("PlaceNames", () => {
 
   it("does not show the old answer while a new link loads", async () => {
     vi.mocked(api.getPlaceNameAnswer).mockImplementation((_slug, id) =>
-      id === 7 ? Promise.resolve({ item: calif, learning: true }) : new Promise(() => undefined),
+      id === 7 ? Promise.resolve({
+      item: calif,
+      learning: true,
+    off_reason: null }) : new Promise(() => undefined),
     )
     render(
       <MemoryRouter initialEntries={["/stylebook/main/place-names?answer=7"]}>
@@ -197,13 +211,14 @@ describe("PlaceNames", () => {
       items: [{ ...calif, undone: true, undone_by: "Ada", undone_at: "2027-01-03T12:00:00Z" }],
       total: 1,
       learning: false,
+      off_reason: "The AI is off, because the email address is missing.",
     })
     open()
 
     expect(await screen.findByText(/^Undone by Ada on /)).toBeInTheDocument()
     expect(screen.queryByRole("button", { name: /Undo/ })).toBeNull()
     expect(screen.queryByText(/in every story/)).toBeNull()
-    expect(screen.getByText(/The AI is turned off/)).toBeInTheDocument()
+    expect(screen.getByText(/because the email address is missing/)).toBeInTheDocument()
   })
 
   it("links a waiting place to the page where an editor decides", async () => {
@@ -218,7 +233,11 @@ describe("PlaceNames", () => {
   })
 
   it("opens one answer and one place from a link", async () => {
-    vi.mocked(api.getPlaceNameAnswer).mockResolvedValue({ item: calif, learning: true })
+    vi.mocked(api.getPlaceNameAnswer).mockResolvedValue({
+      item: calif,
+      learning: true,
+      off_reason: null,
+    })
     open("?answer=7")
     expect(await screen.findByText(/was not recognized as a state/)).toBeInTheDocument()
     expect(api.getPlaceNameAnswer).toHaveBeenCalledWith("main", 7)
@@ -228,10 +247,14 @@ describe("PlaceNames", () => {
     cleanup()
 
     vi.mocked(api.getPlaceNameUse).mockResolvedValue({
-      ...waiting,
-      state: "solved",
-      story_meaning: "California",
-      spelling_meaning: "Maryland",
+      item: {
+        ...waiting,
+        state: "solved",
+        story_meaning: "California",
+        spelling_meaning: "Maryland",
+      },
+      learning: true,
+      off_reason: null,
     })
     open("?place=9")
     expect(await screen.findByText(/We used neither/)).toBeInTheDocument()
@@ -245,5 +268,43 @@ describe("PlaceNames", () => {
     cleanup()
     open()
     expect(await screen.findByRole("link", { name: "Place names" })).toBeInTheDocument()
+  })
+
+  it("shows a message that was not sent, sends it again, and then shows its new state", async () => {
+    vi.mocked(api.sendPlaceNameNoticeAgain).mockResolvedValue({})
+    open()
+    expect(await screen.findByText(/Email: sent\. Slack: not sent\./)).toBeInTheDocument()
+
+    vi.mocked(api.listPlaceNameAnswers).mockResolvedValue({
+      items: [{ ...calif, notice: { id: 70, email: "sent", slack: "waiting" } }],
+      total: 1,
+      learning: true,
+      off_reason: null,
+    })
+    fireEvent.click(screen.getByRole("button", { name: "Send again" }))
+
+    expect(await screen.findByText(/Email: sent\. Slack: waits\./)).toBeInTheDocument()
+    expect(api.sendPlaceNameNoticeAgain).toHaveBeenCalledWith("main", 70)
+    expect(screen.queryByRole("button", { name: "Send again" })).toBeNull()
+  })
+
+  it("says when a new try did not start", async () => {
+    vi.mocked(api.sendPlaceNameNoticeAgain).mockRejectedValue(new Error("Not set up."))
+    open()
+    fireEvent.click(await screen.findByRole("button", { name: "Send again" }))
+    expect(await screen.findByRole("alert")).toHaveTextContent("Not set up.")
+    expect(screen.getByRole("button", { name: "Send again" })).toBeEnabled()
+  })
+
+  it("says why the AI is off also for one place for review", async () => {
+    vi.mocked(api.getPlaceNameUse).mockResolvedValue({
+      item: waiting,
+      learning: false,
+      off_reason: "The AI is off, because the email address is missing.",
+    })
+    open("?place=9")
+    expect(await screen.findByText(/because the email address is missing/)).toBeInTheDocument()
+    expect(screen.getByText(/Email: waits\. Slack: waits\./)).toBeInTheDocument()
+    expect(screen.queryByRole("button", { name: "Send again" })).toBeNull()
   })
 })

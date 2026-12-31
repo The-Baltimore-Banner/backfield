@@ -39,7 +39,9 @@ from backfield_entities.entities.location.place_name_answers import (
     fallback_of_entry,
     has_undone_answer,
     same_unit,
+    spelling_key,
 )
+from backfield_entities.entities.location.place_name_notices import add_review_notice
 from backfield_entities.entities.location.place_name_reviews import (
     PLACE_NAME_REVIEW_SOURCE,
     review_place,
@@ -437,7 +439,7 @@ class AnsweredNames:
                 .where(*(getattr(use, name).is_not_distinct_from(v) for name, v in same.items()))
                 .order_by(col(use.id))
             ).first()
-            if found is not None:
+            if found is not None and not self._has_newer_review(found):
                 return int(found.id or 0)
         row = use(
             **same,
@@ -449,7 +451,23 @@ class AnsweredNames:
         )
         self.session.add(row)
         self.session.flush()
+        if row.review_reason is not None:
+            add_review_notice(self.session, row, name_key=spelling_key(row.original_name))
         return int(row.id or 0)
+
+    def _has_newer_review(self, found: SubstratePlaceNameAnswerUse) -> bool:
+        """The story came back to the result of an older run. The last record is the present one."""
+        use = SubstratePlaceNameAnswerUse
+        if found.review_reason is None:
+            return False
+        newer = select(use.id).where(
+            col(use.mention_id) == found.mention_id,
+            # Two ways to write one name ("St Mary" and "St. Mary") share a mention.
+            col(use.original_name) == found.original_name,
+            col(use.location_type) == found.location_type,
+            col(use.id) > int(found.id or 0),
+        )
+        return self.session.exec(newer.limit(1)).first() is not None
 
 
 def _geocoder_reason(entry: dict[str, Any]) -> str | None:

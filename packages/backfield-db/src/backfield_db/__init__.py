@@ -33,6 +33,9 @@ from backfield_db.event_models import (
 from backfield_db.image_embedding_models import SubstrateImageEmbedding
 from backfield_db.place_answer_models import (
     StylebookPlaceNameAnswer,
+    StylebookPlaceNameNotice,
+    StylebookPlaceNameNoticeDelivery,
+    StylebookPlaceNameNoticeSender,
     StylebookPlaceNameUndo,
     SubstrateLocationMentionSource,
     SubstratePlaceNameAnswerUse,
@@ -118,6 +121,9 @@ __all__ = [
     "BackfieldAiModelConfig",
     "BackfieldAiProjectModelOverride",
     "StylebookPlaceNameAnswer",
+    "StylebookPlaceNameNotice",
+    "StylebookPlaceNameNoticeDelivery",
+    "StylebookPlaceNameNoticeSender",
     "StylebookPlaceNameUndo",
     "SubstrateLocationSearchRebuild",
     "SubstrateLocationMentionSource",

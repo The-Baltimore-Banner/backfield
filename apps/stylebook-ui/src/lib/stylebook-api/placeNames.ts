@@ -5,6 +5,15 @@ export interface PlaceNameStory {
   url: string | null
 }
 
+export type NoticeStatus = "waiting" | "sent" | "failed"
+
+/** What happened to the messages about an entry. Entries from before the messages have none. */
+export interface PlaceNameNotice {
+  id: number
+  email: NoticeStatus
+  slack: NoticeStatus
+}
+
 export interface PlaceNameAnswer {
   id: number
   kind: "spelling" | "story"
@@ -12,6 +21,8 @@ export interface PlaceNameAnswer {
   full_name: string
   part: "state" | "province" | "country" | "county"
   meaning: string
+  /** How the AI read the whole name, such as "Columbia, Maryland". */
+  read_as: string
   known_spellings: string[]
   within: string | null
   story: PlaceNameStory
@@ -21,6 +32,7 @@ export interface PlaceNameAnswer {
   undone: boolean
   undone_at: string | null
   undone_by: string | null
+  notice: PlaceNameNotice | null
 }
 
 export interface PlaceNameUse {
@@ -33,11 +45,13 @@ export interface PlaceNameUse {
   state: "waiting" | "solved" | "gone" | null
   answer_id: number | null
   answer_meaning: string | null
+  answer_undone: boolean
   story_meaning: string | null
   spelling_meaning: string | null
   project_name: string
   project_slug: string
   stylebook_slug: string | null
+  notice: PlaceNameNotice | null
 }
 
 export interface UndoItem {
@@ -63,6 +77,12 @@ export interface Paged<T> {
   total: number
 }
 
+/** `off_reason` says why no story asks the AI. */
+interface Learning {
+  learning: boolean
+  off_reason: string | null
+}
+
 const base = (stylebookSlug: string) =>
   `/v1/stylebooks/${encodeURIComponent(stylebookSlug)}/place-names`
 
@@ -71,7 +91,7 @@ export function listPlaceNameAnswers(
   kind: PlaceNameAnswer["kind"],
   limit: number,
   offset: number,
-): Promise<Paged<PlaceNameAnswer> & { learning: boolean }> {
+): Promise<Paged<PlaceNameAnswer> & Learning> {
   return stylebookJsonFetch(
     `${base(stylebookSlug)}/answers?kind=${kind}&limit=${limit}&offset=${offset}`,
   )
@@ -81,18 +101,21 @@ export function listUnresolvedPlaceNames(
   stylebookSlug: string,
   limit: number,
   offset: number,
-): Promise<Paged<PlaceNameUse>> {
+): Promise<Paged<PlaceNameUse> & Learning> {
   return stylebookJsonFetch(`${base(stylebookSlug)}/unresolved?limit=${limit}&offset=${offset}`)
 }
 
 export function getPlaceNameAnswer(
   stylebookSlug: string,
   id: number,
-): Promise<{ item: PlaceNameAnswer; learning: boolean }> {
+): Promise<{ item: PlaceNameAnswer } & Learning> {
   return stylebookJsonFetch(`${base(stylebookSlug)}/answers/${id}`)
 }
 
-export function getPlaceNameUse(stylebookSlug: string, id: number): Promise<PlaceNameUse> {
+export function getPlaceNameUse(
+  stylebookSlug: string,
+  id: number,
+): Promise<{ item: PlaceNameUse } & Learning> {
   return stylebookJsonFetch(`${base(stylebookSlug)}/uses/${id}`)
 }
 
@@ -104,4 +127,10 @@ export function previewPlaceNameUndo(stylebookSlug: string, id: number): Promise
 
 export function undoPlaceName(stylebookSlug: string, id: number): Promise<UndoResult> {
   return stylebookJsonFetch(`${base(stylebookSlug)}/answers/${id}/undo`, { method: "POST" })
+}
+
+export function sendPlaceNameNoticeAgain(stylebookSlug: string, noticeId: number): Promise<unknown> {
+  return stylebookJsonFetch(`${base(stylebookSlug)}/notices/${noticeId}/send-again`, {
+    method: "POST",
+  })
 }

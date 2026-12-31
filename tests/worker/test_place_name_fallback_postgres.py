@@ -39,6 +39,7 @@ from backfield_db import (
     BackfieldUser,
 )
 from backfield_entities.catalog.project_teardown import delete_project
+from backfield_entities.entities.location import notice_settings
 from backfield_entities.entities.location.place_name_answers import FALLBACK_ORGANIZATION_ENV
 from backfield_entities.geo.boundary_overlap import record_layer_overlaps
 from backfield_entities.geo.place_write_lock import hold_place_writes
@@ -326,6 +327,12 @@ def newsroom(monkeypatch: pytest.MonkeyPatch) -> Iterator[_Newsroom]:
     room = _Newsroom(engine)
     monkeypatch.setattr("backfield_db.session.get_engine", lambda: engine)
     monkeypatch.setenv(FALLBACK_ORGANIZATION_ENV, room.slug)
+    # The fallback is on only when both destinations of the notices are set.
+    monkeypatch.setenv(notice_settings.ORGANIZATION_ENV, room.slug)
+    monkeypatch.setenv(notice_settings.SNS_TOPIC_ENV, "arn:aws:sns:us-east-1:123456789012:test")
+    monkeypatch.setenv(
+        notice_settings.SLACK_WEBHOOK_ENV, "https://hooks.slack.com/services/T0/B0/not-a-secret"
+    )
     yield room
     with Session(engine) as session:
         delete_project(session, room.project_id)

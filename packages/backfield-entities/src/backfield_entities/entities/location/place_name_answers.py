@@ -21,6 +21,8 @@ from hashlib import sha256
 import pycountry
 from backfield_db import BackfieldOrganization, BackfieldProject, StylebookPlaceNameAnswer
 from backfield_db.place_answer_models import (
+    NOTICE_EMAIL,
+    NOTICE_SLACK,
     PLACE_ANSWER_ACTIVE,
     PLACE_ANSWER_KIND_COUNTY,
     PLACE_ANSWER_KIND_STATE_OR_COUNTRY,
@@ -30,6 +32,8 @@ from backfield_db.text_sanitize import strip_nul_bytes
 from pydantic import BaseModel
 from sqlmodel import Session, col, select
 
+from backfield_entities.entities.location.notice_settings import notice_settings
+from backfield_entities.entities.location.place_name_notices import add_answer_notice
 from backfield_entities.geo.boundary_lookup import CountyUnit, find_counties
 from backfield_entities.geo.place_write_lock import hold_place_writes
 from backfield_entities.ingest.article_external_identity import same_story
@@ -147,12 +151,35 @@ def fallback_organization_slug() -> str:
     return os.environ.get(FALLBACK_ORGANIZATION_ENV, "").strip()
 
 
-def fallback_is_on(session: Session, organization_id: int) -> bool:
+def why_fallback_is_off(session: Session, organization_id: int) -> str | None:
+    """A sentence for the reader, or None when the fallback is on.
+
+    Nobody may learn a spelling that no editor hears about. So the fallback needs both
+    destinations of the notices, and it is on only for the organization that they are for.
+    """
     slug = fallback_organization_slug()
-    if not slug:
-        return False
     organization = session.get(BackfieldOrganization, organization_id)
-    return organization is not None and organization.slug == slug
+    if not slug or organization is None or organization.slug != slug:
+        return "The AI is turned off."
+    settings = notice_settings()
+    if settings.organization != slug:
+        return "The AI is off, because the messages about new answers are not set up."
+    missing = [
+        name
+        for key, name in ((NOTICE_EMAIL, "email"), (NOTICE_SLACK, "Slack"))
+        if key not in settings.destinations
+    ]
+    if missing:
+        return (
+            f"The AI is off, because the {' and '.join(missing)} "
+            f"{'address' if len(missing) == 1 else 'addresses'} for the messages about new "
+            f"answers {'is' if len(missing) == 1 else 'are'} missing or wrong."
+        )
+    return None
+
+
+def fallback_is_on(session: Session, organization_id: int) -> bool:
+    return why_fallback_is_off(session, organization_id) is None
 
 
 def fallback_is_on_for_project(session: Session, project_id: int) -> bool:
@@ -384,7 +411,7 @@ def save_answer(
     row = StylebookPlaceNameAnswer(
         organization_id=scope.organization_id,
         story_key="" if term else scope.story_keys[0],
-        story_keys=[] if term else list(scope.story_keys),
+        story_keys=list(scope.story_keys),
         text_hash="" if term else scope.text_hash,
         location_type="" if term else scope.location_type,
         kind=scope.kind,
@@ -402,6 +429,7 @@ def save_answer(
     )
     session.add(row)
     session.flush()
+    add_answer_notice(session, row)
     return SaveResult(SaveStatus.saved, _saved(row))
 
 
@@ -436,4 +464,5 @@ __all__ = [
     "state_units",
     "text_hash",
     "unit_in",
+    "why_fallback_is_off",
 ]

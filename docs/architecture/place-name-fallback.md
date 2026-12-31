@@ -2,7 +2,7 @@
 
 The place extraction writes names such as "Los Angeles, CA". A parser with fixed rules splits each name into city, county, state, and country. It cannot know every spelling ("Los Angeles, Calif."), and some names do not say where the place is ("Columbia"). The fallback asks a model about such a name, and it saves the answer.
 
-It is off by default. `BACKFIELD_PLACE_NAME_FALLBACK_ORGANIZATION` names the one organization that uses it (see [runtime configuration](../operations/runtime-configuration.md)).
+It is off by default. `BACKFIELD_PLACE_NAME_FALLBACK_ORGANIZATION` names the one organization that uses it (see [runtime configuration](../operations/runtime-configuration.md)). It is on only when [notices](#notices) about new answers can go by email and to Slack, because nobody may learn a spelling that no editor hears about.
 
 ## When a part is missing
 
@@ -41,6 +41,9 @@ After an answer, the name is checked again. A city in the United States or Canad
 |---|---|
 | `stylebook_place_name_answer` | One row for each answer. A learned spelling has an empty story, text hash, and type. An answer never changes. It is `active` or `undone`, and `undo_id` names its undo. An answer for one story also has every name that the story was known by (`story_keys`). |
 | `stylebook_place_name_undo` | One row for each undo: who, when, what it removed, and what it kept. |
+| `stylebook_place_name_notice` | One row for each answer, and for each place that a story save sent to review. |
+| `stylebook_place_name_notice_delivery` | The status of a notice at each destination: `waiting`, `sent`, or `failed`, with the tries, the next try, and a short error code. |
+| `stylebook_place_name_notice_sender` | Who sends to a destination now. |
 | `substrate_place_name_answer_use` | One row for each place of a story that needed the fallback: the answer, the reason for review, the codes, and the ids of the rows that it uses, with a flag for each row that it added. It is history, so the ids are not foreign keys. |
 | `substrate_location_mention_source` | Why a story has a mention now: the rules read a name (`use_id` is empty), or a use record. A new run replaces the sources of the old one. Mentions from before this table have none. |
 
@@ -104,3 +107,36 @@ A preview is the same undo, rolled back. So it holds the lock of the organizatio
 - A story save looks for undone answers again under the lock. When it waits for a model, it gives the lock up. After the wait it looks again, and it takes over the places for review that the undo added. When the undo removed a place that the rules read in this story, the save adds it again.
 - An index job writes a vector only when the text of the entry is still the text that it sent to the provider. When the text changed, it starts again.
 - An index job of a project also builds the entries of all stories in `substrate_location_search_rebuild` of that project. The undo starts one, and the page starts one when a request is older than five minutes. A request is deleted when its entries are ready.
+
+## Notices
+
+Backfield tells the editors about each new answer and about each place that needs a person, by email (an Amazon SNS topic) and in Slack (an incoming webhook). A notice is saved in the transaction of the answer or of the use record. Its words are written when it is sent, so they say what is true then: an answer that an editor undid in between is shown as undone.
+
+| Notice | When it is saved | When it is due |
+|---|---|---|
+| A learned spelling | With the answer | At once. It waits up to ten minutes for the story to be saved, because the message has its title |
+| An answer for one story | With the answer | At the next daily time |
+| A place for review | With the use record of a story save | At the next daily time |
+
+- The use of a saved answer makes no notice. Neither does the undo: the person who undid the answer asked for the review.
+- A new run of a story with the same result makes no second notice, also when its text changed. The notice, its status, and its button then go with the place that the story has now. The link in a message that was sent still works.
+- A story sentence that is too long is shortened. No notice and no link to the page is left out.
+
+### The sender
+
+The worker starts `worker.tasks.send_place_name_notices` on its own queue every three minutes (`worker/notices/schedule.py`). This is a step of the Celery consumer. It needs no other process, and it does not run when `BACKFIELD_NOTICE_ORGANIZATION` is empty. What is due comes from the database and the clock. So a worker that was down sends what waits when it starts again, and a day with nothing gives no message.
+
+For each destination, the sender:
+
+1. Takes the turn in `stylebook_place_name_notice_sender`, or stops when another sender has it. A sender that stopped loses its turn after five minutes.
+2. Puts all notices that are due in one message. A Slack message has at most 3,900 characters, because Slack can split a longer one, and an email has at most 200,000 bytes. What does not fit goes in the next message.
+3. Sends it. No database transaction is open then.
+4. Saves the status, and goes on until nothing is due.
+
+`sent` means that SNS or Slack accepted the message. When a sender stops between steps 3 and 4, the message can arrive twice. No message is lost.
+
+When a destination does not accept a message, this counts as one try for the notices in it, and the sender stops for this destination. The next tries are after 5 minutes, 15 minutes, 1 hour, and 3 hours. Then the status is `failed`. The page shows it with a button to send it again, and the sender tries it once a day. The other destination is not affected. When a service refuses the content of a message, its notices are sent one by one, so that one of them cannot stop the others.
+
+Once a day, the task also starts the index jobs for the stories that still wait in `substrate_location_search_rebuild`.
+
+The webhook is a secret. It is in no log, no error, and no table. Text from a story is escaped for Slack, so it cannot call people or hide a link.

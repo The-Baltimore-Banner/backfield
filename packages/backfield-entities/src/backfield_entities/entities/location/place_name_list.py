@@ -15,13 +15,20 @@ from backfield_db import (
     BackfieldProject,
     Stylebook,
     StylebookPlaceNameAnswer,
+    StylebookPlaceNameNotice,
+    StylebookPlaceNameNoticeDelivery,
     StylebookPlaceNameUndo,
     SubstrateArticle,
     SubstrateLocationMention,
     SubstratePlaceNameAnswerUse,
 )
 from backfield_db.boundary_models import BackfieldBoundary, BackfieldBoundaryLayer
-from backfield_db.place_answer_models import PLACE_ANSWER_KIND_COUNTY, PLACE_ANSWER_UNDONE
+from backfield_db.place_answer_models import (
+    NOTICE_EMAIL,
+    NOTICE_SLACK,
+    PLACE_ANSWER_KIND_COUNTY,
+    PLACE_ANSWER_UNDONE,
+)
 from sqlalchemy import func, or_
 from sqlmodel import Session, col, select
 
@@ -31,6 +38,7 @@ from backfield_entities.entities.location.place_name_answers import (
     ReviewReason,
     all_units,
     county_list,
+    spelling_key,
     unit_in,
 )
 from backfield_entities.ingest.article_external_identity import articles_of_keys
@@ -46,6 +54,15 @@ class StoryInfo:
 
 
 @dataclass(frozen=True)
+class NoticeInfo:
+    """What happened to the message about an entry: "waiting", "sent", or "failed"."""
+
+    id: int
+    email: str
+    slack: str
+
+
+@dataclass(frozen=True)
 class AnswerInfo:
     id: int
     kind: AnswerKind
@@ -55,6 +72,8 @@ class AnswerInfo:
     #: "state", "county", or "country": what the rules did not find.
     part: str
     meaning: str
+    #: How the AI read the whole name: "Columbia, Maryland". For a spelling it is the meaning.
+    read_as: str
     #: The spellings that the rules know for it: "CA" and "California".
     known_spellings: list[str]
     #: The state of a county, such as "Maryland".
@@ -66,6 +85,7 @@ class AnswerInfo:
     undone: bool
     undone_at: datetime | None
     undone_by: str | None
+    notice: NoticeInfo | None
 
 
 @dataclass(frozen=True)
@@ -82,11 +102,13 @@ class UseInfo:
     #: The answer that was used, and the two readings of the model when they did not agree.
     answer_id: int | None
     answer_meaning: str | None
+    answer_undone: bool
     story_meaning: str | None
     spelling_meaning: str | None
     project_name: str
     project_slug: str
     stylebook_slug: str | None
+    notice: NoticeInfo | None
 
 
 @dataclass(frozen=True)
@@ -175,11 +197,51 @@ def list_answers(
 
 
 def get_answer(session: Session, *, organization_id: int, answer_id: int) -> AnswerInfo | None:
+    found = get_answers(session, organization_id=organization_id, answer_ids=[answer_id])
+    return found.get(answer_id)
+
+
+def get_answers(
+    session: Session, *, organization_id: int, answer_ids: Iterable[int]
+) -> dict[int, AnswerInfo]:
     row = StylebookPlaceNameAnswer
     found = session.exec(
-        select(row).where(col(row.id) == answer_id, col(row.organization_id) == organization_id)
+        select(row).where(
+            col(row.id).in_(set(answer_ids)), col(row.organization_id) == organization_id
+        )
     ).all()
-    return next(iter(_answers(session, organization_id, found)), None)
+    return {info.id: info for info in _answers(session, organization_id, found)}
+
+
+def _notices(session: Session, column: Any, ids: Iterable[int]) -> dict[int, NoticeInfo]:
+    """The status of the messages, by the id of the answer or of the use record."""
+    notice, delivery = StylebookPlaceNameNotice, StylebookPlaceNameNoticeDelivery
+    states: dict[int, dict[str, str]] = {}
+    notice_ids: dict[int, int] = {}
+    for about, notice_id, destination, status in session.exec(
+        select(column, notice.id, delivery.destination, delivery.status)
+        .join(delivery, col(delivery.notice_id) == col(notice.id))
+        .where(column.in_(set(ids)))
+    ).all():
+        states.setdefault(int(about), {})[destination] = status
+        notice_ids[int(about)] = int(notice_id)
+    return {
+        about: NoticeInfo(notice_ids[about], found[NOTICE_EMAIL], found[NOTICE_SLACK])
+        for about, found in states.items()
+    }
+
+
+#: The last part of a name that says only the country. The exact reading does not repeat it.
+_COUNTRY_ENDINGS = frozenset({"us", "usa", "united states", "united states of america", "canada"})
+
+
+def _read_as(row: StylebookPlaceNameAnswer, meaning: str) -> str:
+    if not row.story_key or row.kind == PLACE_ANSWER_KIND_COUNTY or row.location_type == "country":
+        return meaning
+    parts = [part.strip() for part in row.name_text.split(",")]
+    if len(parts) > 1 and spelling_key(parts[-1]) in _COUNTRY_ENDINGS:
+        parts.pop()
+    return ", ".join((*parts, meaning))
 
 
 def _answers(
@@ -229,12 +291,14 @@ def _answers(
         ).all()
     }
     names = _Names(session, organization_id)
+    notices = _notices(session, col(StylebookPlaceNameNotice.answer_id), ids)
     result = []
     for row in rows:
         answer_id = int(row.id or 0)
         story = stories.get(first_use.get(answer_id, 0)) or _saved_story(session, row)
         undo = undos.get(int(row.undo_id or 0))
         is_county = row.kind == PLACE_ANSWER_KIND_COUNTY
+        meaning = names.of(row.code, row.county_state)
         result.append(
             AnswerInfo(
                 id=answer_id,
@@ -242,7 +306,8 @@ def _answers(
                 name=row.name_text,
                 full_name=row.first_full_name,
                 part="county" if is_county else _part(row.code),
-                meaning=names.of(row.code, row.county_state),
+                meaning=meaning,
+                read_as=_read_as(row, meaning),
                 known_spellings=[] if is_county else _known_spellings(row.code),
                 within=names.optional(row.county_state),
                 story=story,
@@ -252,6 +317,7 @@ def _answers(
                 undone=row.status == PLACE_ANSWER_UNDONE,
                 undone_at=undo.created_at if undo is not None else None,
                 undone_by=(undo.user_name or None) if undo is not None else None,
+                notice=notices.get(answer_id),
             )
         )
     return result
@@ -259,11 +325,14 @@ def _answers(
 
 def _saved_story(session: Session, row: StylebookPlaceNameAnswer) -> StoryInfo:
     """The first story of an answer, when its run stopped before it saved a use."""
-    found = articles_of_keys(session, [row.first_story_key])
-    article = session.get(SubstrateArticle, min(found)) if found else None
-    if article is None:
-        return _story_of_key(row.first_story_key)
-    return StoryInfo(article.headline or None, article.url)
+    keys = list(dict.fromkeys((row.first_story_key, *(row.story_keys or []))))
+    for key in keys:
+        found = articles_of_keys(session, [key])
+        article = session.get(SubstrateArticle, min(found)) if found else None
+        if article is not None:
+            return StoryInfo(article.headline or None, article.url)
+    known = (_story_of_key(key) for key in keys)
+    return next((story for story in known if story.url), StoryInfo(None, None))
 
 
 def _known_spellings(code: str) -> list[str]:
@@ -310,7 +379,13 @@ def list_unresolved(
 
 
 def get_use(session: Session, *, organization_id: int, use_id: int) -> UseInfo | None:
-    return next(iter(_uses(session, organization_id, [use_id])), None)
+    return get_uses(session, organization_id=organization_id, use_ids=[use_id]).get(use_id)
+
+
+def get_uses(
+    session: Session, *, organization_id: int, use_ids: Iterable[int]
+) -> dict[int, UseInfo]:
+    return {info.id: info for info in _uses(session, organization_id, use_ids)}
 
 
 def _uses(session: Session, organization_id: int, ids: Iterable[int | None]) -> list[UseInfo]:
@@ -337,6 +412,9 @@ def _uses(session: Session, organization_id: int, ids: Iterable[int | None]) -> 
         .order_by(col(use.id).desc())
     ).all()
     names = _Names(session, organization_id)
+    notices = _notices(
+        session, col(StylebookPlaceNameNotice.use_id), [int(row[0].id or 0) for row in rows]
+    )
     result = []
     for row, project, stylebook_slug, article, live, used in rows:
         county_state = used.county_state if used is not None else ""
@@ -355,11 +433,13 @@ def _uses(session: Session, organization_id: int, ids: Iterable[int | None]) -> 
                 state=_state(live) if row.review_reason else None,
                 answer_id=row.answer_id,
                 answer_meaning=names.of(used.code, county_state) if used is not None else None,
+                answer_undone=used is not None and used.status == PLACE_ANSWER_UNDONE,
                 story_meaning=names.optional(row.story_code) if disagreed else None,
                 spelling_meaning=names.optional(row.spelling_code) if disagreed else None,
                 project_name=project.name,
                 project_slug=project.slug,
                 stylebook_slug=stylebook_slug,
+                notice=notices.get(int(row.id)),
             )
         )
     return result
@@ -374,10 +454,13 @@ def _state(mention: SubstrateLocationMention | None) -> UnresolvedState:
 __all__ = [
     "AnswerInfo",
     "AnswerPage",
+    "NoticeInfo",
     "UseInfo",
     "UsePage",
     "get_answer",
+    "get_answers",
     "get_use",
+    "get_uses",
     "list_answers",
     "list_unresolved",
 ]

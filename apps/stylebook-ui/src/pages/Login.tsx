@@ -1,11 +1,12 @@
 import { useState } from "react"
-import { useNavigate } from "react-router-dom"
+import { useLocation, useNavigate } from "react-router-dom"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
 import { StylebookProductMark } from "@backfield/ui"
 import { useAuth } from "@/lib/auth"
+import { wantedPath, wantedPathInOrganization } from "@/lib/wantedPath"
 
 const AUTH_API_BASE = import.meta.env.VITE_AUTH_API_BASE ?? ""
 
@@ -29,6 +30,7 @@ export default function Login() {
   const [choosingOrganization, setChoosingOrganization] = useState(false)
   const [organizations, setOrganizations] = useState<OrganizationChoice[]>([])
   const navigate = useNavigate()
+  const { state } = useLocation()
   const { checkAuth } = useAuth()
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -57,7 +59,7 @@ export default function Login() {
         return
       }
       await checkAuth()
-      navigate(data.must_change_password ? "/account/password" : "/")
+      navigate(data.must_change_password ? "/account/password" : wantedPath(state), { replace: true })
     } catch {
       setError("Failed to connect to server")
     } finally {
@@ -88,7 +90,7 @@ export default function Login() {
       navigate(
         data.must_change_password
           ? `/org/${encodeURIComponent(organization.slug)}/account/password`
-          : `/org/${encodeURIComponent(organization.slug)}/`,
+          : wantedPathInOrganization(state, organization.slug),
         { replace: true },
       )
     } catch {
