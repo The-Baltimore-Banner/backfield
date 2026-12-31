@@ -209,9 +209,11 @@ def call_llm_tracked_sync(
     # One record per provider request: a replaced answer and its second request are two.
     request_number = 1
     larger_request = False
+    # Added to the error of a later request, which by itself would not mention the cut-off.
+    cut_off_note = ""
 
     def record_replaced_answer(replaced: ReplacedAnswer) -> None:
-        nonlocal request_number, larger_request, max_tokens, allow_max_tokens_bump
+        nonlocal request_number, larger_request, cut_off_note, max_tokens, allow_max_tokens_bump
         _persist_answered_attempt(
             replaced.result,
             attempt_number=request_number,
@@ -225,6 +227,10 @@ def call_llm_tracked_sync(
             # A later attempt starts with the larger limit. It must not pay for the short
             # answer again, and it must not grow a second time.
             larger_request = True
+            cut_off_note = (
+                f" This was a new request with a limit of {replaced.next_max_tokens} tokens. "
+                f"{replaced.reason}"
+            )
             max_tokens = replaced.next_max_tokens
             allow_max_tokens_bump = False
 
@@ -236,7 +242,7 @@ def call_llm_tracked_sync(
             if time_left is None:
                 # The caller has stopped waiting; another request would only cost money.
                 raise Exception(
-                    f"LLM call failed after {attempt_idx} attempts: {last_err}"
+                    f"LLM call failed after {attempt_idx} attempts: {last_err}{cut_off_note}"
                 ) from last_err
             attempt_timeout = time_left
         try:
@@ -351,11 +357,15 @@ def call_llm_tracked_sync(
             request_number += 1
             if larger_request_timed_out:
                 # Another try would bill the same long answer again and time out again.
-                raise Exception(f"LLM call failed after {attempt_idx + 1} attempts: {exc}") from exc
+                raise Exception(
+                    f"LLM call failed after {attempt_idx + 1} attempts: {exc}{cut_off_note}"
+                ) from exc
             if attempt_idx < max_retries - 1:
                 wait_time = 2**attempt_idx
                 time.sleep(wait_time)
             else:
-                raise Exception(f"LLM call failed after {max_retries} attempts: {exc}") from exc
+                raise Exception(
+                    f"LLM call failed after {max_retries} attempts: {exc}{cut_off_note}"
+                ) from exc
 
     raise Exception(f"LLM call failed after {max_retries} attempts: {last_err}")

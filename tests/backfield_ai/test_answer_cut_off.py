@@ -479,7 +479,7 @@ def test_larger_request_that_times_out_after_throttling_is_not_sent_again(
         _bedrock_reply(COMPLETE),
     )
 
-    with pytest.raises(Exception, match="LLM call failed"):
+    with pytest.raises(Exception, match="limit of 32768 tokens.*output limit of 8192 tokens"):
         _call(max_retries=5)
 
     assert len(fake.requests) == 3
@@ -517,7 +517,7 @@ def test_no_further_request_when_the_time_runs_out_after_throttling(
     monkeypatch.setattr(agate_llm_bridge.time, "sleep", wait)
     monkeypatch.setattr(agate_llm_bridge.time, "monotonic", lambda: real_monotonic() + waited)
 
-    with pytest.raises(Exception, match="LLM call failed after 1 attempts"):
+    with pytest.raises(Exception, match="after 1 attempts.*output limit of 8192 tokens"):
         _call()
 
     assert len(fake.requests) == 2
