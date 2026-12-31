@@ -469,8 +469,8 @@ does not support it. Claude gets the same explicit budget when the answer must b
 the model allows less), because Amazon Bedrock otherwise applies a low default. An answer that
 reaches its limit is asked for once more with a larger one, for every model; see
 [Extract nodes fail with a cut-off answer or truncated JSON](../operations/troubleshooting.md#extract-nodes-fail-with-a-cut-off-answer-or-truncated-json).
-Pass `total_timeout` to `call_llm` when the node waits longer than one request's `timeout`, so
-that second request can finish. Place, Person, and Organization Extract send
+Pass `deadline` to `call_llm` when the node waits longer than one request's `timeout`, so that
+second request can finish. Place, Person, and Organization Extract send
 `reasoning_effort=low` to the original GPT-5 family (`gpt-5`, `gpt-5-mini`,
 `gpt-5-nano`): at `minimal`, nano answers the extract prompt with an empty list for
 articles full of entities. Other GPT-5 calls still pick the lowest LiteLLM-supported

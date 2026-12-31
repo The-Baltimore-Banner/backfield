@@ -146,7 +146,7 @@ def call_llm_tracked_sync(
     reasoning_effort: str | None = None,
     bedrock_api_key: str | None = None,
     images: Sequence[ModelImage] | None = None,
-    total_timeout: float | None = None,
+    deadline: float | None = None,
 ) -> str:
     if not prompt:
         raise ValueError("Prompt cannot be empty")
@@ -206,9 +206,6 @@ def call_llm_tracked_sync(
     sys_chars = len(system_message or "")
     prompt_chars = len(prompt)
 
-    second_request_deadline = (
-        time.monotonic() + total_timeout if total_timeout is not None else None
-    )
     # One record per provider request: a replaced answer and its second request are two.
     request_number = 1
     larger_request = False
@@ -235,7 +232,7 @@ def call_llm_tracked_sync(
     for attempt_idx in range(max_retries):
         attempt_timeout = float(timeout)
         if larger_request:
-            time_left = larger_request_timeout(attempt_timeout, second_request_deadline)
+            time_left = larger_request_timeout(attempt_timeout, deadline)
             if time_left is None:
                 # The caller has stopped waiting; another request would only cost money.
                 raise Exception(
@@ -268,7 +265,7 @@ def call_llm_tracked_sync(
                 force_json_response=bool(force_json),
                 allow_max_tokens_bump=allow_max_tokens_bump,
                 reasoning_effort=reasoning_effort,
-                second_request_deadline=second_request_deadline,
+                second_request_deadline=deadline,
                 on_replaced_answer=record_replaced_answer,
             )
             _persist_answered_attempt(

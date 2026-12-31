@@ -6,6 +6,7 @@ and the run still reports success (issue #176).
 """
 
 import json
+import time
 from typing import Any
 from unittest.mock import patch
 
@@ -106,6 +107,7 @@ def test_chunked_extract_passes_reasoning_effort() -> None:
         ],
     )
     calls: list[dict[str, Any]] = []
+    started = time.monotonic()
 
     def fake_call_llm(**kwargs: Any) -> str:
         calls.append(kwargs)
@@ -121,4 +123,4 @@ def test_chunked_extract_passes_reasoning_effort() -> None:
     assert len(calls) >= 2
     assert {c["reasoning_effort"] for c in calls} == {"low"}
     # A second request after a cut-off answer may use the rest of each chunk's wait.
-    assert all(c["total_timeout"] > c["timeout"] for c in calls)
+    assert all(c["deadline"] - started > c["timeout"] for c in calls)

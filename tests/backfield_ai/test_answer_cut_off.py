@@ -131,7 +131,7 @@ def _call(**overrides: Any) -> str:
         "azure_api_base": None,
         "project_system_prompt": None,
         "timeout": 120.0,
-        "total_timeout": 600.0,
+        "deadline": time.monotonic() + 600.0,
         **overrides,
     }
     return call_llm_tracked_sync(**arguments)
@@ -223,6 +223,13 @@ def test_an_answer_cut_off_twice_gives_a_plain_error(provider: Any) -> None:
     assert "unterminated" not in message.lower()
 
 
+def test_a_runaway_answer_too_nested_to_read_counts_as_cut_off(provider: Any) -> None:
+    provider(_bedrock_reply("[" * 200_000, "max_tokens"))
+
+    with pytest.raises(AnswerCutOffError):
+        _complete(allow_max_tokens_bump=False)
+
+
 # --- The first limit and the size of the second request ---
 
 
@@ -237,6 +244,7 @@ def test_an_answer_cut_off_twice_gives_a_plain_error(provider: Any) -> None:
         (SONNET, 128_000, False, None),
         ("gpt-4o-mini", 16_384, True, None),
         ("openai/gpt-5-nano", 128_000, True, None),
+        ("openai/ft:gpt-4o-mini:newsroom:claude-replacement:abc", 16_384, True, None),
         ("gemini/gemini-2.5-flash", 65_535, True, None),
         ("gpt-5.6-terra", 128_000, True, 8192),
         ("gpt-6-luna", 128_000, False, 8192),
@@ -396,12 +404,12 @@ def test_second_request_gets_the_rest_of_the_callers_time(
     assert 500.0 < second <= 600.0
 
 
-def test_second_request_keeps_the_request_timeout_without_a_total(
+def test_second_request_keeps_the_request_timeout_without_a_deadline(
     provider: Any, records: list[dict[str, Any]]
 ) -> None:
     fake = provider(_bedrock_reply(CUT_OFF, "max_tokens"), _bedrock_reply(COMPLETE))
 
-    _call(total_timeout=None)
+    _call(deadline=None)
 
     assert fake.read_timeouts == [120.0, 120.0]
 
@@ -485,7 +493,7 @@ def test_no_second_request_when_the_caller_has_no_time_left(
     fake = provider(_bedrock_reply(CUT_OFF, "max_tokens"), _bedrock_reply(COMPLETE))
 
     with pytest.raises(Exception, match="output limit of 8192 tokens"):
-        _call(total_timeout=0.5)
+        _call(deadline=time.monotonic() + 0.5)
 
     assert len(fake.requests) == 1
     assert len(records) == 1

@@ -46,7 +46,7 @@ def call_llm(
     reasoning_effort: str | None = None,
     bedrock_api_key: str | None = None,
     images: Sequence[ModelImage] | None = None,
-    total_timeout: float | None = None,
+    deadline: float | None = None,
 ) -> str:
     """Call an LLM through LiteLLM with exponential-backoff retries.
 
@@ -78,9 +78,9 @@ def call_llm(
         images: Optional images, sent after the prompt as inline image parts of the user
             message. Prepare each with ``backfield_ai.image_input.load_model_image``, which keeps
             it within provider size limits. The model must accept image input.
-        total_timeout: Seconds the caller waits for the whole call. The larger request after a
-            cut-off answer may use what is left of it, because a long answer can need more than
-            ``timeout``. With none, that request gets ``timeout`` too.
+        deadline: When the caller stops waiting, as a ``time.monotonic()`` value. The larger
+            request after a cut-off answer may run until then, because a long answer can need
+            more than ``timeout``. With none, that request gets ``timeout`` too.
 
     Raises:
         ValueError: If the prompt is empty or no API key is available for the model.
@@ -121,5 +121,5 @@ def call_llm(
         reasoning_effort=reasoning_effort,
         bedrock_api_key=bedrock_api_key,
         images=images,
-        total_timeout=total_timeout,
+        deadline=deadline,
     )

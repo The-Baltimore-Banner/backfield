@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -38,6 +39,9 @@ _JSON_EXTRACT_DEFAULT_MAX_COMPLETION_TOKENS = _GPT56_DEFAULT_MAX_COMPLETION_TOKE
 _CLAUDE_JSON_DEFAULT_MAX_TOKENS = 8192
 # Claude models that LiteLLM does not list: the smallest output limit any Claude model has.
 _UNLISTED_CLAUDE_MAX_TOKENS = 4096
+# ``claude`` where a model name starts, not inside a name that someone chose for another model
+# (``openai/ft:gpt-4o-mini:newsroom:claude-replacement``).
+_CLAUDE_MODEL_NAME = re.compile(r"(?:^|[/.])claude[-.]", re.IGNORECASE)
 # With no limit sent, the length of the cut-off answer stands in for the provider's default. A
 # second request must allow clearly more than that, or the default was already the maximum.
 _MIN_GROWTH_OVER_PROVIDER_DEFAULT = 1.05
@@ -308,14 +312,15 @@ def _assistant_json_is_parseable(text: str) -> bool:
         return False
     try:
         json.loads(candidate)
-    except json.JSONDecodeError:
+    except (ValueError, RecursionError):
+        # A model that repeats "[" can nest deeper than the decoder allows.
         return False
     return True
 
 
 def _is_claude(litellm_model: str) -> bool:
     """True for Claude on any route (Anthropic, Amazon Bedrock, Vertex AI, OpenRouter, ...)."""
-    return "claude" in litellm_model.lower()
+    return _CLAUDE_MODEL_NAME.search(litellm_model.strip()) is not None
 
 
 def _effective_max_tokens(

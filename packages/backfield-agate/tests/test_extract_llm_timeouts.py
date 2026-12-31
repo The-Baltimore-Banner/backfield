@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from typing import Any
 from unittest.mock import MagicMock, patch
 
@@ -103,6 +104,7 @@ def test_organization_extract_gives_each_model_request_the_short_timeout(
         ],
         edges=[Edge(source="a", target="b", sourceHandle="text", targetHandle="text")],
     )
+    started = time.monotonic()
     with patch(
         "agate_nodes.organization_extract.node_port.call_llm",
         return_value='{"organizations": []}',
@@ -111,7 +113,7 @@ def test_organization_extract_gives_each_model_request_the_short_timeout(
 
     assert call_llm.call_args.kwargs["timeout"] == 120.0
     # A second, longer request after a cut-off answer may use the rest of the node's budget.
-    assert call_llm.call_args.kwargs["total_timeout"] == pytest.approx(600.0, abs=5.0)
+    assert call_llm.call_args.kwargs["deadline"] - started == pytest.approx(600.0, abs=5.0)
 
 
 @pytest.mark.parametrize(
@@ -147,6 +149,7 @@ def test_extract_nodes_give_a_second_request_the_rest_of_their_budget(
         ],
         edges=[Edge(source="a", target="b", sourceHandle="text", targetHandle="text")],
     )
+    started = time.monotonic()
     with patch(f"agate_nodes.{module}.node_port.call_llm", return_value=reply) as call_llm:
         try:
             execute_graph(spec)
@@ -155,4 +158,4 @@ def test_extract_nodes_give_a_second_request_the_rest_of_their_budget(
             assert call_llm.called
 
     assert call_llm.call_args.kwargs["timeout"] == 120.0
-    assert call_llm.call_args.kwargs["total_timeout"] == pytest.approx(600.0, abs=5.0)
+    assert call_llm.call_args.kwargs["deadline"] - started == pytest.approx(600.0, abs=5.0)
